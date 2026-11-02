@@ -73,7 +73,11 @@ pub enum DrawOp {
         bbox: Rect,
     },
     /// An image placed in a box.
-    Image { bbox: Rect, image: Arc<ImageData> },
+    Image {
+        bbox: Rect,
+        image: Arc<ImageData>,
+        alpha: f32,
+    },
     /// A clip group; ops inside are clipped to `bbox`.
     Clip { bbox: Rect, ops: Vec<DrawOp> },
 }

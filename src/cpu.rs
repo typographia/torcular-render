@@ -167,7 +167,7 @@ fn draw_op(
             };
             canvas.stroke_path(&rect, &paint, &stroke, transform, mask);
         }
-        DrawOp::Image { bbox, image } => {
+        DrawOp::Image { bbox, image, alpha } => {
             if let Some(pixmap) = decode_image(image) {
                 let left = bbox.left as f32 / 1_000_000.0;
                 let right = bbox.right as f32 / 1_000_000.0;
@@ -184,7 +184,10 @@ fn draw_op(
                     0,
                     0,
                     pixmap.as_ref(),
-                    &PixmapPaint::default(),
+                    &PixmapPaint {
+                        opacity: alpha.clamp(0.0, 1.0),
+                        ..PixmapPaint::default()
+                    },
                     image_transform,
                     mask,
                 );
