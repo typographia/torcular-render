@@ -189,6 +189,7 @@ fn draw_op(
                     pixmap.as_ref(),
                     &PixmapPaint {
                         opacity: alpha.clamp(0.0, 1.0),
+                        quality: tiny_skia::FilterQuality::Bilinear,
                         ..PixmapPaint::default()
                     },
                     image_transform,
