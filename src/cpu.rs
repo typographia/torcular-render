@@ -291,10 +291,29 @@ fn draw_op(
 }
 
 fn decode_image(image: &ImageData) -> Option<Pixmap> {
+    let (width, height, mut rgba) = decode_image_rgba(image)?;
+    if let Some(smask) = &image.smask {
+        let (mask_width, mask_height, mask) = decode_image_rgba(smask)?;
+        for y in 0..height {
+            let my = (y as u64 * mask_height as u64 / height as u64) as u32;
+            for x in 0..width {
+                let mx = (x as u64 * mask_width as u64 / width as u64) as u32;
+                let mask_index = (my as usize * mask_width as usize + mx as usize) * 4;
+                let alpha = mask[mask_index] as u32;
+                let index = (y as usize * width as usize + x as usize) * 4;
+                rgba[index + 3] = ((rgba[index + 3] as u32 * alpha) / 255) as u8;
+            }
+        }
+    }
+    let size = IntSize::from_wh(width, height)?;
+    Pixmap::from_vec(rgba, size)
+}
+
+fn decode_image_rgba(image: &ImageData) -> Option<(u32, u32, Vec<u8>)> {
     if image.bits_per_component != 8 {
         return None;
     }
-    let (width, height, rgba) = match image.filter {
+    match image.filter {
         ImageFilter::Dct => {
             let mut decoder =
                 jpeg_decoder::Decoder::new(std::io::Cursor::new(image.data.as_slice()));
@@ -330,7 +349,7 @@ fn decode_image(image: &ImageData) -> Option<Pixmap> {
                 }
                 jpeg_decoder::PixelFormat::L16 => return None,
             }
-            (info.width as u32, info.height as u32, rgba)
+            Some((info.width as u32, info.height as u32, rgba))
         }
         ImageFilter::Raw => {
             let components = match image.color_space {
@@ -365,11 +384,9 @@ fn decode_image(image: &ImageData) -> Option<Pixmap> {
                     }
                 }
             }
-            (image.width, image.height, rgba)
+            Some((image.width, image.height, rgba))
         }
-    };
-    let size = IntSize::from_wh(width, height)?;
-    Pixmap::from_vec(rgba, size)
+    }
 }
 
 fn build_path(segments: &[PathSegment]) -> Option<tiny_skia::Path> {

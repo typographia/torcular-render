@@ -36,6 +36,8 @@ pub struct ImageData {
     pub color_space: ImageColorSpace,
     pub filter: ImageFilter,
     pub data: Arc<Vec<u8>>,
+    /// Optional `/SMask` grayscale image used as per-pixel alpha.
+    pub smask: Option<Arc<ImageData>>,
 }
 
 /// A shading's geometry.  Only axial shadings are lowered for now.
