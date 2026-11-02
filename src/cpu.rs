@@ -9,11 +9,14 @@
 use std::path::Path;
 
 use tiny_skia::{
-    Color, FillRule, IntSize, Mask, Paint, PathBuilder, Pixmap, PixmapPaint, Stroke, Transform,
+    Color, FillRule, GradientStop, IntSize, LinearGradient, Mask, Paint, PathBuilder, Pixmap,
+    PixmapPaint, SpreadMode, Stroke, Transform,
 };
 use torcular_layout::{PageBox, Point, Rect};
 
-use crate::{DisplayList, DrawOp, ImageColorSpace, ImageData, ImageFilter, PathSegment};
+use crate::{
+    DisplayList, DrawOp, ImageColorSpace, ImageData, ImageFilter, PathSegment, ShadingKind,
+};
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Viewport {
@@ -196,6 +199,45 @@ fn draw_op(
                 let mut paint = Paint::default();
                 paint.set_color(Color::from_rgba8(220, 220, 220, 255));
                 canvas.fill_path(&rect, &paint, FillRule::Winding, transform, mask);
+            }
+        }
+        DrawOp::Shading {
+            bbox,
+            shading,
+            alpha,
+        } => {
+            let ShadingKind::Axial { start, end } = shading.kind;
+            let stops = shading
+                .stops
+                .iter()
+                .map(|(position, color)| {
+                    GradientStop::new(
+                        position.clamp(0.0, 1.0),
+                        Color::from_rgba(
+                            color[0],
+                            color[1],
+                            color[2],
+                            (color[3] * alpha).clamp(0.0, 1.0),
+                        )
+                        .unwrap_or(Color::BLACK),
+                    )
+                })
+                .collect::<Vec<_>>();
+            let gradient = LinearGradient::new(
+                tiny_skia::Point::from_xy(start[0], start[1]),
+                tiny_skia::Point::from_xy(end[0], end[1]),
+                stops,
+                SpreadMode::Pad,
+                Transform::identity(),
+            );
+            if let Some(gradient) = gradient {
+                let path = rect_path(*bbox);
+                let paint = Paint {
+                    shader: gradient,
+                    anti_alias: true,
+                    ..Paint::default()
+                };
+                canvas.fill_path(&path, &paint, FillRule::Winding, transform, mask);
             }
         }
         DrawOp::Clip { bbox, ops } => {
@@ -383,7 +425,38 @@ fn color_from(rgba: [f32; 4]) -> Color {
 mod tests {
     use super::*;
     use crate::PathSegment;
+    use std::sync::Arc;
     use torcular_layout::{Point, Rect};
+
+    #[test]
+    fn an_axial_shading_interpolates_across_the_page() {
+        let list = DisplayList {
+            ops: vec![DrawOp::Shading {
+                bbox: Rect::new(0, 0, 100_000_000, 100_000_000),
+                shading: Arc::new(crate::ShadingData {
+                    kind: crate::ShadingKind::Axial {
+                        start: [0.0, 50.0],
+                        end: [100.0, 50.0],
+                    },
+                    stops: vec![(0.0, [1.0, 0.0, 0.0, 1.0]), (1.0, [0.0, 0.0, 1.0, 1.0])],
+                    extend: [true, true],
+                }),
+                alpha: 1.0,
+            }],
+        };
+        let viewport = Viewport {
+            x: 0.0,
+            y: 0.0,
+            width: 100.0,
+            height: 100.0,
+            scale: 1.0,
+        };
+        let pixmap = render(&list, &viewport).unwrap();
+        let left = (50 * pixmap.width() as usize + 5) * 4;
+        let right = (50 * pixmap.width() as usize + 95) * 4;
+        assert!(pixmap.data()[left] > pixmap.data()[left + 2]);
+        assert!(pixmap.data()[right + 2] > pixmap.data()[right]);
+    }
 
     #[test]
     fn a_clip_group_masks_outside_pixels() {

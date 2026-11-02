@@ -38,6 +38,20 @@ pub struct ImageData {
     pub data: Arc<Vec<u8>>,
 }
 
+/// A shading's geometry.  Only axial shadings are lowered for now.
+#[derive(Clone, Debug, PartialEq)]
+pub enum ShadingKind {
+    Axial { start: [f32; 2], end: [f32; 2] },
+}
+
+/// A shading with sampled colour stops.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ShadingData {
+    pub kind: ShadingKind,
+    pub stops: Vec<(f32, [f32; 4])>,
+    pub extend: [bool; 2],
+}
+
 /// One segment of a path in PDF user space.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum PathSegment {
@@ -78,6 +92,12 @@ pub enum DrawOp {
         image: Arc<ImageData>,
         alpha: f32,
     },
+    /// An axial/radial shading painted into `bbox`.
+    Shading {
+        bbox: Rect,
+        shading: Arc<ShadingData>,
+        alpha: f32,
+    },
     /// A clip group; ops inside are clipped to `bbox`.
     Clip { bbox: Rect, ops: Vec<DrawOp> },
 }
@@ -85,7 +105,10 @@ pub enum DrawOp {
 impl DrawOp {
     pub fn bbox(&self) -> Rect {
         match self {
-            Self::Path { bbox, .. } | Self::Image { bbox, .. } | Self::Clip { bbox, .. } => *bbox,
+            Self::Path { bbox, .. }
+            | Self::Image { bbox, .. }
+            | Self::Shading { bbox, .. }
+            | Self::Clip { bbox, .. } => *bbox,
             Self::GlyphRun { bbox, .. } => *bbox,
         }
     }
