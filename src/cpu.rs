@@ -255,6 +255,53 @@ fn draw_op(
                 canvas.fill_path(&path, &paint, FillRule::Winding, transform, mask);
             }
         }
+        DrawOp::SoftMask {
+            mask: mask_list,
+            luminance,
+            ops,
+        } => {
+            let mut mask_pixmap =
+                Pixmap::new(canvas.width(), canvas.height()).ok_or_else(|| RenderError {
+                    message: "cannot allocate a soft mask".to_string(),
+                })?;
+            {
+                let mut mask_canvas = mask_pixmap.as_mut();
+                for child in mask_list.ops.as_slice() {
+                    draw_op(&mut mask_canvas, child, transform, viewport, None)?;
+                }
+            }
+            let mut local = Mask::from_pixmap(
+                mask_pixmap.as_ref(),
+                if *luminance {
+                    tiny_skia::MaskType::Luminance
+                } else {
+                    tiny_skia::MaskType::Alpha
+                },
+            );
+            if let Some(parent) = mask {
+                for (dst, value) in local.data_mut().iter_mut().zip(parent.data()) {
+                    *dst = (*dst).min(*value);
+                }
+            }
+            let mut temp =
+                Pixmap::new(canvas.width(), canvas.height()).ok_or_else(|| RenderError {
+                    message: "cannot allocate a soft-masked group".to_string(),
+                })?;
+            {
+                let mut temp_canvas = temp.as_mut();
+                for child in ops {
+                    draw_op(&mut temp_canvas, child, transform, viewport, None)?;
+                }
+            }
+            canvas.draw_pixmap(
+                0,
+                0,
+                temp.as_ref(),
+                &PixmapPaint::default(),
+                Transform::identity(),
+                Some(&local),
+            );
+        }
         DrawOp::Group { alpha, ops } => {
             let mut temp =
                 Pixmap::new(canvas.width(), canvas.height()).ok_or_else(|| RenderError {
@@ -490,6 +537,44 @@ mod tests {
     use crate::PathSegment;
     use std::sync::Arc;
     use torcular_layout::{Point, Rect};
+
+    #[test]
+    fn a_soft_mask_modulates_the_group_alpha() {
+        let rect = |color: [f32; 4]| DrawOp::Path {
+            segments: vec![
+                PathSegment::MoveTo(Point::new(0, 0)),
+                PathSegment::LineTo(Point::new(100_000_000, 0)),
+                PathSegment::LineTo(Point::new(100_000_000, 100_000_000)),
+                PathSegment::LineTo(Point::new(0, 100_000_000)),
+                PathSegment::Close,
+            ],
+            bbox: Rect::new(0, 0, 100_000_000, 100_000_000),
+            fill: Some(color),
+            stroke: None,
+            width: 1.0,
+            even_odd: false,
+        };
+        let list = DisplayList {
+            ops: vec![DrawOp::SoftMask {
+                mask: Arc::new(DisplayList {
+                    ops: vec![rect([0.5, 0.5, 0.5, 1.0])],
+                }),
+                luminance: true,
+                ops: vec![rect([1.0, 0.0, 0.0, 1.0])],
+            }],
+        };
+        let viewport = Viewport {
+            x: 0.0,
+            y: 0.0,
+            width: 100.0,
+            height: 100.0,
+            scale: 1.0,
+        };
+        let pixmap = render(&list, &viewport).unwrap();
+        let offset = (50 * pixmap.width() as usize + 50) * 4;
+        let pixel = &pixmap.data()[offset..offset + 4];
+        assert!(pixel[0] > 240 && pixel[1] > 100 && pixel[1] < 160);
+    }
 
     #[test]
     fn a_transparency_group_blends_with_the_background() {

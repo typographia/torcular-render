@@ -111,6 +111,12 @@ pub enum DrawOp {
     },
     /// A transparency group with a constant alpha.
     Group { alpha: f32, ops: Vec<DrawOp> },
+    /// A soft-masked group.  `mask` is a display list rendered to a mask.
+    SoftMask {
+        mask: Arc<DisplayList>,
+        luminance: bool,
+        ops: Vec<DrawOp>,
+    },
     /// A clip group; ops inside are clipped to `bbox` (or the exact path in
     /// `segments` when present).
     Clip {
@@ -128,7 +134,7 @@ impl DrawOp {
             | Self::Shading { bbox, .. }
             | Self::Clip { bbox, .. } => *bbox,
             Self::GlyphRun { bbox, .. } => *bbox,
-            Self::Group { .. } => Rect::ZERO,
+            Self::Group { .. } | Self::SoftMask { .. } => Rect::ZERO,
         }
     }
 }
