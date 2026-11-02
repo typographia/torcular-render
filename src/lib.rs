@@ -111,8 +111,13 @@ pub enum DrawOp {
     },
     /// A transparency group with a constant alpha.
     Group { alpha: f32, ops: Vec<DrawOp> },
-    /// A clip group; ops inside are clipped to `bbox`.
-    Clip { bbox: Rect, ops: Vec<DrawOp> },
+    /// A clip group; ops inside are clipped to `bbox` (or the exact path in
+    /// `segments` when present).
+    Clip {
+        bbox: Rect,
+        segments: Vec<PathSegment>,
+        ops: Vec<DrawOp>,
+    },
 }
 
 impl DrawOp {

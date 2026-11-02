@@ -278,10 +278,18 @@ fn draw_op(
                 mask,
             );
         }
-        DrawOp::Clip { bbox, ops } => {
-            // The first clip implementation is rectangular: build a device
-            // mask from the clip bbox and intersect it with any parent mask.
-            let clip_path = rect_path(*bbox);
+        DrawOp::Clip {
+            bbox,
+            segments,
+            ops,
+        } => {
+            // Build a device mask from the exact clip path, or its bbox when
+            // the content supplied no segments.
+            let clip_path = if segments.is_empty() {
+                rect_path(*bbox)
+            } else {
+                build_path(segments).unwrap_or_else(|| rect_path(*bbox))
+            };
             let mut local =
                 Mask::new(canvas.width(), canvas.height()).ok_or_else(|| RenderError {
                     message: "cannot allocate a clip mask".to_string(),
@@ -552,6 +560,7 @@ mod tests {
         let list = DisplayList {
             ops: vec![DrawOp::Clip {
                 bbox: Rect::new(0, 0, 10_000_000, 10_000_000),
+                segments: Vec::new(),
                 ops: vec![DrawOp::Path {
                     segments: vec![
                         PathSegment::MoveTo(Point::new(0, 0)),
