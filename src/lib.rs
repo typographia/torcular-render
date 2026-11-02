@@ -4,11 +4,39 @@
 //! y-down flip.  A backend receives it after the viewport transform has been
 //! applied by the caller.
 
+use std::sync::Arc;
+
 use torcular_layout::{Point, Rect};
 
 pub mod cpu;
 
 pub use cpu::{render, write_png, RenderError, Viewport};
+
+/// The colour space of an image XObject.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ImageColorSpace {
+    Gray,
+    Rgb,
+    Cmyk,
+}
+
+/// Whether `ImageData::data` is raw decoded samples or a JPEG stream.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ImageFilter {
+    Raw,
+    Dct,
+}
+
+/// An image XObject ready for the renderer.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ImageData {
+    pub width: u32,
+    pub height: u32,
+    pub bits_per_component: u8,
+    pub color_space: ImageColorSpace,
+    pub filter: ImageFilter,
+    pub data: Arc<Vec<u8>>,
+}
 
 /// One segment of a path in PDF user space.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -44,8 +72,8 @@ pub enum DrawOp {
         text: String,
         bbox: Rect,
     },
-    /// A decoded image placed in a box.
-    Image { bbox: Rect, width: u32, height: u32 },
+    /// An image placed in a box.
+    Image { bbox: Rect, image: Arc<ImageData> },
     /// A clip group; ops inside are clipped to `bbox`.
     Clip { bbox: Rect, ops: Vec<DrawOp> },
 }

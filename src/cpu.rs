@@ -8,10 +8,12 @@
 
 use std::path::Path;
 
-use tiny_skia::{Color, FillRule, Paint, PathBuilder, Pixmap, Stroke, Transform};
+use tiny_skia::{
+    Color, FillRule, IntSize, Paint, PathBuilder, Pixmap, PixmapPaint, Stroke, Transform,
+};
 use torcular_layout::{PageBox, Point, Rect};
 
-use crate::{DisplayList, DrawOp, PathSegment};
+use crate::{DisplayList, DrawOp, ImageColorSpace, ImageData, ImageFilter, PathSegment};
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Viewport {
@@ -83,7 +85,7 @@ pub fn render(list: &DisplayList, viewport: &Viewport) -> Result<Pixmap, RenderE
     let transform = viewport.transform();
     let mut canvas = pixmap.as_mut();
     for op in &list.ops {
-        draw_op(&mut canvas, op, transform)?;
+        draw_op(&mut canvas, op, transform, viewport)?;
     }
     Ok(pixmap)
 }
@@ -111,6 +113,7 @@ fn draw_op(
     canvas: &mut tiny_skia::PixmapMut<'_>,
     op: &DrawOp,
     transform: Transform,
+    viewport: &Viewport,
 ) -> Result<(), RenderError> {
     match op {
         DrawOp::Path {
@@ -163,21 +166,125 @@ fn draw_op(
             };
             canvas.stroke_path(&rect, &paint, &stroke, transform, None);
         }
-        DrawOp::Image { bbox, .. } => {
-            let rect = rect_path(*bbox);
-            let mut paint = Paint::default();
-            paint.set_color(Color::from_rgba8(220, 220, 220, 255));
-            canvas.fill_path(&rect, &paint, FillRule::Winding, transform, None);
+        DrawOp::Image { bbox, image } => {
+            if let Some(pixmap) = decode_image(image) {
+                let left = bbox.left as f32 / 1_000_000.0;
+                let right = bbox.right as f32 / 1_000_000.0;
+                let top = bbox.top as f32 / 1_000_000.0;
+                let bottom = bbox.bottom as f32 / 1_000_000.0;
+                let x0 = (left - viewport.x) * viewport.scale;
+                let x1 = (right - viewport.x) * viewport.scale;
+                let y0 = (viewport.y + viewport.height - top) * viewport.scale;
+                let y1 = (viewport.y + viewport.height - bottom) * viewport.scale;
+                let sx = (x1 - x0) / pixmap.width() as f32;
+                let sy = (y1 - y0) / pixmap.height() as f32;
+                let image_transform = Transform::from_row(sx, 0.0, 0.0, sy, x0, y0);
+                canvas.draw_pixmap(
+                    0,
+                    0,
+                    pixmap.as_ref(),
+                    &PixmapPaint::default(),
+                    image_transform,
+                    None,
+                );
+            } else {
+                let rect = rect_path(*bbox);
+                let mut paint = Paint::default();
+                paint.set_color(Color::from_rgba8(220, 220, 220, 255));
+                canvas.fill_path(&rect, &paint, FillRule::Winding, transform, None);
+            }
         }
         DrawOp::Clip { ops, .. } => {
             // Clipping is not lowered yet; draw the children so the page is
             // still inspectable.
             for child in ops {
-                draw_op(canvas, child, transform)?;
+                draw_op(canvas, child, transform, viewport)?;
             }
         }
     }
     Ok(())
+}
+
+fn decode_image(image: &ImageData) -> Option<Pixmap> {
+    if image.bits_per_component != 8 {
+        return None;
+    }
+    let (width, height, rgba) = match image.filter {
+        ImageFilter::Dct => {
+            let mut decoder =
+                jpeg_decoder::Decoder::new(std::io::Cursor::new(image.data.as_slice()));
+            let pixels = decoder.decode().ok()?;
+            let info = decoder.info()?;
+            let mut rgba = Vec::with_capacity(info.width as usize * info.height as usize * 4);
+            match info.pixel_format {
+                jpeg_decoder::PixelFormat::L8 => {
+                    for value in pixels {
+                        rgba.extend_from_slice(&[value, value, value, 255]);
+                    }
+                }
+                jpeg_decoder::PixelFormat::RGB24 => {
+                    let (pixels, _) = pixels.as_chunks::<3>();
+                    for pixel in pixels {
+                        rgba.extend_from_slice(&[pixel[0], pixel[1], pixel[2], 255]);
+                    }
+                }
+                jpeg_decoder::PixelFormat::CMYK32 => {
+                    let (pixels, _) = pixels.as_chunks::<4>();
+                    for pixel in pixels {
+                        let c = pixel[0] as u16;
+                        let m = pixel[1] as u16;
+                        let y = pixel[2] as u16;
+                        let k = pixel[3] as u16;
+                        rgba.extend_from_slice(&[
+                            ((255 - c) * (255 - k) / 255) as u8,
+                            ((255 - m) * (255 - k) / 255) as u8,
+                            ((255 - y) * (255 - k) / 255) as u8,
+                            255,
+                        ]);
+                    }
+                }
+                jpeg_decoder::PixelFormat::L16 => return None,
+            }
+            (info.width as u32, info.height as u32, rgba)
+        }
+        ImageFilter::Raw => {
+            let components = match image.color_space {
+                ImageColorSpace::Gray => 1,
+                ImageColorSpace::Rgb => 3,
+                ImageColorSpace::Cmyk => 4,
+            };
+            let expected = image.width as usize * image.height as usize * components;
+            if image.data.len() < expected {
+                return None;
+            }
+            let mut rgba = Vec::with_capacity(image.width as usize * image.height as usize * 4);
+            for pixel in image.data[..expected].chunks_exact(components) {
+                match image.color_space {
+                    ImageColorSpace::Gray => {
+                        rgba.extend_from_slice(&[pixel[0], pixel[0], pixel[0], 255]);
+                    }
+                    ImageColorSpace::Rgb => {
+                        rgba.extend_from_slice(&[pixel[0], pixel[1], pixel[2], 255]);
+                    }
+                    ImageColorSpace::Cmyk => {
+                        let c = pixel[0] as u16;
+                        let m = pixel[1] as u16;
+                        let y = pixel[2] as u16;
+                        let k = pixel[3] as u16;
+                        rgba.extend_from_slice(&[
+                            ((255 - c) * (255 - k) / 255) as u8,
+                            ((255 - m) * (255 - k) / 255) as u8,
+                            ((255 - y) * (255 - k) / 255) as u8,
+                            255,
+                        ]);
+                    }
+                }
+            }
+            (image.width, image.height, rgba)
+        }
+    };
+    let size = IntSize::from_wh(width, height)?;
+    Pixmap::from_vec(rgba, size)
 }
 
 fn build_path(segments: &[PathSegment]) -> Option<tiny_skia::Path> {
