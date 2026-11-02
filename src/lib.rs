@@ -41,7 +41,16 @@ pub struct ImageData {
 /// A shading's geometry.  Only axial shadings are lowered for now.
 #[derive(Clone, Debug, PartialEq)]
 pub enum ShadingKind {
-    Axial { start: [f32; 2], end: [f32; 2] },
+    Axial {
+        start: [f32; 2],
+        end: [f32; 2],
+    },
+    Radial {
+        start: [f32; 2],
+        start_radius: f32,
+        end: [f32; 2],
+        end_radius: f32,
+    },
 }
 
 /// A shading with sampled colour stops.

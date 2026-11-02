@@ -10,7 +10,7 @@ use std::path::Path;
 
 use tiny_skia::{
     Color, FillRule, GradientStop, IntSize, LinearGradient, Mask, Paint, PathBuilder, Pixmap,
-    PixmapPaint, SpreadMode, Stroke, Transform,
+    PixmapPaint, RadialGradient, SpreadMode, Stroke, Transform,
 };
 use torcular_layout::{PageBox, Point, Rect};
 
@@ -206,7 +206,6 @@ fn draw_op(
             shading,
             alpha,
         } => {
-            let ShadingKind::Axial { start, end } = shading.kind;
             let stops = shading
                 .stops
                 .iter()
@@ -223,13 +222,29 @@ fn draw_op(
                     )
                 })
                 .collect::<Vec<_>>();
-            let gradient = LinearGradient::new(
-                tiny_skia::Point::from_xy(start[0], start[1]),
-                tiny_skia::Point::from_xy(end[0], end[1]),
-                stops,
-                SpreadMode::Pad,
-                Transform::identity(),
-            );
+            let gradient = match shading.kind {
+                ShadingKind::Axial { start, end } => LinearGradient::new(
+                    tiny_skia::Point::from_xy(start[0], start[1]),
+                    tiny_skia::Point::from_xy(end[0], end[1]),
+                    stops,
+                    SpreadMode::Pad,
+                    Transform::identity(),
+                ),
+                ShadingKind::Radial {
+                    start,
+                    start_radius,
+                    end,
+                    end_radius,
+                } => RadialGradient::new(
+                    tiny_skia::Point::from_xy(start[0], start[1]),
+                    start_radius,
+                    tiny_skia::Point::from_xy(end[0], end[1]),
+                    end_radius,
+                    stops,
+                    SpreadMode::Pad,
+                    Transform::identity(),
+                ),
+            };
             if let Some(gradient) = gradient {
                 let path = rect_path(*bbox);
                 let paint = Paint {
