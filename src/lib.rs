@@ -109,6 +109,8 @@ pub enum DrawOp {
         shading: Arc<ShadingData>,
         alpha: f32,
     },
+    /// A transparency group with a constant alpha.
+    Group { alpha: f32, ops: Vec<DrawOp> },
     /// A clip group; ops inside are clipped to `bbox`.
     Clip { bbox: Rect, ops: Vec<DrawOp> },
 }
@@ -121,6 +123,7 @@ impl DrawOp {
             | Self::Shading { bbox, .. }
             | Self::Clip { bbox, .. } => *bbox,
             Self::GlyphRun { bbox, .. } => *bbox,
+            Self::Group { .. } => Rect::ZERO,
         }
     }
 }

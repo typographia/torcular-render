@@ -255,6 +255,29 @@ fn draw_op(
                 canvas.fill_path(&path, &paint, FillRule::Winding, transform, mask);
             }
         }
+        DrawOp::Group { alpha, ops } => {
+            let mut temp =
+                Pixmap::new(canvas.width(), canvas.height()).ok_or_else(|| RenderError {
+                    message: "cannot allocate a transparency group".to_string(),
+                })?;
+            {
+                let mut temp_canvas = temp.as_mut();
+                for child in ops {
+                    draw_op(&mut temp_canvas, child, transform, viewport, None)?;
+                }
+            }
+            canvas.draw_pixmap(
+                0,
+                0,
+                temp.as_ref(),
+                &PixmapPaint {
+                    opacity: alpha.clamp(0.0, 1.0),
+                    ..PixmapPaint::default()
+                },
+                Transform::identity(),
+                mask,
+            );
+        }
         DrawOp::Clip { bbox, ops } => {
             // The first clip implementation is rectangular: build a device
             // mask from the clip bbox and intersect it with any parent mask.
@@ -459,6 +482,40 @@ mod tests {
     use crate::PathSegment;
     use std::sync::Arc;
     use torcular_layout::{Point, Rect};
+
+    #[test]
+    fn a_transparency_group_blends_with_the_background() {
+        let list = DisplayList {
+            ops: vec![DrawOp::Group {
+                alpha: 0.5,
+                ops: vec![DrawOp::Path {
+                    segments: vec![
+                        PathSegment::MoveTo(Point::new(0, 0)),
+                        PathSegment::LineTo(Point::new(100_000_000, 0)),
+                        PathSegment::LineTo(Point::new(100_000_000, 100_000_000)),
+                        PathSegment::LineTo(Point::new(0, 100_000_000)),
+                        PathSegment::Close,
+                    ],
+                    bbox: Rect::new(0, 0, 100_000_000, 100_000_000),
+                    fill: Some([1.0, 0.0, 0.0, 1.0]),
+                    stroke: None,
+                    width: 1.0,
+                    even_odd: false,
+                }],
+            }],
+        };
+        let viewport = Viewport {
+            x: 0.0,
+            y: 0.0,
+            width: 100.0,
+            height: 100.0,
+            scale: 1.0,
+        };
+        let pixmap = render(&list, &viewport).unwrap();
+        let offset = (50 * pixmap.width() as usize + 50) * 4;
+        let pixel = &pixmap.data()[offset..offset + 4];
+        assert!(pixel[0] > 240 && pixel[1] > 100 && pixel[1] < 160);
+    }
 
     #[test]
     fn an_axial_shading_interpolates_across_the_page() {
