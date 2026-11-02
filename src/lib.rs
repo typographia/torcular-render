@@ -6,16 +6,35 @@
 
 use torcular_layout::{Point, Rect};
 
+pub mod cpu;
+
+pub use cpu::{render, write_png, RenderError, Viewport};
+
+/// One segment of a path in PDF user space.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum PathSegment {
+    MoveTo(Point),
+    LineTo(Point),
+    CubicTo {
+        control1: Point,
+        control2: Point,
+        to: Point,
+    },
+    Close,
+}
+
 /// One resolved draw operation.  Order is meaning and must not be changed by
 /// a backend.
 #[derive(Clone, Debug, PartialEq)]
 pub enum DrawOp {
     /// A filled or stroked path, already flattened to page coordinates.
     Path {
+        segments: Vec<PathSegment>,
         bbox: Rect,
         fill: Option<[f32; 4]>,
         stroke: Option<[f32; 4]>,
         width: f32,
+        even_odd: bool,
     },
     /// A run of glyphs with resolved positions and a font reference.
     GlyphRun {
@@ -23,11 +42,21 @@ pub enum DrawOp {
         size: f64,
         origin: Point,
         text: String,
+        bbox: Rect,
     },
     /// A decoded image placed in a box.
     Image { bbox: Rect, width: u32, height: u32 },
     /// A clip group; ops inside are clipped to `bbox`.
     Clip { bbox: Rect, ops: Vec<DrawOp> },
+}
+
+impl DrawOp {
+    pub fn bbox(&self) -> Rect {
+        match self {
+            Self::Path { bbox, .. } | Self::Image { bbox, .. } | Self::Clip { bbox, .. } => *bbox,
+            Self::GlyphRun { bbox, .. } => *bbox,
+        }
+    }
 }
 
 /// A page's ordered drawing operations.
@@ -84,12 +113,14 @@ mod tests {
             size: 12.0,
             origin: Point::new(0, 0),
             text: "A".into(),
+            bbox: Rect::new(0, 0, 7_000_000, 10_000_000),
         });
         list.push(DrawOp::GlyphRun {
             font: "F1".into(),
             size: 12.0,
             origin: Point::new(10, 0),
             text: "B".into(),
+            bbox: Rect::new(10, 0, 17_000_000, 10_000_000),
         });
         assert_eq!(list.ops.len(), 2);
     }
