@@ -1,0 +1,12 @@
+[package]
+name = "torcular-render"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+torcular-layout = { path = "../torcular-layout" }
+
+[lints]
+workspace = true

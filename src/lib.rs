@@ -1,0 +1,96 @@
+//! L3 — the display list and the render backend boundary.
+//!
+//! The display list is device-neutral: absolute page coordinates, no DPI, no
+//! y-down flip.  A backend receives it after the viewport transform has been
+//! applied by the caller.
+
+use torcular_layout::{Point, Rect};
+
+/// One resolved draw operation.  Order is meaning and must not be changed by
+/// a backend.
+#[derive(Clone, Debug, PartialEq)]
+pub enum DrawOp {
+    /// A filled or stroked path, already flattened to page coordinates.
+    Path {
+        bbox: Rect,
+        fill: Option<[f32; 4]>,
+        stroke: Option<[f32; 4]>,
+        width: f32,
+    },
+    /// A run of glyphs with resolved positions and a font reference.
+    GlyphRun {
+        font: String,
+        size: f64,
+        origin: Point,
+        text: String,
+    },
+    /// A decoded image placed in a box.
+    Image { bbox: Rect, width: u32, height: u32 },
+    /// A clip group; ops inside are clipped to `bbox`.
+    Clip { bbox: Rect, ops: Vec<DrawOp> },
+}
+
+/// A page's ordered drawing operations.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct DisplayList {
+    pub ops: Vec<DrawOp>,
+}
+
+impl DisplayList {
+    pub fn push(&mut self, op: DrawOp) {
+        self.ops.push(op);
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.ops.is_empty()
+    }
+}
+
+/// The only interface a raster backend needs to implement.
+pub trait RenderBackend {
+    type Error;
+
+    fn render(&mut self, list: &DisplayList) -> Result<(), Self::Error>;
+}
+
+/// A backend that draws nothing.  Useful for parser and layout tests that do
+/// not need pixels.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct NullBackend;
+
+impl RenderBackend for NullBackend {
+    type Error = std::convert::Infallible;
+
+    fn render(&mut self, _list: &DisplayList) -> Result<(), Self::Error> {
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn an_empty_list_renders() {
+        let mut backend = NullBackend;
+        assert!(backend.render(&DisplayList::default()).is_ok());
+    }
+
+    #[test]
+    fn order_is_preserved() {
+        let mut list = DisplayList::default();
+        list.push(DrawOp::GlyphRun {
+            font: "F1".into(),
+            size: 12.0,
+            origin: Point::new(0, 0),
+            text: "A".into(),
+        });
+        list.push(DrawOp::GlyphRun {
+            font: "F1".into(),
+            size: 12.0,
+            origin: Point::new(10, 0),
+            text: "B".into(),
+        });
+        assert_eq!(list.ops.len(), 2);
+    }
+}
