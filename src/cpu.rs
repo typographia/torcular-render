@@ -9,7 +9,7 @@
 use std::path::Path;
 
 use tiny_skia::{
-    Color, FillRule, IntSize, Paint, PathBuilder, Pixmap, PixmapPaint, Stroke, Transform,
+    Color, FillRule, IntSize, Mask, Paint, PathBuilder, Pixmap, PixmapPaint, Stroke, Transform,
 };
 use torcular_layout::{PageBox, Point, Rect};
 
@@ -85,7 +85,7 @@ pub fn render(list: &DisplayList, viewport: &Viewport) -> Result<Pixmap, RenderE
     let transform = viewport.transform();
     let mut canvas = pixmap.as_mut();
     for op in &list.ops {
-        draw_op(&mut canvas, op, transform, viewport)?;
+        draw_op(&mut canvas, op, transform, viewport, None)?;
     }
     Ok(pixmap)
 }
@@ -114,6 +114,7 @@ fn draw_op(
     op: &DrawOp,
     transform: Transform,
     viewport: &Viewport,
+    mask: Option<&Mask>,
 ) -> Result<(), RenderError> {
     match op {
         DrawOp::Path {
@@ -136,7 +137,7 @@ fn draw_op(
                 } else {
                     FillRule::Winding
                 };
-                canvas.fill_path(&path, &paint, rule, transform, None);
+                canvas.fill_path(&path, &paint, rule, transform, mask);
             }
             if let Some(color) = stroke {
                 let mut paint = Paint::default();
@@ -146,7 +147,7 @@ fn draw_op(
                     width: width.max(0.05),
                     ..Stroke::default()
                 };
-                canvas.stroke_path(&path, &paint, &stroke, transform, None);
+                canvas.stroke_path(&path, &paint, &stroke, transform, mask);
             }
         }
         DrawOp::GlyphRun { bbox, .. } => {
@@ -157,14 +158,14 @@ fn draw_op(
             let mut paint = Paint::default();
             paint.set_color(Color::from_rgba8(0, 0, 0, 20));
             paint.anti_alias = true;
-            canvas.fill_path(&rect, &paint, FillRule::Winding, transform, None);
+            canvas.fill_path(&rect, &paint, FillRule::Winding, transform, mask);
             let mut paint = Paint::default();
             paint.set_color(Color::from_rgba8(0, 0, 0, 40));
             let stroke = Stroke {
                 width: 0.3,
                 ..Stroke::default()
             };
-            canvas.stroke_path(&rect, &paint, &stroke, transform, None);
+            canvas.stroke_path(&rect, &paint, &stroke, transform, mask);
         }
         DrawOp::Image { bbox, image } => {
             if let Some(pixmap) = decode_image(image) {
@@ -185,20 +186,44 @@ fn draw_op(
                     pixmap.as_ref(),
                     &PixmapPaint::default(),
                     image_transform,
-                    None,
+                    mask,
                 );
             } else {
                 let rect = rect_path(*bbox);
                 let mut paint = Paint::default();
                 paint.set_color(Color::from_rgba8(220, 220, 220, 255));
-                canvas.fill_path(&rect, &paint, FillRule::Winding, transform, None);
+                canvas.fill_path(&rect, &paint, FillRule::Winding, transform, mask);
             }
         }
-        DrawOp::Clip { ops, .. } => {
-            // Clipping is not lowered yet; draw the children so the page is
-            // still inspectable.
+        DrawOp::Clip { bbox, ops } => {
+            // The first clip implementation is rectangular: build a device
+            // mask from the clip bbox and intersect it with any parent mask.
+            let clip_path = rect_path(*bbox);
+            let mut local =
+                Mask::new(canvas.width(), canvas.height()).ok_or_else(|| RenderError {
+                    message: "cannot allocate a clip mask".to_string(),
+                })?;
+            local.fill_path(&clip_path, FillRule::Winding, true, transform);
+            let combined = match mask {
+                Some(parent) => {
+                    let mut combined =
+                        Mask::new(canvas.width(), canvas.height()).ok_or_else(|| RenderError {
+                            message: "cannot allocate a clip mask".to_string(),
+                        })?;
+                    for ((dst, a), b) in combined
+                        .data_mut()
+                        .iter_mut()
+                        .zip(parent.data())
+                        .zip(local.data())
+                    {
+                        *dst = (*a).min(*b);
+                    }
+                    combined
+                }
+                None => local,
+            };
             for child in ops {
-                draw_op(canvas, child, transform, viewport)?;
+                draw_op(canvas, child, transform, viewport, Some(&combined))?;
             }
         }
     }
@@ -356,6 +381,41 @@ mod tests {
     use super::*;
     use crate::PathSegment;
     use torcular_layout::{Point, Rect};
+
+    #[test]
+    fn a_clip_group_masks_outside_pixels() {
+        let list = DisplayList {
+            ops: vec![DrawOp::Clip {
+                bbox: Rect::new(0, 0, 10_000_000, 10_000_000),
+                ops: vec![DrawOp::Path {
+                    segments: vec![
+                        PathSegment::MoveTo(Point::new(0, 0)),
+                        PathSegment::LineTo(Point::new(100_000_000, 0)),
+                        PathSegment::LineTo(Point::new(100_000_000, 100_000_000)),
+                        PathSegment::LineTo(Point::new(0, 100_000_000)),
+                        PathSegment::Close,
+                    ],
+                    bbox: Rect::new(0, 0, 100_000_000, 100_000_000),
+                    fill: Some([1.0, 0.0, 0.0, 1.0]),
+                    stroke: None,
+                    width: 1.0,
+                    even_odd: false,
+                }],
+            }],
+        };
+        let viewport = Viewport {
+            x: 0.0,
+            y: 0.0,
+            width: 100.0,
+            height: 100.0,
+            scale: 1.0,
+        };
+        let pixmap = render(&list, &viewport).unwrap();
+        let inside = (95 * pixmap.width() as usize + 5) * 4;
+        let outside = (50 * pixmap.width() as usize + 50) * 4;
+        assert_eq!(&pixmap.data()[inside..inside + 4], &[255, 0, 0, 255]);
+        assert_eq!(&pixmap.data()[outside..outside + 4], &[255, 255, 255, 255]);
+    }
 
     #[test]
     fn a_filled_rectangle_reaches_the_pixmap() {
