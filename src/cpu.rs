@@ -303,7 +303,7 @@ fn draw_op(
                 Some(&local),
             );
         }
-        DrawOp::Group { alpha, ops } => {
+        DrawOp::Group { alpha, blend, ops } => {
             let mut temp =
                 Pixmap::new(canvas.width(), canvas.height()).ok_or_else(|| RenderError {
                     message: "cannot allocate a transparency group".to_string(),
@@ -320,6 +320,7 @@ fn draw_op(
                 temp.as_ref(),
                 &PixmapPaint {
                     opacity: alpha.clamp(0.0, 1.0),
+                    blend_mode: blend_mode(*blend),
                     ..PixmapPaint::default()
                 },
                 Transform::identity(),
@@ -367,6 +368,29 @@ fn draw_op(
         }
     }
     Ok(())
+}
+
+fn blend_mode(mode: crate::BlendMode) -> tiny_skia::BlendMode {
+    use crate::BlendMode as B;
+    use tiny_skia::BlendMode as T;
+    match mode {
+        B::Normal => T::SourceOver,
+        B::Multiply => T::Multiply,
+        B::Screen => T::Screen,
+        B::Overlay => T::Overlay,
+        B::Darken => T::Darken,
+        B::Lighten => T::Lighten,
+        B::ColorDodge => T::ColorDodge,
+        B::ColorBurn => T::ColorBurn,
+        B::HardLight => T::HardLight,
+        B::SoftLight => T::SoftLight,
+        B::Difference => T::Difference,
+        B::Exclusion => T::Exclusion,
+        B::Hue => T::Hue,
+        B::Saturation => T::Saturation,
+        B::Color => T::Color,
+        B::Luminosity => T::Luminosity,
+    }
 }
 
 fn decode_image(image: &ImageData) -> Option<Pixmap> {
@@ -582,6 +606,7 @@ mod tests {
         let list = DisplayList {
             ops: vec![DrawOp::Group {
                 alpha: 0.5,
+                blend: crate::BlendMode::Normal,
                 ops: vec![DrawOp::Path {
                     segments: vec![
                         PathSegment::MoveTo(Point::new(0, 0)),

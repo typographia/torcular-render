@@ -40,6 +40,51 @@ pub struct ImageData {
     pub smask: Option<Arc<ImageData>>,
 }
 
+/// The blend modes Torcular currently understands.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum BlendMode {
+    #[default]
+    Normal,
+    Multiply,
+    Screen,
+    Overlay,
+    Darken,
+    Lighten,
+    ColorDodge,
+    ColorBurn,
+    HardLight,
+    SoftLight,
+    Difference,
+    Exclusion,
+    Hue,
+    Saturation,
+    Color,
+    Luminosity,
+}
+
+impl BlendMode {
+    pub fn from_pdf_name(name: &[u8]) -> Self {
+        match name {
+            b"Multiply" => Self::Multiply,
+            b"Screen" => Self::Screen,
+            b"Overlay" => Self::Overlay,
+            b"Darken" => Self::Darken,
+            b"Lighten" => Self::Lighten,
+            b"ColorDodge" => Self::ColorDodge,
+            b"ColorBurn" => Self::ColorBurn,
+            b"HardLight" => Self::HardLight,
+            b"SoftLight" => Self::SoftLight,
+            b"Difference" => Self::Difference,
+            b"Exclusion" => Self::Exclusion,
+            b"Hue" => Self::Hue,
+            b"Saturation" => Self::Saturation,
+            b"Color" => Self::Color,
+            b"Luminosity" => Self::Luminosity,
+            _ => Self::Normal,
+        }
+    }
+}
+
 /// A shading's geometry.  Only axial shadings are lowered for now.
 #[derive(Clone, Debug, PartialEq)]
 pub enum ShadingKind {
@@ -109,8 +154,12 @@ pub enum DrawOp {
         shading: Arc<ShadingData>,
         alpha: f32,
     },
-    /// A transparency group with a constant alpha.
-    Group { alpha: f32, ops: Vec<DrawOp> },
+    /// A transparency group with a constant alpha and blend mode.
+    Group {
+        alpha: f32,
+        blend: BlendMode,
+        ops: Vec<DrawOp>,
+    },
     /// A soft-masked group.  `mask` is a display list rendered to a mask.
     SoftMask {
         mask: Arc<DisplayList>,
