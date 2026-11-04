@@ -18,6 +18,7 @@ pub enum ImageColorSpace {
     Gray,
     Rgb,
     Cmyk,
+    Indexed,
 }
 
 /// Whether `ImageData::data` is raw decoded samples or a JPEG stream.
@@ -36,6 +37,10 @@ pub struct ImageData {
     pub color_space: ImageColorSpace,
     pub filter: ImageFilter,
     pub data: Arc<Vec<u8>>,
+    /// RGB palette for an `/Indexed` image, one entry per sample value.
+    pub palette: Option<Arc<Vec<[u8; 3]>>>,
+    /// `/Mask` colour-key ranges, alternating minimum and maximum.
+    pub mask_ranges: Option<Arc<Vec<i64>>>,
     /// Optional `/SMask` grayscale image used as per-pixel alpha.
     pub smask: Option<Arc<ImageData>>,
 }

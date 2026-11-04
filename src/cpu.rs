@@ -30,6 +30,8 @@ pub struct Viewport {
     pub height: f32,
     /// Device pixels per point.
     pub scale: f32,
+    /// Page `/Rotate` in degrees, normalized to 0, 90, 180 or 270.
+    pub rotate: i32,
 }
 
 impl Viewport {
@@ -41,26 +43,39 @@ impl Viewport {
             width: page.crop.width() as f32 / 1_000_000.0,
             height: page.crop.height() as f32 / 1_000_000.0,
             scale,
+            rotate: page.rotate.rem_euclid(360),
         }
     }
 
     pub fn pixel_width(&self) -> u32 {
-        (self.width * self.scale).ceil().max(1.0) as u32
+        let width = if self.rotate == 90 || self.rotate == 270 {
+            self.height
+        } else {
+            self.width
+        };
+        (width * self.scale).ceil().max(1.0) as u32
     }
 
     pub fn pixel_height(&self) -> u32 {
-        (self.height * self.scale).ceil().max(1.0) as u32
+        let height = if self.rotate == 90 || self.rotate == 270 {
+            self.width
+        } else {
+            self.height
+        };
+        (height * self.scale).ceil().max(1.0) as u32
     }
 
     fn transform(&self) -> Transform {
-        Transform::from_row(
-            self.scale,
-            0.0,
-            0.0,
-            -self.scale,
-            -self.x * self.scale,
-            (self.y + self.height) * self.scale,
-        )
+        let left = self.x * self.scale;
+        let bottom = self.y * self.scale;
+        let right = (self.x + self.width) * self.scale;
+        let top = (self.y + self.height) * self.scale;
+        match self.rotate {
+            90 => Transform::from_row(0.0, self.scale, self.scale, 0.0, -bottom, -left),
+            180 => Transform::from_row(-self.scale, 0.0, 0.0, self.scale, right, -bottom),
+            270 => Transform::from_row(0.0, -self.scale, -self.scale, 0.0, top, right),
+            _ => Transform::from_row(self.scale, 0.0, 0.0, -self.scale, -left, top),
+        }
     }
 }
 
@@ -189,7 +204,7 @@ fn draw_op(
                     pixmap.as_ref(),
                     &PixmapPaint {
                         opacity: alpha.clamp(0.0, 1.0),
-                        quality: tiny_skia::FilterQuality::Bilinear,
+                        quality: tiny_skia::FilterQuality::Nearest,
                         ..PixmapPaint::default()
                     },
                     image_transform,
@@ -413,9 +428,6 @@ fn decode_image(image: &ImageData) -> Option<Pixmap> {
 }
 
 fn decode_image_rgba(image: &ImageData) -> Option<(u32, u32, Vec<u8>)> {
-    if image.bits_per_component != 8 {
-        return None;
-    }
     match image.filter {
         ImageFilter::Dct => {
             let mut decoder =
@@ -454,42 +466,110 @@ fn decode_image_rgba(image: &ImageData) -> Option<(u32, u32, Vec<u8>)> {
             }
             Some((info.width as u32, info.height as u32, rgba))
         }
-        ImageFilter::Raw => {
-            let components = match image.color_space {
-                ImageColorSpace::Gray => 1,
-                ImageColorSpace::Rgb => 3,
-                ImageColorSpace::Cmyk => 4,
-            };
-            let expected = image.width as usize * image.height as usize * components;
-            if image.data.len() < expected {
-                return None;
+        ImageFilter::Raw => decode_raw_image_rgba(image),
+    }
+}
+
+fn decode_raw_image_rgba(image: &ImageData) -> Option<(u32, u32, Vec<u8>)> {
+    let width = image.width as usize;
+    let height = image.height as usize;
+    let bits = image.bits_per_component as usize;
+    if width == 0 || height == 0 || !(1..=16).contains(&bits) {
+        return None;
+    }
+    let components = match image.color_space {
+        ImageColorSpace::Gray | ImageColorSpace::Indexed => 1,
+        ImageColorSpace::Rgb => 3,
+        ImageColorSpace::Cmyk => 4,
+    };
+    let row_bytes = (width * components * bits).div_ceil(8);
+    if image.data.len() < row_bytes * height {
+        return None;
+    }
+    let maximum = (1u32 << bits) - 1;
+    let to_byte = |value: u32| -> u8 {
+        match bits {
+            8 => value as u8,
+            16 => (value >> 8) as u8,
+            _ => ((value * 255 + maximum / 2) / maximum) as u8,
+        }
+    };
+    let mut rgba = Vec::with_capacity(width * height * 4);
+    for y in 0..height {
+        let row_start = y * row_bytes * 8;
+        for x in 0..width {
+            let mut samples = [0u32; 4];
+            for (component, sample) in samples.iter_mut().enumerate().take(components) {
+                let bit = row_start + (x * components + component) * bits;
+                let mut value = 0u32;
+                for offset in 0..bits {
+                    let position = bit + offset;
+                    let byte = image.data[position / 8];
+                    value = (value << 1) | u32::from((byte >> (7 - position % 8)) & 1);
+                }
+                *sample = value;
             }
-            let mut rgba = Vec::with_capacity(image.width as usize * image.height as usize * 4);
-            for pixel in image.data[..expected].chunks_exact(components) {
-                match image.color_space {
-                    ImageColorSpace::Gray => {
-                        rgba.extend_from_slice(&[pixel[0], pixel[0], pixel[0], 255]);
-                    }
-                    ImageColorSpace::Rgb => {
-                        rgba.extend_from_slice(&[pixel[0], pixel[1], pixel[2], 255]);
-                    }
-                    ImageColorSpace::Cmyk => {
-                        let c = pixel[0] as u16;
-                        let m = pixel[1] as u16;
-                        let y = pixel[2] as u16;
-                        let k = pixel[3] as u16;
-                        rgba.extend_from_slice(&[
-                            ((255 - c) * (255 - k) / 255) as u8,
-                            ((255 - m) * (255 - k) / 255) as u8,
-                            ((255 - y) * (255 - k) / 255) as u8,
-                            255,
-                        ]);
-                    }
+            let alpha_index = rgba.len() + 3;
+            match image.color_space {
+                ImageColorSpace::Indexed => {
+                    let entry = image
+                        .palette
+                        .as_ref()
+                        .and_then(|palette| palette.get(samples[0] as usize))
+                        .copied()
+                        .unwrap_or([0, 0, 0]);
+                    rgba.extend_from_slice(&[entry[0], entry[1], entry[2], 255]);
+                }
+                ImageColorSpace::Gray => {
+                    let gray = to_byte(samples[0]);
+                    rgba.extend_from_slice(&[gray, gray, gray, 255]);
+                }
+                ImageColorSpace::Rgb => {
+                    rgba.extend_from_slice(&[
+                        to_byte(samples[0]),
+                        to_byte(samples[1]),
+                        to_byte(samples[2]),
+                        255,
+                    ]);
+                }
+                ImageColorSpace::Cmyk => {
+                    let c = to_byte(samples[0]) as u16;
+                    let m = to_byte(samples[1]) as u16;
+                    let y = to_byte(samples[2]) as u16;
+                    let k = to_byte(samples[3]) as u16;
+                    rgba.extend_from_slice(&[
+                        ((255 - c) * (255 - k) / 255) as u8,
+                        ((255 - m) * (255 - k) / 255) as u8,
+                        ((255 - y) * (255 - k) / 255) as u8,
+                        255,
+                    ]);
                 }
             }
-            Some((image.width, image.height, rgba))
+            if let Some(ranges) = &image.mask_ranges {
+                let values: Vec<i64> = match image.color_space {
+                    ImageColorSpace::Indexed => rgba[alpha_index - 3..alpha_index]
+                        .iter()
+                        .map(|value| i64::from(*value))
+                        .collect(),
+                    ImageColorSpace::Gray => vec![i64::from(samples[0])],
+                    ImageColorSpace::Rgb => {
+                        samples[..3].iter().map(|value| i64::from(*value)).collect()
+                    }
+                    ImageColorSpace::Cmyk => {
+                        samples[..4].iter().map(|value| i64::from(*value)).collect()
+                    }
+                };
+                let masked = values.len() * 2 <= ranges.len()
+                    && values.iter().enumerate().all(|(index, value)| {
+                        ranges[index * 2] <= *value && *value <= ranges[index * 2 + 1]
+                    });
+                if masked {
+                    rgba[alpha_index] = 0;
+                }
+            }
         }
     }
+    Some((width as u32, height as u32, rgba))
 }
 
 fn build_path(segments: &[PathSegment]) -> Option<tiny_skia::Path> {
@@ -564,6 +644,34 @@ mod tests {
     use torcular_layout::{Point, Rect};
 
     #[test]
+    fn rotated_viewport_swaps_pixel_dimensions() {
+        let page = PageBox {
+            rotate: 90,
+            ..PageBox::default()
+        };
+        let viewport = Viewport::from_page_box(&page, 72.0);
+        assert_eq!(viewport.pixel_width(), 792);
+        assert_eq!(viewport.pixel_height(), 612);
+    }
+
+    #[test]
+    fn indexed_image_uses_palette_and_colour_key_mask() {
+        let image = ImageData {
+            width: 2,
+            height: 1,
+            bits_per_component: 8,
+            color_space: ImageColorSpace::Indexed,
+            filter: ImageFilter::Raw,
+            data: Arc::new(vec![0, 1]),
+            palette: Some(Arc::new(vec![[0, 0, 0], [0, 255, 0]])),
+            mask_ranges: Some(Arc::new(vec![0, 0, 0, 0, 0, 0])),
+            smask: None,
+        };
+        let (_, _, rgba) = decode_image_rgba(&image).expect("decodes");
+        assert_eq!(rgba, vec![0, 0, 0, 0, 0, 255, 0, 255]);
+    }
+
+    #[test]
     fn a_soft_mask_modulates_the_group_alpha() {
         let rect = |color: [f32; 4]| DrawOp::Path {
             segments: vec![
@@ -594,6 +702,7 @@ mod tests {
             width: 100.0,
             height: 100.0,
             scale: 1.0,
+            rotate: 0,
         };
         let pixmap = render(&list, &viewport).unwrap();
         let offset = (50 * pixmap.width() as usize + 50) * 4;
@@ -629,6 +738,7 @@ mod tests {
             width: 100.0,
             height: 100.0,
             scale: 1.0,
+            rotate: 0,
         };
         let pixmap = render(&list, &viewport).unwrap();
         let offset = (50 * pixmap.width() as usize + 50) * 4;
@@ -658,6 +768,7 @@ mod tests {
             width: 100.0,
             height: 100.0,
             scale: 1.0,
+            rotate: 0,
         };
         let pixmap = render(&list, &viewport).unwrap();
         let left = (50 * pixmap.width() as usize + 5) * 4;
@@ -694,6 +805,7 @@ mod tests {
             width: 100.0,
             height: 100.0,
             scale: 1.0,
+            rotate: 0,
         };
         let pixmap = render(&list, &viewport).unwrap();
         let inside = (95 * pixmap.width() as usize + 5) * 4;
@@ -726,6 +838,7 @@ mod tests {
             width: 100.0,
             height: 100.0,
             scale: 1.0,
+            rotate: 0,
         };
         let pixmap = render(&list, &viewport).unwrap();
         let offset = (50 * pixmap.width() as usize + 50) * 4;
