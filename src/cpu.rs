@@ -223,12 +223,12 @@ fn draw_op(
             alpha,
         } => {
             if let ShadingKind::Sampled {
-                bounds,
                 clip: _,
                 background: _,
                 width,
                 height,
                 pixels,
+                ..
             } = &shading.kind
             {
                 let Some(size) = IntSize::from_wh(*width, *height) else {
@@ -237,10 +237,10 @@ fn draw_op(
                 let Some(pixmap) = Pixmap::from_vec((**pixels).clone(), size) else {
                     return Ok(());
                 };
-                let left = bounds.left as f32 / 1_000_000.0;
-                let right = bounds.right as f32 / 1_000_000.0;
-                let top = bounds.top as f32 / 1_000_000.0;
-                let bottom = bounds.bottom as f32 / 1_000_000.0;
+                let left = bbox.left as f32 / 1_000_000.0;
+                let right = bbox.right as f32 / 1_000_000.0;
+                let top = bbox.top as f32 / 1_000_000.0;
+                let bottom = bbox.bottom as f32 / 1_000_000.0;
                 let x0 = (left - viewport.x) * viewport.scale;
                 let x1 = (right - viewport.x) * viewport.scale;
                 let y0 = (viewport.y + viewport.height - top) * viewport.scale;
