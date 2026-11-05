@@ -103,6 +103,14 @@ pub enum ShadingKind {
         end: [f32; 2],
         end_radius: f32,
     },
+    Sampled {
+        bounds: Rect,
+        clip: Option<Rect>,
+        background: Option<[f32; 4]>,
+        width: u32,
+        height: u32,
+        pixels: Arc<Vec<u8>>,
+    },
 }
 
 /// A shading with sampled colour stops.

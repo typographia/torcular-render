@@ -222,6 +222,45 @@ fn draw_op(
             shading,
             alpha,
         } => {
+            if let ShadingKind::Sampled {
+                bounds,
+                clip: _,
+                background: _,
+                width,
+                height,
+                pixels,
+            } = &shading.kind
+            {
+                let Some(size) = IntSize::from_wh(*width, *height) else {
+                    return Ok(());
+                };
+                let Some(pixmap) = Pixmap::from_vec((**pixels).clone(), size) else {
+                    return Ok(());
+                };
+                let left = bounds.left as f32 / 1_000_000.0;
+                let right = bounds.right as f32 / 1_000_000.0;
+                let top = bounds.top as f32 / 1_000_000.0;
+                let bottom = bounds.bottom as f32 / 1_000_000.0;
+                let x0 = (left - viewport.x) * viewport.scale;
+                let x1 = (right - viewport.x) * viewport.scale;
+                let y0 = (viewport.y + viewport.height - top) * viewport.scale;
+                let y1 = (viewport.y + viewport.height - bottom) * viewport.scale;
+                let sx = (x1 - x0) / pixmap.width() as f32;
+                let sy = (y1 - y0) / pixmap.height() as f32;
+                canvas.draw_pixmap(
+                    0,
+                    0,
+                    pixmap.as_ref(),
+                    &PixmapPaint {
+                        opacity: alpha.clamp(0.0, 1.0),
+                        quality: tiny_skia::FilterQuality::Bilinear,
+                        ..PixmapPaint::default()
+                    },
+                    Transform::from_row(sx, 0.0, 0.0, sy, x0, y0),
+                    mask,
+                );
+                return Ok(());
+            }
             let stops = shading
                 .stops
                 .iter()
@@ -238,7 +277,7 @@ fn draw_op(
                     )
                 })
                 .collect::<Vec<_>>();
-            let gradient = match shading.kind {
+            let gradient = match &shading.kind {
                 ShadingKind::Axial { start, end } => LinearGradient::new(
                     tiny_skia::Point::from_xy(start[0], start[1]),
                     tiny_skia::Point::from_xy(end[0], end[1]),
@@ -253,13 +292,14 @@ fn draw_op(
                     end_radius,
                 } => RadialGradient::new(
                     tiny_skia::Point::from_xy(start[0], start[1]),
-                    start_radius,
+                    *start_radius,
                     tiny_skia::Point::from_xy(end[0], end[1]),
-                    end_radius,
+                    *end_radius,
                     stops,
                     SpreadMode::Pad,
                     Transform::identity(),
                 ),
+                ShadingKind::Sampled { .. } => None,
             };
             if let Some(gradient) = gradient {
                 let path = rect_path(*bbox);
