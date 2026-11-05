@@ -10,7 +10,7 @@ use std::path::Path;
 
 use tiny_skia::{
     Color, FillRule, GradientStop, IntSize, LinearGradient, Mask, Paint, PathBuilder, Pixmap,
-    PixmapPaint, RadialGradient, SpreadMode, Stroke, Transform,
+    PixmapPaint, PixmapRef, RadialGradient, SpreadMode, Stroke, Transform,
 };
 use torcular_layout::{PageBox, Point, Rect};
 
@@ -155,11 +155,29 @@ fn draw_op(
             stroke,
             width,
             even_odd,
+            glyph_origin,
             ..
         } => {
-            let path = build_path(segments).ok_or_else(|| RenderError {
+            let mut path = build_path(segments).ok_or_else(|| RenderError {
                 message: "empty or invalid path".to_string(),
             })?;
+            if let Some(origin) = glyph_origin.filter(|_| viewport.rotate == 0) {
+                let mut mapped = tiny_skia::Point::from_xy(
+                    origin.x as f32 / 1_000_000.0,
+                    origin.y as f32 / 1_000_000.0,
+                );
+                transform.map_point(&mut mapped);
+                let dx = mapped.x.round() - mapped.x;
+                let dy = mapped.y.round() - mapped.y;
+                if dx.abs() > 1e-4 || dy.abs() > 1e-4 {
+                    if let Some(snapped) = path.clone().transform(Transform::from_translate(
+                        dx / viewport.scale,
+                        -dy / viewport.scale,
+                    )) {
+                        path = snapped;
+                    }
+                }
+            }
             if let Some(color) = fill {
                 let mut paint = Paint::default();
                 paint.set_color(color_from(*color));
@@ -209,13 +227,41 @@ fn draw_op(
                 let x1 = (right - viewport.x) * viewport.scale;
                 let y0 = (viewport.y + viewport.height - top) * viewport.scale;
                 let y1 = (viewport.y + viewport.height - bottom) * viewport.scale;
-                let sx = (x1 - x0) / pixmap.width() as f32;
-                let sy = (y1 - y0) / pixmap.height() as f32;
-                let image_transform = Transform::from_row(sx, 0.0, 0.0, sy, x0, y0);
+                // pdfium stretches images onto the outer integer device rect
+                // (Cfx_AggImageRenderer: GetUnitRect().GetOuterRect()) and
+                // resamples each axis independently: area-averaged when
+                // minifying, nearest-sampled at the destination pixel centre
+                // when magnifying.  Pre-scale here so the 1:1 blit is exact.
+                let dest_left = x0.floor();
+                let dest_top = y0.floor();
+                let dest_w = (x1.ceil() - dest_left).max(1.0) as u32;
+                let dest_h = (y1.ceil() - dest_top).max(1.0) as u32;
+                let stretched;
+                let (pixmap, image_transform) =
+                    match pdfium_stretch(pixmap.as_ref(), dest_w, dest_h) {
+                        Some(resampled) => {
+                            stretched = resampled;
+                            (
+                                stretched.as_ref(),
+                                Transform::from_row(1.0, 0.0, 0.0, 1.0, dest_left, dest_top),
+                            )
+                        }
+                        None => (
+                            pixmap.as_ref(),
+                            Transform::from_row(
+                                (x1 - x0) / pixmap.width() as f32,
+                                0.0,
+                                0.0,
+                                (y1 - y0) / pixmap.height() as f32,
+                                x0,
+                                y0,
+                            ),
+                        ),
+                    };
                 canvas.draw_pixmap(
                     0,
                     0,
-                    pixmap.as_ref(),
+                    pixmap,
                     &PixmapPaint {
                         opacity: alpha.clamp(0.0, 1.0),
                         quality: tiny_skia::FilterQuality::Nearest,
@@ -449,6 +495,122 @@ fn draw_op(
         }
     }
     Ok(())
+}
+
+/// Largest intermediate image we pre-scale in memory.  Beyond this the
+/// canvas would only hold a fraction of the result, so keep drawing scaled.
+const PDFIUM_STRETCH_MAX_PIXELS: u64 = 16 << 20;
+
+/// One 16.16 fixed-point source weight: `(source index, weight)`.
+type StretchWeight = (usize, u32);
+
+/// pdfium's `CStretchEngine::WeightTable` weights for one axis: an
+/// area-average (box) filter over the destination pixel's source footprint
+/// when minifying, nearest sampling at the destination pixel centre when
+/// magnifying.  Weights use 16.16 fixed point with pdfium's rounding-error
+/// redistribution so each row sums to exactly `1 << 16`.
+fn stretch_weights(dest_len: usize, src_len: usize) -> Vec<Vec<StretchWeight>> {
+    const ONE: i64 = 1 << 16;
+    let scale = src_len as f64 / dest_len as f64;
+    let mut table = Vec::with_capacity(dest_len);
+    for dp in 0..dest_len {
+        if scale < 1.0 {
+            // Magnification: sample at the destination pixel centre.
+            let pos = (dp as f64 * scale + scale / 2.0).floor();
+            let pos = (pos.max(0.0) as usize).min(src_len - 1);
+            table.push(vec![(pos, ONE as u32)]);
+            continue;
+        }
+        let src_start = dp as f64 * scale;
+        let start_i = (src_start.floor().max(0.0) as usize).min(src_len - 1);
+        let end_i = (((src_start + scale).floor() as i64).clamp(0, src_len as i64 - 1)) as usize;
+        let mut weights: Vec<StretchWeight> = Vec::new();
+        if start_i > end_i {
+            weights.push((start_i, ONE as u32));
+            table.push(weights);
+            continue;
+        }
+        let mut remaining = ONE;
+        let mut rounding_error = 0.0f64;
+        for j in start_i..end_i {
+            let (dest_start, dest_end) = (j as f64 / scale, (j + 1) as f64 / scale);
+            let (dest_start, dest_end) = (dest_start.min(dest_end), dest_start.max(dest_end));
+            let area_start = dest_start.max(dp as f64);
+            let area_end = dest_end.min((dp + 1) as f64);
+            let weight = (area_end - area_start).max(0.0) + rounding_error;
+            let fixed = (weight * ONE as f64).round() as i64;
+            if fixed != 0 {
+                weights.push((j, fixed as u32));
+            }
+            remaining -= fixed;
+            rounding_error = weight - fixed as f64 / ONE as f64;
+        }
+        if remaining > 0 && remaining <= ONE {
+            weights.push((end_i, remaining as u32));
+        } else if let Some(last) = weights.last_mut() {
+            // pdfium drops the tail position and folds the remainder into
+            // the previous weight; folding keeps the row at exactly 1.0.
+            last.1 = (last.1 as i64 + remaining).clamp(0, ONE) as u32;
+        }
+        table.push(weights);
+    }
+    table
+}
+
+/// Resample a premultiplied RGBA pixmap to `dest_w` x `dest_h` the way
+/// pdfium does (rows first, then columns).  Returns `None` when no
+/// resampling is needed or the destination is too large to buffer.
+fn pdfium_stretch(pixmap: PixmapRef, dest_w: u32, dest_h: u32) -> Option<Pixmap> {
+    let src_w = pixmap.width() as usize;
+    let src_h = pixmap.height() as usize;
+    if dest_w == 0 || dest_h == 0 || src_w == 0 || src_h == 0 {
+        return None;
+    }
+    if dest_w as usize == src_w && dest_h as usize == src_h {
+        return None;
+    }
+    if u64::from(dest_w) * u64::from(dest_h) > PDFIUM_STRETCH_MAX_PIXELS {
+        return None;
+    }
+    let src = pixmap.data();
+    let src_stride = pixmap.width() as usize * 4;
+    // Vertical pass into an intermediate buffer at source width.
+    let weights_y = stretch_weights(dest_h as usize, src_h);
+    let mut intermediate = vec![0u8; dest_h as usize * src_w * 4];
+    for (dy, weights) in weights_y.iter().enumerate() {
+        let out = &mut intermediate[dy * src_w * 4..(dy + 1) * src_w * 4];
+        let mut acc = vec![0u32; src_w * 4];
+        for &(sy, weight) in weights {
+            let row = &src[sy * src_stride..(sy + 1) * src_stride];
+            for (x, cell) in acc.iter_mut().enumerate() {
+                *cell += weight * u32::from(row[x]);
+            }
+        }
+        for (x, cell) in acc.iter().enumerate() {
+            out[x] = (cell >> 16) as u8;
+        }
+    }
+    // Horizontal pass into the destination pixmap.
+    let mut out = Pixmap::new(dest_w, dest_h)?;
+    let out_data = out.data_mut();
+    let out_stride = dest_w as usize * 4;
+    let weights_x = stretch_weights(dest_w as usize, src_w);
+    for dy in 0..dest_h as usize {
+        let row = &intermediate[dy * src_w * 4..(dy + 1) * src_w * 4];
+        for (dx, weights) in weights_x.iter().enumerate() {
+            let mut acc = [0u32; 4];
+            for &(sx, weight) in weights {
+                for (c, cell) in acc.iter_mut().enumerate() {
+                    *cell += weight * u32::from(row[sx * 4 + c]);
+                }
+            }
+            let out_row = &mut out_data[dy * out_stride..(dy + 1) * out_stride];
+            for (c, cell) in acc.iter().enumerate() {
+                out_row[dx * 4 + c] = (cell >> 16) as u8;
+            }
+        }
+    }
+    Some(out)
 }
 
 fn blend_mode(mode: crate::BlendMode) -> tiny_skia::BlendMode {
@@ -824,6 +986,7 @@ mod tests {
             stroke: None,
             width: 1.0,
             even_odd: false,
+            glyph_origin: None,
         };
         let list = DisplayList {
             ops: vec![DrawOp::SoftMask {
@@ -868,6 +1031,7 @@ mod tests {
                     stroke: None,
                     width: 1.0,
                     even_odd: false,
+                    glyph_origin: None,
                 }],
             }],
         };
@@ -883,6 +1047,56 @@ mod tests {
         let offset = (50 * pixmap.width() as usize + 50) * 4;
         let pixel = &pixmap.data()[offset..offset + 4];
         assert!(pixel[0] > 240 && pixel[1] > 100 && pixel[1] < 160);
+    }
+
+    #[test]
+    fn stretch_weights_sums_to_one() {
+        // Minification of 1181 source columns to 214 (example_009's photo).
+        for weights in stretch_weights(214, 1181) {
+            let sum: u64 = weights.iter().map(|(_, w)| u64::from(*w)).sum();
+            assert_eq!(sum, 1 << 16);
+        }
+        // Magnification keeps a single full-weight source sample.
+        for weights in stretch_weights(8, 3) {
+            assert_eq!(weights.len(), 1);
+            assert_eq!(weights[0].1, 1 << 16);
+        }
+    }
+
+    #[test]
+    fn pdfium_stretch_area_averages_when_minifying() {
+        let mut pixmap = Pixmap::new(4, 1).unwrap();
+        for (x, value) in [0u8, 85, 170, 255].iter().enumerate() {
+            pixmap.data_mut()[x * 4..x * 4 + 4].copy_from_slice(&[*value, *value, *value, 255]);
+        }
+        let out = pdfium_stretch(pixmap.as_ref(), 2, 1).unwrap();
+        assert_eq!(out.width(), 2);
+        // Each destination pixel averages its 2x source footprint.
+        assert_eq!(out.data()[0], 42);
+        assert_eq!(out.data()[4], 212);
+        assert_eq!(out.data()[3], 255);
+    }
+
+    #[test]
+    fn pdfium_stretch_nearest_samples_when_magnifying() {
+        let mut pixmap = Pixmap::new(2, 1).unwrap();
+        for (x, value) in [10u8, 200].iter().enumerate() {
+            pixmap.data_mut()[x * 4..x * 4 + 4].copy_from_slice(&[*value, *value, *value, 255]);
+        }
+        let out = pdfium_stretch(pixmap.as_ref(), 4, 1).unwrap();
+        // Centre sampling: 0.25->src 0, 0.75->src 0, 1.25->src 1, 1.75->src 1.
+        for (x, expected) in [10u8, 10, 200, 200].iter().enumerate() {
+            assert_eq!(out.data()[x * 4], *expected);
+        }
+    }
+
+    #[test]
+    fn pdfium_stretch_passthrough_at_one_to_one() {
+        let mut pixmap = Pixmap::new(3, 2).unwrap();
+        for x in 0..3 {
+            pixmap.data_mut()[x * 4..x * 4 + 4].copy_from_slice(&[x as u8 * 80, 0, 0, 255]);
+        }
+        assert!(pdfium_stretch(pixmap.as_ref(), 3, 2).is_none());
     }
 
     #[test]
@@ -938,6 +1152,7 @@ mod tests {
                     stroke: None,
                     width: 1.0,
                     even_odd: false,
+                    glyph_origin: None,
                 }],
             }],
         };
@@ -972,6 +1187,7 @@ mod tests {
                 stroke: None,
                 width: 1.0,
                 even_odd: false,
+                glyph_origin: None,
             }],
         };
         let viewport = Viewport {

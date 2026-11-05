@@ -156,6 +156,9 @@ pub enum DrawOp {
         stroke: Option<[f32; 4]>,
         width: f32,
         even_odd: bool,
+        /// Baseline origin for a text glyph.  pdfium rasterises each glyph at
+        /// an integer device-pixel origin, so the backend snaps this point.
+        glyph_origin: Option<Point>,
     },
     /// A run of glyphs with resolved positions and a font reference.
     GlyphRun {
