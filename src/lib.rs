@@ -8,6 +8,7 @@ use std::sync::Arc;
 
 use torcular_layout::{Point, Rect};
 
+pub mod cmyk;
 pub mod cpu;
 
 pub use cpu::{render, write_png, RenderError, Viewport};
@@ -21,11 +22,16 @@ pub enum ImageColorSpace {
     Indexed,
 }
 
-/// Whether `ImageData::data` is raw decoded samples or a JPEG stream.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// How `ImageData::data` must be decoded.
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ImageFilter {
     Raw,
     Dct,
+    Jbig2 {
+        /// Decoded `/JBIG2Globals` stream, if the image references one.
+        globals: Option<Arc<Vec<u8>>>,
+    },
+    Jpx,
 }
 
 /// An image XObject ready for the renderer.
@@ -119,6 +125,10 @@ pub struct ShadingData {
     pub kind: ShadingKind,
     pub stops: Vec<(f32, [f32; 4])>,
     pub extend: [bool; 2],
+    /// `/Background` colour painted outside a non-extended axial/radial cone.
+    pub background: Option<[f32; 4]>,
+    /// `/BBox` of an axial/radial shading, in shading space.
+    pub bbox: Option<Rect>,
 }
 
 /// One segment of a path in PDF user space.
@@ -166,6 +176,9 @@ pub enum DrawOp {
         bbox: Rect,
         shading: Arc<ShadingData>,
         alpha: f32,
+        /// The sampled texture must be mirrored vertically because the CTM
+        /// reverses the page y axis.
+        flip_y: bool,
     },
     /// A transparency group with a constant alpha and blend mode.
     Group {
@@ -177,6 +190,8 @@ pub enum DrawOp {
     SoftMask {
         mask: Arc<DisplayList>,
         luminance: bool,
+        /// Optional transfer function LUT applied to the mask values.
+        transfer: Option<Arc<[u8; 256]>>,
         ops: Vec<DrawOp>,
     },
     /// A clip group; ops inside are clipped to `bbox` (or the exact path in

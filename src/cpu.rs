@@ -53,7 +53,14 @@ impl Viewport {
         } else {
             self.width
         };
-        (width * self.scale).ceil().max(1.0) as u32
+        let pixels = width * self.scale;
+        let nearest = pixels.round();
+        let pixels = if (pixels - nearest).abs() < 1e-3 {
+            nearest
+        } else {
+            pixels.ceil()
+        };
+        pixels.max(1.0) as u32
     }
 
     pub fn pixel_height(&self) -> u32 {
@@ -62,7 +69,14 @@ impl Viewport {
         } else {
             self.height
         };
-        (height * self.scale).ceil().max(1.0) as u32
+        let pixels = height * self.scale;
+        let nearest = pixels.round();
+        let pixels = if (pixels - nearest).abs() < 1e-3 {
+            nearest
+        } else {
+            pixels.ceil()
+        };
+        pixels.max(1.0) as u32
     }
 
     fn transform(&self) -> Transform {
@@ -221,6 +235,7 @@ fn draw_op(
             bbox,
             shading,
             alpha,
+            flip_y,
         } => {
             if let ShadingKind::Sampled {
                 clip: _,
@@ -247,6 +262,11 @@ fn draw_op(
                 let y1 = (viewport.y + viewport.height - bottom) * viewport.scale;
                 let sx = (x1 - x0) / pixmap.width() as f32;
                 let sy = (y1 - y0) / pixmap.height() as f32;
+                let transform = if *flip_y {
+                    Transform::from_row(sx, 0.0, 0.0, -sy, x0, y1)
+                } else {
+                    Transform::from_row(sx, 0.0, 0.0, sy, x0, y0)
+                };
                 canvas.draw_pixmap(
                     0,
                     0,
@@ -256,7 +276,7 @@ fn draw_op(
                         quality: tiny_skia::FilterQuality::Bilinear,
                         ..PixmapPaint::default()
                     },
-                    Transform::from_row(sx, 0.0, 0.0, sy, x0, y0),
+                    transform,
                     mask,
                 );
                 return Ok(());
@@ -314,6 +334,7 @@ fn draw_op(
         DrawOp::SoftMask {
             mask: mask_list,
             luminance,
+            transfer,
             ops,
         } => {
             let mut mask_pixmap =
@@ -334,6 +355,11 @@ fn draw_op(
                     tiny_skia::MaskType::Alpha
                 },
             );
+            if let Some(transfer) = transfer {
+                for value in local.data_mut() {
+                    *value = transfer[*value as usize];
+                }
+            }
             if let Some(parent) = mask {
                 for (dst, value) in local.data_mut().iter_mut().zip(parent.data()) {
                     *dst = (*dst).min(*value);
@@ -490,24 +516,99 @@ fn decode_image_rgba(image: &ImageData) -> Option<(u32, u32, Vec<u8>)> {
                 jpeg_decoder::PixelFormat::CMYK32 => {
                     let (pixels, _) = pixels.as_chunks::<4>();
                     for pixel in pixels {
-                        let c = pixel[0] as u16;
-                        let m = pixel[1] as u16;
-                        let y = pixel[2] as u16;
-                        let k = pixel[3] as u16;
-                        rgba.extend_from_slice(&[
-                            ((255 - c) * (255 - k) / 255) as u8,
-                            ((255 - m) * (255 - k) / 255) as u8,
-                            ((255 - y) * (255 - k) / 255) as u8,
-                            255,
-                        ]);
+                        let rgb = crate::cmyk::to_rgb(pixel[0], pixel[1], pixel[2], pixel[3]);
+                        rgba.extend_from_slice(&[rgb[0], rgb[1], rgb[2], 255]);
                     }
                 }
                 jpeg_decoder::PixelFormat::L16 => return None,
             }
             Some((info.width as u32, info.height as u32, rgba))
         }
+        ImageFilter::Jbig2 { ref globals } => {
+            decode_jbig2_image_rgba(image, globals.as_ref().map(|data| data.as_slice()))
+        }
+        ImageFilter::Jpx => decode_jpx_image_rgba(image),
         ImageFilter::Raw => decode_raw_image_rgba(image),
     }
+}
+
+fn decode_jbig2_image_rgba(
+    image: &ImageData,
+    globals_data: Option<&[u8]>,
+) -> Option<(u32, u32, Vec<u8>)> {
+    struct GrayDecoder {
+        data: Vec<u8>,
+        position: usize,
+    }
+
+    impl hayro_jbig2::Decoder for GrayDecoder {
+        fn push_pixel(&mut self, black: bool) {
+            if let Some(slot) = self.data.get_mut(self.position) {
+                *slot = if black { 0 } else { 255 };
+            }
+            self.position += 1;
+        }
+
+        fn push_pixel_chunk(&mut self, black: bool, chunk_count: u32) {
+            let count = chunk_count as usize * 8;
+            let start = self.position.min(self.data.len());
+            let end = self.position.saturating_add(count).min(self.data.len());
+            self.data[start..end].fill(if black { 0 } else { 255 });
+            self.position += count;
+        }
+
+        fn next_line(&mut self) {}
+    }
+
+    let settings = hayro_jbig2::DecodeSettings::default();
+    let globals = match globals_data {
+        Some(data) => Some(hayro_jbig2::Globals::new(data, &settings).ok()?),
+        None => None,
+    };
+    let page =
+        hayro_jbig2::Page::new_embedded(image.data.as_slice(), globals.as_ref(), &settings).ok()?;
+    let width = page.width();
+    let height = page.height();
+    if width == 0 || height == 0 {
+        return None;
+    }
+    let mut decoder = GrayDecoder {
+        data: vec![255; width as usize * height as usize],
+        position: 0,
+    };
+    page.decode(&mut decoder).ok()?;
+    let mut rgba = Vec::with_capacity(decoder.data.len() * 4);
+    for value in decoder.data {
+        rgba.extend_from_slice(&[value, value, value, 255]);
+    }
+    Some((width, height, rgba))
+}
+
+fn decode_jpx_image_rgba(image: &ImageData) -> Option<(u32, u32, Vec<u8>)> {
+    let settings = hayro_jpeg2000::DecodeSettings::default();
+    let jpx = hayro_jpeg2000::Image::new(image.data.as_slice(), &settings).ok()?;
+    let width = jpx.width();
+    let height = jpx.height();
+    let components = jpx.color_space().num_channels() as usize;
+    let has_alpha = jpx.has_alpha();
+    let channels = components + usize::from(has_alpha);
+    let mut context = hayro_jpeg2000::DecoderContext::default();
+    let decoded = jpx.decode(&mut context).ok()?;
+    let samples = decoded.data_u8();
+    if width == 0 || height == 0 || samples.len() < width as usize * height as usize * channels {
+        return None;
+    }
+    let mut rgba = Vec::with_capacity(width as usize * height as usize * 4);
+    for pixel in samples.chunks_exact(channels) {
+        let color = match components {
+            1 => [pixel[0], pixel[0], pixel[0]],
+            4 => crate::cmyk::to_rgb(pixel[0], pixel[1], pixel[2], pixel[3]),
+            _ => [pixel[0], pixel[1], pixel[2]],
+        };
+        let alpha = if has_alpha { pixel[components] } else { 255 };
+        rgba.extend_from_slice(&[color[0], color[1], color[2], alpha]);
+    }
+    Some((width, height, rgba))
 }
 
 fn decode_raw_image_rgba(image: &ImageData) -> Option<(u32, u32, Vec<u8>)> {
@@ -573,16 +674,13 @@ fn decode_raw_image_rgba(image: &ImageData) -> Option<(u32, u32, Vec<u8>)> {
                     ]);
                 }
                 ImageColorSpace::Cmyk => {
-                    let c = to_byte(samples[0]) as u16;
-                    let m = to_byte(samples[1]) as u16;
-                    let y = to_byte(samples[2]) as u16;
-                    let k = to_byte(samples[3]) as u16;
-                    rgba.extend_from_slice(&[
-                        ((255 - c) * (255 - k) / 255) as u8,
-                        ((255 - m) * (255 - k) / 255) as u8,
-                        ((255 - y) * (255 - k) / 255) as u8,
-                        255,
-                    ]);
+                    let rgb = crate::cmyk::to_rgb(
+                        to_byte(samples[0]),
+                        to_byte(samples[1]),
+                        to_byte(samples[2]),
+                        to_byte(samples[3]),
+                    );
+                    rgba.extend_from_slice(&[rgb[0], rgb[1], rgb[2], 255]);
                 }
             }
             if let Some(ranges) = &image.mask_ranges {
@@ -733,6 +831,7 @@ mod tests {
                     ops: vec![rect([0.5, 0.5, 0.5, 1.0])],
                 }),
                 luminance: true,
+                transfer: None,
                 ops: vec![rect([1.0, 0.0, 0.0, 1.0])],
             }],
         };
@@ -798,7 +897,10 @@ mod tests {
                     },
                     stops: vec![(0.0, [1.0, 0.0, 0.0, 1.0]), (1.0, [0.0, 0.0, 1.0, 1.0])],
                     extend: [true, true],
+                    background: None,
+                    bbox: None,
                 }),
+                flip_y: false,
                 alpha: 1.0,
             }],
         };
