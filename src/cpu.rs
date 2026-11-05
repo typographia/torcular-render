@@ -667,41 +667,96 @@ fn decode_image(image: &ImageData) -> Option<Pixmap> {
 
 fn decode_image_rgba(image: &ImageData) -> Option<(u32, u32, Vec<u8>)> {
     match image.filter {
-        ImageFilter::Dct => {
-            let mut decoder =
-                jpeg_decoder::Decoder::new(std::io::Cursor::new(image.data.as_slice()));
-            let pixels = decoder.decode().ok()?;
-            let info = decoder.info()?;
-            let mut rgba = Vec::with_capacity(info.width as usize * info.height as usize * 4);
-            match info.pixel_format {
-                jpeg_decoder::PixelFormat::L8 => {
-                    for value in pixels {
-                        rgba.extend_from_slice(&[value, value, value, 255]);
-                    }
-                }
-                jpeg_decoder::PixelFormat::RGB24 => {
-                    let (pixels, _) = pixels.as_chunks::<3>();
-                    for pixel in pixels {
-                        rgba.extend_from_slice(&[pixel[0], pixel[1], pixel[2], 255]);
-                    }
-                }
-                jpeg_decoder::PixelFormat::CMYK32 => {
-                    let (pixels, _) = pixels.as_chunks::<4>();
-                    for pixel in pixels {
-                        let rgb = crate::cmyk::to_rgb(pixel[0], pixel[1], pixel[2], pixel[3]);
-                        rgba.extend_from_slice(&[rgb[0], rgb[1], rgb[2], 255]);
-                    }
-                }
-                jpeg_decoder::PixelFormat::L16 => return None,
-            }
-            Some((info.width as u32, info.height as u32, rgba))
-        }
+        ImageFilter::Dct => decode_dct_image_rgba(image),
         ImageFilter::Jbig2 { ref globals } => {
             decode_jbig2_image_rgba(image, globals.as_ref().map(|data| data.as_slice()))
         }
         ImageFilter::Jpx => decode_jpx_image_rgba(image),
         ImageFilter::Raw => decode_raw_image_rgba(image),
     }
+}
+
+fn decode_jpeg(data: &[u8]) -> Option<(Vec<u8>, u16, u16, jpeg_decoder::PixelFormat)> {
+    let mut decoder = jpeg_decoder::Decoder::new(std::io::Cursor::new(data));
+    let pixels = decoder.decode().ok()?;
+    let info = decoder.info()?;
+    Some((pixels, info.width, info.height, info.pixel_format))
+}
+
+/// Some writers leave a bogus 65535 height in the JPEG SOF while the PDF
+/// image dictionary states the real dimensions.  libjpeg clamps to the
+/// declared size; `jpeg-decoder` rejects the stream.  Rewrite the SOF
+/// dimensions and retry, matching pdfium's recovery path.
+fn patch_jpeg_dimensions(data: &[u8], width: u16, height: u16) -> Option<Vec<u8>> {
+    if data.len() < 4 || data[..2] != [0xFF, 0xD8] {
+        return None;
+    }
+    let mut offset = 2;
+    while offset + 4 <= data.len() {
+        if data[offset] != 0xFF {
+            return None;
+        }
+        let marker = data[offset + 1];
+        if marker == 0x01 || (0xD0..=0xD7).contains(&marker) {
+            offset += 2;
+            continue;
+        }
+        if marker == 0xD9 || marker == 0xDA {
+            return None;
+        }
+        let length = u16::from_be_bytes([data[offset + 2], data[offset + 3]]) as usize;
+        if length < 2 || offset + 2 + length > data.len() {
+            return None;
+        }
+        let is_sof = matches!(
+            marker,
+            0xC0..=0xC3 | 0xC5..=0xC7 | 0xC9..=0xCB | 0xCD..=0xCF
+        );
+        if is_sof {
+            if length < 8 {
+                return None;
+            }
+            let mut patched = data.to_vec();
+            patched[offset + 5..offset + 7].copy_from_slice(&height.to_be_bytes());
+            patched[offset + 7..offset + 9].copy_from_slice(&width.to_be_bytes());
+            return Some(patched);
+        }
+        offset += 2 + length;
+    }
+    None
+}
+
+fn decode_dct_image_rgba(image: &ImageData) -> Option<(u32, u32, Vec<u8>)> {
+    let (pixels, width, height, pixel_format) =
+        decode_jpeg(image.data.as_slice()).or_else(|| {
+            let width = u16::try_from(image.width).ok()?;
+            let height = u16::try_from(image.height).ok()?;
+            let patched = patch_jpeg_dimensions(image.data.as_slice(), width, height)?;
+            decode_jpeg(&patched)
+        })?;
+    let mut rgba = Vec::with_capacity(width as usize * height as usize * 4);
+    match pixel_format {
+        jpeg_decoder::PixelFormat::L8 => {
+            for value in pixels {
+                rgba.extend_from_slice(&[value, value, value, 255]);
+            }
+        }
+        jpeg_decoder::PixelFormat::RGB24 => {
+            let (pixels, _) = pixels.as_chunks::<3>();
+            for pixel in pixels {
+                rgba.extend_from_slice(&[pixel[0], pixel[1], pixel[2], 255]);
+            }
+        }
+        jpeg_decoder::PixelFormat::CMYK32 => {
+            let (pixels, _) = pixels.as_chunks::<4>();
+            for pixel in pixels {
+                let rgb = crate::cmyk::to_rgb(pixel[0], pixel[1], pixel[2], pixel[3]);
+                rgba.extend_from_slice(&[rgb[0], rgb[1], rgb[2], 255]);
+            }
+        }
+        jpeg_decoder::PixelFormat::L16 => return None,
+    }
+    Some((u32::from(width), u32::from(height), rgba))
 }
 
 fn decode_jbig2_image_rgba(
@@ -1183,6 +1238,17 @@ mod tests {
         let outside = (50 * pixmap.width() as usize + 50) * 4;
         assert_eq!(&pixmap.data()[inside..inside + 4], &[255, 0, 0, 255]);
         assert_eq!(&pixmap.data()[outside..outside + 4], &[255, 255, 255, 255]);
+    }
+
+    #[test]
+    fn a_bogus_jpeg_sof_height_is_rewritten_from_the_image_box() {
+        let mut data = vec![0xFF, 0xD8, 0xFF, 0xC0, 0x00, 0x11, 0x08];
+        data.extend_from_slice(&[0xFF, 0xFF, 0x00, 0x10]);
+        data.extend_from_slice(&[0; 12]);
+        let patched = patch_jpeg_dimensions(&data, 612, 792).expect("SOF found");
+        assert_eq!(&patched[7..9], &792u16.to_be_bytes());
+        assert_eq!(&patched[9..11], &612u16.to_be_bytes());
+        assert_eq!(patch_jpeg_dimensions(b"not a jpeg", 1, 1), None);
     }
 
     #[test]
