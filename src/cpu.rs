@@ -666,6 +666,18 @@ fn decode_image(image: &ImageData) -> Option<Pixmap> {
 }
 
 fn decode_image_rgba(image: &ImageData) -> Option<(u32, u32, Vec<u8>)> {
+    let (width, height, mut rgba) = decode_image_rgba_inner(image)?;
+    if let Some(icc) = &image.icc {
+        let (pixels, _) = rgba.as_chunks_mut::<4>();
+        for pixel in pixels {
+            let mapped = icc.apply([pixel[0], pixel[1], pixel[2]]);
+            pixel[..3].copy_from_slice(&mapped);
+        }
+    }
+    Some((width, height, rgba))
+}
+
+fn decode_image_rgba_inner(image: &ImageData) -> Option<(u32, u32, Vec<u8>)> {
     match image.filter {
         ImageFilter::Dct => decode_dct_image_rgba(image),
         ImageFilter::Jbig2 { ref globals } => {
@@ -1031,6 +1043,7 @@ mod tests {
             palette: Some(Arc::new(vec![[0, 0, 0], [0, 255, 0]])),
             mask_ranges: Some(Arc::new(vec![0, 0, 0, 0, 0, 0])),
             smask: None,
+            icc: None,
         };
         let (_, _, rgba) = decode_image_rgba(&image).expect("decodes");
         assert_eq!(rgba, vec![0, 0, 0, 0, 0, 255, 0, 255]);

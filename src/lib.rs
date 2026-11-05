@@ -10,6 +10,7 @@ use torcular_layout::{Point, Rect};
 
 pub mod cmyk;
 pub mod cpu;
+pub mod icc;
 
 pub use cpu::{render, write_png, RenderError, Viewport};
 
@@ -49,6 +50,8 @@ pub struct ImageData {
     pub mask_ranges: Option<Arc<Vec<i64>>>,
     /// Optional `/SMask` grayscale image used as per-pixel alpha.
     pub smask: Option<Arc<ImageData>>,
+    /// Matrix/TRC `/ICCBased` profile applied after decoding.
+    pub icc: Option<Arc<icc::IccTransform>>,
 }
 
 /// The blend modes Torcular currently understands.
