@@ -159,6 +159,10 @@ pub enum DrawOp {
         /// Baseline origin for a text glyph.  pdfium rasterises each glyph at
         /// an integer device-pixel origin, so the backend snaps this point.
         glyph_origin: Option<Point>,
+        /// The graphics-state blend mode.  Per ISO 32000 the marking
+        /// operation blends against the current backdrop directly — the
+        /// enclosing group buffer — not against a fresh isolated group.
+        blend: BlendMode,
     },
     /// A run of glyphs with resolved positions and a font reference.
     GlyphRun {
@@ -167,12 +171,14 @@ pub enum DrawOp {
         origin: Point,
         text: String,
         bbox: Rect,
+        blend: BlendMode,
     },
     /// An image placed in a box.
     Image {
         bbox: Rect,
         image: Arc<ImageData>,
         alpha: f32,
+        blend: BlendMode,
     },
     /// An axial/radial shading painted into `bbox`.
     Shading {
@@ -182,6 +188,7 @@ pub enum DrawOp {
         /// The sampled texture must be mirrored vertically because the CTM
         /// reverses the page y axis.
         flip_y: bool,
+        blend: BlendMode,
     },
     /// A transparency group with a constant alpha and blend mode.
     Group {
@@ -274,6 +281,7 @@ mod tests {
             origin: Point::new(0, 0),
             text: "A".into(),
             bbox: Rect::new(0, 0, 7_000_000, 10_000_000),
+            blend: BlendMode::Normal,
         });
         list.push(DrawOp::GlyphRun {
             font: "F1".into(),
@@ -281,6 +289,7 @@ mod tests {
             origin: Point::new(10, 0),
             text: "B".into(),
             bbox: Rect::new(10, 0, 17_000_000, 10_000_000),
+            blend: BlendMode::Normal,
         });
         assert_eq!(list.ops.len(), 2);
     }

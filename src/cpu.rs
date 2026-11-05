@@ -156,6 +156,7 @@ fn draw_op(
             width,
             even_odd,
             glyph_origin,
+            blend,
             ..
         } => {
             let mut path = build_path(segments).ok_or_else(|| RenderError {
@@ -181,6 +182,7 @@ fn draw_op(
             if let Some(color) = fill {
                 let mut paint = Paint::default();
                 paint.set_color(color_from(*color));
+                paint.blend_mode = blend_mode(*blend);
                 paint.anti_alias = true;
                 let rule = if *even_odd {
                     FillRule::EvenOdd
@@ -192,6 +194,7 @@ fn draw_op(
             if let Some(color) = stroke {
                 let mut paint = Paint::default();
                 paint.set_color(color_from(*color));
+                paint.blend_mode = blend_mode(*blend);
                 paint.anti_alias = true;
                 let stroke = Stroke {
                     width: width.max(0.05),
@@ -217,7 +220,12 @@ fn draw_op(
             };
             canvas.stroke_path(&rect, &paint, &stroke, transform, mask);
         }
-        DrawOp::Image { bbox, image, alpha } => {
+        DrawOp::Image {
+            bbox,
+            image,
+            alpha,
+            blend,
+        } => {
             if let Some(pixmap) = decode_image(image) {
                 let left = bbox.left as f32 / 1_000_000.0;
                 let right = bbox.right as f32 / 1_000_000.0;
@@ -264,8 +272,8 @@ fn draw_op(
                     pixmap,
                     &PixmapPaint {
                         opacity: alpha.clamp(0.0, 1.0),
+                        blend_mode: blend_mode(*blend),
                         quality: tiny_skia::FilterQuality::Nearest,
-                        ..PixmapPaint::default()
                     },
                     image_transform,
                     mask,
@@ -282,6 +290,7 @@ fn draw_op(
             shading,
             alpha,
             flip_y,
+            blend,
         } => {
             if let ShadingKind::Sampled {
                 clip: _,
@@ -319,8 +328,8 @@ fn draw_op(
                     pixmap.as_ref(),
                     &PixmapPaint {
                         opacity: alpha.clamp(0.0, 1.0),
-                        quality: tiny_skia::FilterQuality::Bilinear,
-                        ..PixmapPaint::default()
+                        blend_mode: blend_mode(*blend),
+                        quality: tiny_skia::FilterQuality::Bicubic,
                     },
                     transform,
                     mask,
@@ -371,6 +380,7 @@ fn draw_op(
                 let path = rect_path(*bbox);
                 let paint = Paint {
                     shader: gradient,
+                    blend_mode: blend_mode(*blend),
                     anti_alias: true,
                     ..Paint::default()
                 };
@@ -987,6 +997,7 @@ mod tests {
             width: 1.0,
             even_odd: false,
             glyph_origin: None,
+            blend: crate::BlendMode::Normal,
         };
         let list = DisplayList {
             ops: vec![DrawOp::SoftMask {
@@ -1032,6 +1043,7 @@ mod tests {
                     width: 1.0,
                     even_odd: false,
                     glyph_origin: None,
+                    blend: crate::BlendMode::Normal,
                 }],
             }],
         };
@@ -1116,6 +1128,7 @@ mod tests {
                 }),
                 flip_y: false,
                 alpha: 1.0,
+                blend: crate::BlendMode::Normal,
             }],
         };
         let viewport = Viewport {
@@ -1153,6 +1166,7 @@ mod tests {
                     width: 1.0,
                     even_odd: false,
                     glyph_origin: None,
+                    blend: crate::BlendMode::Normal,
                 }],
             }],
         };
@@ -1188,6 +1202,7 @@ mod tests {
                 width: 1.0,
                 even_odd: false,
                 glyph_origin: None,
+                blend: crate::BlendMode::Normal,
             }],
         };
         let viewport = Viewport {
