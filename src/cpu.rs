@@ -661,6 +661,17 @@ fn decode_image(image: &ImageData) -> Option<Pixmap> {
             }
         }
     }
+    // tiny-skia bitmaps are premultiplied.  Decoders emit straight alpha, so
+    // fold the colour channels down here; with an /SMask the alpha can be
+    // partial and an unpremultiplied source composites as garbage.
+    for pixel in rgba.as_chunks_mut::<4>().0 {
+        let alpha = pixel[3] as u16;
+        if alpha != 255 {
+            for channel in &mut pixel[..3] {
+                *channel = (u16::from(*channel) * alpha / 255) as u8;
+            }
+        }
+    }
     let size = IntSize::from_wh(width, height)?;
     Pixmap::from_vec(rgba, size)
 }
@@ -1127,6 +1138,38 @@ mod tests {
         let offset = (50 * pixmap.width() as usize + 50) * 4;
         let pixel = &pixmap.data()[offset..offset + 4];
         assert!(pixel[0] > 240 && pixel[1] > 100 && pixel[1] < 160);
+    }
+
+    #[test]
+    fn image_soft_masks_premultiply_colour_channels() {
+        let make = |color_space: ImageColorSpace, data: Vec<u8>, smask: Option<Arc<ImageData>>| {
+            ImageData {
+                width: 1,
+                height: 1,
+                bits_per_component: 8,
+                color_space,
+                filter: ImageFilter::Raw,
+                data: Arc::new(data),
+                palette: None,
+                mask_ranges: None,
+                smask,
+                icc: None,
+            }
+        };
+        let mask = make(ImageColorSpace::Gray, vec![128], None);
+        let image = make(
+            ImageColorSpace::Rgb,
+            vec![200, 100, 50],
+            Some(Arc::new(mask)),
+        );
+        let pixmap = decode_image(&image).unwrap();
+        let pixel = &pixmap.data()[..4];
+        // tiny-skia expects premultiplied RGBA: with the /SMask alpha at 128
+        // the colour channels must fold down or compositing reads garbage.
+        assert_eq!(pixel[3], 128);
+        assert_eq!(pixel[0], (200u16 * 128 / 255) as u8);
+        assert_eq!(pixel[1], (100u16 * 128 / 255) as u8);
+        assert_eq!(pixel[2], (50u16 * 128 / 255) as u8);
     }
 
     #[test]
