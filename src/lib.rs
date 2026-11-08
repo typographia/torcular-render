@@ -148,6 +148,27 @@ pub struct ShadingData {
     pub bbox: Option<Rect>,
 }
 
+/// A tiling pattern (PDF PatternType 1) lowered for the backend.  The cell
+/// content is a display list in page space for tile (0, 0); the backend
+/// rasterises it once and replicates it by the `/XStep`/`/YStep` grid instead
+/// of re-running the cell per tile (pdfium `CPDF_RenderTiling::Draw`,
+/// cpdf_rendertiling.cpp:82-276).
+#[derive(Clone, Debug, PartialEq)]
+pub struct TilingPatternData {
+    /// Cell marks in page space for the tile at pattern origin.
+    pub cell: Arc<DisplayList>,
+    /// Pattern space -> page space (`/Matrix` composed with the CTM at the
+    /// beginning of the content stream).
+    pub matrix: [f32; 6],
+    /// `/BBox` in pattern space.
+    pub bbox: [f32; 4],
+    pub x_step: f32,
+    pub y_step: f32,
+    /// `/PaintType 1`: the cell paints its own colours.  An uncoloured cell
+    /// is an alpha mask painted with `DrawOp::TilingPattern::tint`.
+    pub colored: bool,
+}
+
 /// One segment of a path in PDF user space.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum PathSegment {
@@ -245,6 +266,18 @@ pub enum DrawOp {
         alpha: f32,
         blend: BlendMode,
     },
+    /// A tiling pattern: the cell is rasterised once and replicated over the
+    /// tile grid inside `bbox` (usually the filled path's clip).
+    TilingPattern {
+        /// Page-space bounds the tiles have to cover.
+        bbox: Rect,
+        pattern: Arc<TilingPatternData>,
+        /// Paint colour for an uncoloured pattern; ignored when coloured.
+        tint: Option<[f32; 4]>,
+        /// Constant alpha and blend for the composited tiled result.
+        alpha: f32,
+        blend: BlendMode,
+    },
     /// An axial/radial shading painted into `bbox`.
     Shading {
         bbox: Rect,
@@ -321,6 +354,7 @@ impl DrawOp {
             Self::Path { bbox, .. }
             | Self::Image { bbox, .. }
             | Self::Shading { bbox, .. }
+            | Self::TilingPattern { bbox, .. }
             | Self::StencilMask { bbox, .. }
             | Self::Clip { bbox, .. } => *bbox,
             Self::GlyphRun { bbox, .. } => *bbox,

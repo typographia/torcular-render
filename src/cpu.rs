@@ -374,6 +374,168 @@ fn draw_op(
             // both leave the page untouched.  A placeholder box would be
             // visible output that no reference produces.
         }
+        DrawOp::TilingPattern {
+            bbox,
+            pattern,
+            tint,
+            alpha,
+            blend,
+        } => {
+            // Rasterise the cell once into an offscreen bitmap at its outer
+            // device size, then replicate it over the /XStep grid by integer
+            // blits (pdfium CPDF_RenderTiling::Draw,
+            // cpdf_rendertiling.cpp:82-276).
+            let opacity = alpha.clamp(0.0, 1.0);
+            if opacity <= 0.0 {
+                return Ok(());
+            }
+            let pattern_to_page = Transform::from_row(
+                pattern.matrix[0],
+                pattern.matrix[1],
+                pattern.matrix[2],
+                pattern.matrix[3],
+                pattern.matrix[4],
+                pattern.matrix[5],
+            );
+            let pattern_to_device = transform.pre_concat(pattern_to_page);
+            let mut min_x = f32::INFINITY;
+            let mut min_y = f32::INFINITY;
+            let mut max_x = f32::NEG_INFINITY;
+            let mut max_y = f32::NEG_INFINITY;
+            for (x, y) in [
+                (pattern.bbox[0], pattern.bbox[1]),
+                (pattern.bbox[0], pattern.bbox[3]),
+                (pattern.bbox[2], pattern.bbox[1]),
+                (pattern.bbox[2], pattern.bbox[3]),
+            ] {
+                let mut point = tiny_skia::Point::from_xy(x, y);
+                pattern_to_device.map_point(&mut point);
+                min_x = min_x.min(point.x);
+                min_y = min_y.min(point.y);
+                max_x = max_x.max(point.x);
+                max_y = max_y.max(point.y);
+            }
+            let cell_w = (max_x - min_x).ceil().max(1.0) as u32;
+            let cell_h = (max_y - min_y).ceil().max(1.0) as u32;
+            if u64::from(cell_w) * u64::from(cell_h) > PDFIUM_STRETCH_MAX_PIXELS {
+                return Ok(());
+            }
+            let Some(mut cell) = Pixmap::new(cell_w, cell_h) else {
+                return Ok(());
+            };
+            {
+                // The cell marks are page-space operations for tile (0, 0);
+                // shift them so the cell bitmap's top-left is its device
+                // bbox's top-left.
+                let cell_transform =
+                    Transform::from_translate(-min_x, -min_y).pre_concat(transform);
+                let mut cell_canvas = cell.as_mut();
+                for child in pattern.cell.ops.as_slice() {
+                    draw_op(&mut cell_canvas, child, cell_transform, viewport, None)?;
+                }
+            }
+            if !pattern.colored {
+                // An uncoloured cell is an alpha mask painted with the
+                // pattern colour (pdfium's FXDIB_Format::k8bppMask +
+                // CompositeMask path).
+                let tint = tint.unwrap_or([0.0, 0.0, 0.0, 1.0]);
+                let red = (tint[0].clamp(0.0, 1.0) * 255.0).round() as u32;
+                let green = (tint[1].clamp(0.0, 1.0) * 255.0).round() as u32;
+                let blue = (tint[2].clamp(0.0, 1.0) * 255.0).round() as u32;
+                let tint_alpha = (tint[3].clamp(0.0, 1.0) * 255.0).round() as u32;
+                for pixel in cell.data_mut().as_chunks_mut::<4>().0 {
+                    let coverage = u32::from(pixel[3]);
+                    let out_alpha = coverage * tint_alpha / 255;
+                    pixel[0] = (red * out_alpha / 255) as u8;
+                    pixel[1] = (green * out_alpha / 255) as u8;
+                    pixel[2] = (blue * out_alpha / 255) as u8;
+                    pixel[3] = out_alpha as u8;
+                }
+            }
+            let Some(page_to_pattern) = pattern_to_page.invert() else {
+                return Ok(());
+            };
+            let mut pattern_min_x = f64::INFINITY;
+            let mut pattern_min_y = f64::INFINITY;
+            let mut pattern_max_x = f64::NEG_INFINITY;
+            let mut pattern_max_y = f64::NEG_INFINITY;
+            for (x, y) in [
+                (bbox.left, bbox.bottom),
+                (bbox.left, bbox.top),
+                (bbox.right, bbox.bottom),
+                (bbox.right, bbox.top),
+            ] {
+                let mut point =
+                    tiny_skia::Point::from_xy(x as f32 / 1_000_000.0, y as f32 / 1_000_000.0);
+                page_to_pattern.map_point(&mut point);
+                pattern_min_x = pattern_min_x.min(f64::from(point.x));
+                pattern_min_y = pattern_min_y.min(f64::from(point.y));
+                pattern_max_x = pattern_max_x.max(f64::from(point.x));
+                pattern_max_y = pattern_max_y.max(f64::from(point.y));
+            }
+            let left = f64::from(pattern.bbox[0]);
+            let bottom = f64::from(pattern.bbox[1]);
+            let right = f64::from(pattern.bbox[2]);
+            let top = f64::from(pattern.bbox[3]);
+            let x_step = f64::from(pattern.x_step);
+            let y_step = f64::from(pattern.y_step);
+            let tile_range = |low: f64, high: f64, step: f64| -> (i64, i64) {
+                let a = (low / step).ceil() as i64;
+                let b = (high / step).floor() as i64;
+                (a.min(b), a.max(b))
+            };
+            let (first_x, last_x) = tile_range(pattern_min_x - right, pattern_max_x - left, x_step);
+            let (first_y, last_y) = tile_range(pattern_min_y - top, pattern_max_y - bottom, y_step);
+            let tiles = (last_x - first_x + 1).saturating_mul(last_y - first_y + 1);
+            if tiles <= 0 || tiles > 10_000 {
+                return Ok(());
+            }
+            let mut origin = tiny_skia::Point::from_xy(0.0, 0.0);
+            pattern_to_device.map_point(&mut origin);
+            let left_offset = min_x - origin.x;
+            let top_offset = min_y - origin.y;
+            let mut screen =
+                Pixmap::new(canvas.width(), canvas.height()).ok_or_else(|| RenderError {
+                    message: "cannot allocate a tiling pattern".to_string(),
+                })?;
+            {
+                let mut screen_canvas = screen.as_mut();
+                for tile_y in first_y..=last_y {
+                    for tile_x in first_x..=last_x {
+                        let mut point = tiny_skia::Point::from_xy(
+                            tile_x as f32 * pattern.x_step,
+                            tile_y as f32 * pattern.y_step,
+                        );
+                        pattern_to_device.map_point(&mut point);
+                        let start_x = (point.x + left_offset).round() as i32;
+                        let start_y = (point.y + top_offset).round() as i32;
+                        screen_canvas.draw_pixmap(
+                            start_x,
+                            start_y,
+                            cell.as_ref(),
+                            &PixmapPaint {
+                                quality: tiny_skia::FilterQuality::Nearest,
+                                ..PixmapPaint::default()
+                            },
+                            Transform::identity(),
+                            None,
+                        );
+                    }
+                }
+            }
+            canvas.draw_pixmap(
+                0,
+                0,
+                screen.as_ref(),
+                &PixmapPaint {
+                    opacity,
+                    blend_mode: blend_mode(*blend),
+                    ..PixmapPaint::default()
+                },
+                Transform::identity(),
+                mask,
+            );
+        }
         DrawOp::Shading {
             bbox,
             shading,
@@ -889,6 +1051,7 @@ type StretchWeight = (usize, u32);
 /// magnifying, or a two-tap bilinear sample at the interpolation point when
 /// `/Interpolate` is set.  Weights use 16.16 fixed point with pdfium's
 /// rounding-error redistribution so each row sums to exactly `1 << 16`.
+#[cfg(test)]
 fn stretch_weights(dest_len: usize, src_len: usize) -> Vec<Vec<StretchWeight>> {
     stretch_weights_with(dest_len, src_len, false)
 }
@@ -1660,7 +1823,7 @@ fn coverage_op(op: &DrawOp) -> DrawOp {
             }
             *blend = crate::BlendMode::Normal;
         }
-        DrawOp::Shading { alpha, blend, .. } => {
+        DrawOp::Shading { alpha, blend, .. } | DrawOp::TilingPattern { alpha, blend, .. } => {
             if *alpha > 0.0 {
                 *alpha = 1.0;
             }
@@ -2815,6 +2978,103 @@ mod tests {
         assert_eq!(pixel(20, 50), vec![255, 0, 0, 255]);
         assert_eq!(pixel(50, 50), vec![255, 255, 255, 255]);
         assert_eq!(pixel(50, 10), vec![255, 255, 255, 255]);
+    }
+
+    fn tiling_cell_list(fill: [f32; 4]) -> DisplayList {
+        DisplayList {
+            ops: vec![DrawOp::Path {
+                segments: vec![
+                    PathSegment::MoveTo(Point::new(0, 0)),
+                    PathSegment::LineTo(Point::new(5_000_000, 0)),
+                    PathSegment::LineTo(Point::new(5_000_000, 10_000_000)),
+                    PathSegment::LineTo(Point::new(0, 10_000_000)),
+                    PathSegment::Close,
+                ],
+                bbox: Rect::new(0, 0, 5_000_000, 10_000_000),
+                fill: Some(fill),
+                stroke: None,
+                width: 1.0,
+                stroke_style: None,
+                even_odd: false,
+                glyph_origin: None,
+                blend: crate::BlendMode::Normal,
+            }],
+        }
+    }
+
+    #[test]
+    fn a_tiling_pattern_cell_replicates_over_the_step_grid() {
+        // A 10x10 cell with a red 5-wide stripe: tiles repeat every 10
+        // units, and the white half is part of the same rasterised cell.
+        let pattern = crate::TilingPatternData {
+            cell: Arc::new(tiling_cell_list([1.0, 0.0, 0.0, 1.0])),
+            matrix: [1.0, 0.0, 0.0, 1.0, 0.0, 0.0],
+            bbox: [0.0, 0.0, 10.0, 10.0],
+            x_step: 10.0,
+            y_step: 10.0,
+            colored: true,
+        };
+        let list = DisplayList {
+            ops: vec![DrawOp::TilingPattern {
+                bbox: Rect::new(0, 0, 50_000_000, 50_000_000),
+                pattern: Arc::new(pattern),
+                tint: None,
+                alpha: 1.0,
+                blend: crate::BlendMode::Normal,
+            }],
+        };
+        let viewport = Viewport {
+            x: 0.0,
+            y: 0.0,
+            width: 100.0,
+            height: 100.0,
+            scale: 1.0,
+            rotate: 0,
+        };
+        let pixmap = render(&list, &viewport).unwrap();
+        let pixel = |x: usize, y: usize| {
+            let offset = (y * pixmap.width() as usize + x) * 4;
+            pixmap.data()[offset..offset + 4].to_vec()
+        };
+        assert_eq!(pixel(2, 95), vec![255, 0, 0, 255]);
+        assert_eq!(pixel(12, 95), vec![255, 0, 0, 255]);
+        assert_eq!(pixel(2, 85), vec![255, 0, 0, 255]);
+        assert_eq!(pixel(7, 95), vec![255, 255, 255, 255]);
+    }
+
+    #[test]
+    fn an_uncoloured_tiling_pattern_cell_is_tinted() {
+        let pattern = crate::TilingPatternData {
+            // The cell's own colour is ignored for PaintType 2.
+            cell: Arc::new(tiling_cell_list([1.0, 1.0, 1.0, 1.0])),
+            matrix: [1.0, 0.0, 0.0, 1.0, 0.0, 0.0],
+            bbox: [0.0, 0.0, 10.0, 10.0],
+            x_step: 10.0,
+            y_step: 10.0,
+            colored: false,
+        };
+        let list = DisplayList {
+            ops: vec![DrawOp::TilingPattern {
+                bbox: Rect::new(0, 0, 50_000_000, 50_000_000),
+                pattern: Arc::new(pattern),
+                tint: Some([0.0, 0.0, 1.0, 1.0]),
+                alpha: 1.0,
+                blend: crate::BlendMode::Normal,
+            }],
+        };
+        let viewport = Viewport {
+            x: 0.0,
+            y: 0.0,
+            width: 100.0,
+            height: 100.0,
+            scale: 1.0,
+            rotate: 0,
+        };
+        let pixmap = render(&list, &viewport).unwrap();
+        let offset = (95 * pixmap.width() as usize + 2) * 4;
+        assert_eq!(&pixmap.data()[offset..offset + 4], &[0, 0, 255, 255]);
+        let outside = (95 * pixmap.width() as usize + 7) * 4;
+        assert_eq!(&pixmap.data()[outside..outside + 4], &[255, 255, 255, 255]);
     }
 
     #[test]
