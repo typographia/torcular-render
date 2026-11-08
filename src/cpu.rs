@@ -36,7 +36,10 @@ pub struct Viewport {
 
 impl Viewport {
     pub fn from_page_box(page: &PageBox, dpi: f32) -> Self {
-        let scale = dpi / 72.0;
+        // /UserUnit scales the physical page size; apply it once at the
+        // viewport boundary, never to layout coordinates.
+        let user_unit = page.user_unit_micro as f32 / 1_000_000.0;
+        let scale = dpi / 72.0 * user_unit;
         Self {
             x: page.crop.left as f32 / 1_000_000.0,
             y: page.crop.bottom as f32 / 1_000_000.0,
@@ -466,6 +469,7 @@ fn draw_op(
         DrawOp::Clip {
             bbox,
             segments,
+            even_odd,
             ops,
         } => {
             // Build a device mask from the exact clip path, or its bbox when
@@ -479,7 +483,12 @@ fn draw_op(
                 Mask::new(canvas.width(), canvas.height()).ok_or_else(|| RenderError {
                     message: "cannot allocate a clip mask".to_string(),
                 })?;
-            local.fill_path(&clip_path, FillRule::Winding, true, transform);
+            let rule = if *even_odd {
+                FillRule::EvenOdd
+            } else {
+                FillRule::Winding
+            };
+            local.fill_path(&clip_path, rule, true, transform);
             let combined = match mask {
                 Some(parent) => {
                     let mut combined =
@@ -1082,6 +1091,17 @@ mod tests {
     }
 
     #[test]
+    fn user_unit_scales_the_viewport_once() {
+        let page = PageBox {
+            user_unit_micro: 2_000_000,
+            ..PageBox::default()
+        };
+        let viewport = Viewport::from_page_box(&page, 72.0);
+        assert_eq!(viewport.pixel_width(), 1224);
+        assert_eq!(viewport.pixel_height(), 1584);
+    }
+
+    #[test]
     fn indexed_image_uses_palette_and_colour_key_mask() {
         let image = ImageData {
             width: 2,
@@ -1097,6 +1117,57 @@ mod tests {
         };
         let (_, _, rgba) = decode_image_rgba(&image).expect("decodes");
         assert_eq!(rgba, vec![0, 0, 0, 0, 0, 255, 0, 255]);
+    }
+
+    #[test]
+    fn even_odd_clip_masks_the_overlap() {
+        let square = |left: i64, bottom: i64, right: i64, top: i64| {
+            vec![
+                PathSegment::MoveTo(Point::new(left, bottom)),
+                PathSegment::LineTo(Point::new(right, bottom)),
+                PathSegment::LineTo(Point::new(right, top)),
+                PathSegment::LineTo(Point::new(left, top)),
+                PathSegment::Close,
+            ]
+        };
+        let mut segments = square(10_000_000, 10_000_000, 90_000_000, 90_000_000);
+        segments.extend(square(40_000_000, 40_000_000, 60_000_000, 60_000_000));
+        let fill_page = DrawOp::Path {
+            segments: square(0, 0, 100_000_000, 100_000_000),
+            bbox: Rect::new(0, 0, 100_000_000, 100_000_000),
+            fill: Some([1.0, 0.0, 0.0, 1.0]),
+            stroke: None,
+            width: 0.0,
+            even_odd: false,
+            glyph_origin: None,
+            blend: crate::BlendMode::Normal,
+        };
+        let viewport = Viewport {
+            x: 0.0,
+            y: 0.0,
+            width: 100.0,
+            height: 100.0,
+            scale: 1.0,
+            rotate: 0,
+        };
+        let centre = |even_odd: bool| {
+            let list = DisplayList {
+                ops: vec![DrawOp::Clip {
+                    bbox: Rect::new(0, 0, 100_000_000, 100_000_000),
+                    segments: segments.clone(),
+                    even_odd,
+                    ops: vec![fill_page.clone()],
+                }],
+            };
+            let pixmap = render(&list, &viewport).unwrap();
+            let offset = (50 * pixmap.width() as usize + 50) * 4;
+            let pixel = pixmap.data()[offset..offset + 4].to_vec();
+            pixel
+        };
+        // Both squares wind the same way: nonzero fills the inner square,
+        // even-odd punches a hole.
+        assert_eq!(centre(false), vec![255, 0, 0, 255]);
+        assert_eq!(centre(true), vec![255, 255, 255, 255]);
     }
 
     #[test]
@@ -1302,6 +1373,7 @@ mod tests {
             ops: vec![DrawOp::Clip {
                 bbox: Rect::new(0, 0, 10_000_000, 10_000_000),
                 segments: Vec::new(),
+                even_odd: false,
                 ops: vec![DrawOp::Path {
                     segments: vec![
                         PathSegment::MoveTo(Point::new(0, 0)),

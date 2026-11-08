@@ -212,6 +212,8 @@ pub enum DrawOp {
     Clip {
         bbox: Rect,
         segments: Vec<PathSegment>,
+        /// `W*` clips with the even-odd rule; `W` uses nonzero winding.
+        even_odd: bool,
         ops: Vec<DrawOp>,
     },
 }
