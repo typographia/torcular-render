@@ -51,6 +51,9 @@ pub struct ImageData {
     /// `/Decode` array mapping raw samples to component values.  Defaults
     /// are 0..1 for colour components and 0..(2^bpc-1) for an index.
     pub decode: Option<Arc<Vec<f32>>>,
+    /// `/ImageMask true`: one-bit stencil painted with the current fill
+    /// colour.  Sample 0 paints and sample 1 is transparent by default.
+    pub image_mask: bool,
     /// Optional `/SMask` grayscale image used as per-pixel alpha.
     pub smask: Option<Arc<ImageData>>,
     /// Matrix/TRC `/ICCBased` profile applied after decoding.
@@ -227,6 +230,8 @@ pub enum DrawOp {
     Image {
         bbox: Rect,
         image: Arc<ImageData>,
+        /// Stencil tint (the current fill colour) for an /ImageMask image.
+        tint: Option<[f32; 4]>,
         alpha: f32,
         blend: BlendMode,
     },

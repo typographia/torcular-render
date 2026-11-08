@@ -251,10 +251,25 @@ fn draw_op(
         DrawOp::Image {
             bbox,
             image,
+            tint,
             alpha,
             blend,
         } => {
-            if let Some(pixmap) = decode_image(image) {
+            if let Some(mut pixmap) = decode_image(image) {
+                let mut opacity = alpha.clamp(0.0, 1.0);
+                if let Some(tint) = tint {
+                    let red = (tint[0].clamp(0.0, 1.0) * 255.0).round() as u8;
+                    let green = (tint[1].clamp(0.0, 1.0) * 255.0).round() as u8;
+                    let blue = (tint[2].clamp(0.0, 1.0) * 255.0).round() as u8;
+                    let tint_alpha = tint[3].clamp(0.0, 1.0);
+                    for pixel in pixmap.data_mut().as_chunks_mut::<4>().0 {
+                        pixel[0] = red;
+                        pixel[1] = green;
+                        pixel[2] = blue;
+                        pixel[3] = (f32::from(pixel[3]) * tint_alpha).round() as u8;
+                    }
+                    opacity = 1.0;
+                }
                 let left = bbox.left as f32 / 1_000_000.0;
                 let right = bbox.right as f32 / 1_000_000.0;
                 let top = bbox.top as f32 / 1_000_000.0;
@@ -299,7 +314,7 @@ fn draw_op(
                     0,
                     pixmap,
                     &PixmapPaint {
-                        opacity: alpha.clamp(0.0, 1.0),
+                        opacity,
                         blend_mode: blend_mode(*blend),
                         quality: tiny_skia::FilterQuality::Nearest,
                     },
@@ -1023,6 +1038,15 @@ fn decode_raw_image_rgba(image: &ImageData) -> Option<(u32, u32, Vec<u8>)> {
                 *sample = value;
             }
             let alpha_index = rgba.len() + 3;
+            if image.image_mask {
+                // Stencil: sample 0 paints, sample 1 is transparent by
+                // default; /Decode [1 0] inverts that.  The tint is applied
+                // at draw time from the current fill colour.
+                let fraction = decoded_fraction(image, 0, samples[0], maximum);
+                let alpha = ((1.0 - fraction).clamp(0.0, 1.0) * 255.0).round() as u8;
+                rgba.extend_from_slice(&[255, 255, 255, alpha]);
+                continue;
+            }
             match image.color_space {
                 ImageColorSpace::Indexed => {
                     let palette = image.palette.as_deref();
@@ -1193,6 +1217,7 @@ mod tests {
             palette: None,
             mask_ranges: None,
             decode: None,
+            image_mask: false,
             smask: None,
             icc: None,
         };
@@ -1200,6 +1225,7 @@ mod tests {
             ops: vec![DrawOp::Image {
                 bbox: Rect::new(0, 0, 100_000_000, 100_000_000),
                 image: Arc::new(image),
+                tint: None,
                 alpha: 1.0,
                 blend: crate::BlendMode::Normal,
             }],
@@ -1234,6 +1260,76 @@ mod tests {
     }
 
     #[test]
+    fn image_mask_paints_sample_zero_and_inverts_with_decode() {
+        let image = ImageData {
+            width: 2,
+            height: 1,
+            bits_per_component: 1,
+            color_space: ImageColorSpace::Gray,
+            filter: ImageFilter::Raw,
+            data: Arc::new(vec![0b1000_0000]),
+            palette: None,
+            mask_ranges: None,
+            decode: None,
+            image_mask: true,
+            smask: None,
+            icc: None,
+        };
+        let (_, _, rgba) = decode_image_rgba(&image).expect("decodes");
+        assert_eq!(rgba, vec![255, 255, 255, 0, 255, 255, 255, 255]);
+
+        let inverted = ImageData {
+            decode: Some(Arc::new(vec![1.0, 0.0])),
+            ..image
+        };
+        let (_, _, rgba) = decode_image_rgba(&inverted).expect("decodes");
+        assert_eq!(rgba, vec![255, 255, 255, 255, 255, 255, 255, 0]);
+    }
+
+    #[test]
+    fn image_mask_uses_the_fill_colour_tint() {
+        let image = ImageData {
+            width: 2,
+            height: 1,
+            bits_per_component: 1,
+            color_space: ImageColorSpace::Gray,
+            filter: ImageFilter::Raw,
+            data: Arc::new(vec![0b1000_0000]),
+            palette: None,
+            mask_ranges: None,
+            decode: None,
+            image_mask: true,
+            smask: None,
+            icc: None,
+        };
+        let list = DisplayList {
+            ops: vec![DrawOp::Image {
+                bbox: Rect::new(0, 0, 100_000_000, 100_000_000),
+                image: Arc::new(image),
+                tint: Some([1.0, 0.0, 0.0, 1.0]),
+                alpha: 1.0,
+                blend: crate::BlendMode::Normal,
+            }],
+        };
+        let viewport = Viewport {
+            x: 0.0,
+            y: 0.0,
+            width: 100.0,
+            height: 100.0,
+            scale: 1.0,
+            rotate: 0,
+        };
+        let pixmap = render(&list, &viewport).unwrap();
+        let pixel = |x: usize| {
+            let offset = (50 * pixmap.width() as usize + x) * 4;
+            pixmap.data()[offset..offset + 4].to_vec()
+        };
+        // Sample 1 (left half) is transparent, sample 0 (right half) is red.
+        assert_eq!(pixel(10), vec![255, 255, 255, 255]);
+        assert_eq!(pixel(90), vec![255, 0, 0, 255]);
+    }
+
+    #[test]
     fn grayscale_decode_array_inverts() {
         let image = ImageData {
             width: 2,
@@ -1245,6 +1341,7 @@ mod tests {
             palette: None,
             mask_ranges: None,
             decode: Some(Arc::new(vec![1.0, 0.0])),
+            image_mask: false,
             smask: None,
             icc: None,
         };
@@ -1264,6 +1361,7 @@ mod tests {
             palette: Some(Arc::new(vec![[255, 0, 0], [0, 255, 0]])),
             mask_ranges: Some(Arc::new(vec![0, 0])),
             decode: None,
+            image_mask: false,
             smask: None,
             icc: None,
         };
@@ -1283,6 +1381,7 @@ mod tests {
             palette: None,
             mask_ranges: None,
             decode: None,
+            image_mask: false,
             smask: None,
             icc: None,
         };
@@ -1296,6 +1395,7 @@ mod tests {
             palette: None,
             mask_ranges: Some(Arc::new(vec![0, 0])),
             decode: None,
+            image_mask: false,
             smask: Some(Arc::new(mask)),
             icc: None,
         };
@@ -1315,6 +1415,7 @@ mod tests {
             palette: Some(Arc::new(vec![[0, 0, 0], [0, 255, 0]])),
             mask_ranges: Some(Arc::new(vec![0, 0, 0, 0, 0, 0])),
             decode: None,
+            image_mask: false,
             smask: None,
             icc: None,
         };
@@ -1518,6 +1619,7 @@ mod tests {
                 palette: None,
                 mask_ranges: None,
                 decode: None,
+                image_mask: false,
                 smask,
                 icc: None,
             }
