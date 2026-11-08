@@ -278,12 +278,11 @@ fn draw_op(
                     image_transform,
                     mask,
                 );
-            } else {
-                let rect = rect_path(*bbox);
-                let mut paint = Paint::default();
-                paint.set_color(Color::from_rgba8(220, 220, 220, 255));
-                canvas.fill_path(&rect, &paint, FillRule::Winding, transform, mask);
             }
+            // A failed image decode paints nothing: pdfium
+            // cpdf_imagerenderer.cpp:86-88 and pdf.js canvas.js:4138-4143
+            // both leave the page untouched.  A placeholder box would be
+            // visible output that no reference produces.
         }
         DrawOp::Shading {
             bbox,
@@ -1040,6 +1039,46 @@ mod tests {
         let viewport = Viewport::from_page_box(&page, 72.0);
         assert_eq!(viewport.pixel_width(), 792);
         assert_eq!(viewport.pixel_height(), 612);
+    }
+
+    #[test]
+    fn an_undecodable_image_paints_nothing() {
+        let image = ImageData {
+            width: 1,
+            height: 1,
+            bits_per_component: 8,
+            color_space: ImageColorSpace::Rgb,
+            filter: ImageFilter::Dct,
+            data: Arc::new(b"not a jpeg".to_vec()),
+            palette: None,
+            mask_ranges: None,
+            smask: None,
+            icc: None,
+        };
+        let list = DisplayList {
+            ops: vec![DrawOp::Image {
+                bbox: Rect::new(0, 0, 100_000_000, 100_000_000),
+                image: Arc::new(image),
+                alpha: 1.0,
+                blend: crate::BlendMode::Normal,
+            }],
+        };
+        let viewport = Viewport {
+            x: 0.0,
+            y: 0.0,
+            width: 100.0,
+            height: 100.0,
+            scale: 1.0,
+            rotate: 0,
+        };
+        let pixmap = render(&list, &viewport).unwrap();
+        // The page starts white; a failed decode adds no grey placeholder.
+        assert!(pixmap
+            .data()
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .all(|pixel| *pixel == [255, 255, 255, 255]));
     }
 
     #[test]
