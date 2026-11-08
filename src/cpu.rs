@@ -708,7 +708,24 @@ fn draw_op(
             } else {
                 FillRule::Winding
             };
-            local.fill_path(&clip_path, rule, true, transform);
+            // pdfium collapses a rectangular clip to an integral device rect
+            // with no anti-aliasing (`SetClip_Rect`, cfx_renderdevice.cpp);
+            // any other path becomes an 8-bpp coverage mask.
+            if let Some(device_rect) =
+                clip_device_rect(segments, *bbox, transform, canvas.width(), canvas.height())
+            {
+                let mut builder = PathBuilder::new();
+                builder.move_to(device_rect.left(), device_rect.top());
+                builder.line_to(device_rect.right(), device_rect.top());
+                builder.line_to(device_rect.right(), device_rect.bottom());
+                builder.line_to(device_rect.left(), device_rect.bottom());
+                builder.close();
+                if let Some(path) = builder.finish() {
+                    local.fill_path(&path, FillRule::Winding, false, Transform::identity());
+                }
+            } else {
+                local.fill_path(&clip_path, rule, true, transform);
+            }
             let combined = match mask {
                 Some(parent) => {
                     let mut combined =
@@ -1437,6 +1454,102 @@ fn image_device_transform(
         .pre_concat(unit_from_pixel)
 }
 
+/// The integral device rect a rectangular clip collapses to, or `None` when
+/// the clip is a general path (which needs a coverage mask).
+fn clip_device_rect(
+    segments: &[PathSegment],
+    bbox: Rect,
+    transform: Transform,
+    width: u32,
+    height: u32,
+) -> Option<tiny_skia::Rect> {
+    if bbox.width() <= 0 || bbox.height() <= 0 {
+        return None;
+    }
+    if !segments.is_empty() && !is_axis_aligned_rectangle(segments, bbox) {
+        return None;
+    }
+    let mut min_x = f32::INFINITY;
+    let mut min_y = f32::INFINITY;
+    let mut max_x = f32::NEG_INFINITY;
+    let mut max_y = f32::NEG_INFINITY;
+    for point in [
+        Point::new(bbox.left, bbox.bottom),
+        Point::new(bbox.right, bbox.bottom),
+        Point::new(bbox.right, bbox.top),
+        Point::new(bbox.left, bbox.top),
+    ] {
+        let (x, y) = points(point);
+        let mut mapped = tiny_skia::Point::from_xy(x, y);
+        transform.map_point(&mut mapped);
+        min_x = min_x.min(mapped.x);
+        min_y = min_y.min(mapped.y);
+        max_x = max_x.max(mapped.x);
+        max_y = max_y.max(mapped.y);
+    }
+    let left = min_x.floor().max(0.0);
+    let top = min_y.floor().max(0.0);
+    let right = max_x.ceil().min(width as f32);
+    let bottom = max_y.ceil().min(height as f32);
+    if right <= left || bottom <= top {
+        return None;
+    }
+    tiny_skia::Rect::from_ltrb(left, top, right, bottom)
+}
+
+/// Whether the path is a simple axis-aligned rectangle matching `bbox`.
+fn is_axis_aligned_rectangle(segments: &[PathSegment], bbox: Rect) -> bool {
+    let corners = [
+        (bbox.left, bbox.bottom),
+        (bbox.right, bbox.bottom),
+        (bbox.right, bbox.top),
+        (bbox.left, bbox.top),
+    ];
+    let mut seen = [false; 4];
+    let mut count = 0;
+    let mut previous: Option<Point> = None;
+    for (index, segment) in segments.iter().enumerate() {
+        match segment {
+            PathSegment::MoveTo(point) => {
+                if index != 0 || !mark_corner(*point, &corners, &mut seen) {
+                    return false;
+                }
+                count += 1;
+                previous = Some(*point);
+            }
+            PathSegment::LineTo(point) => {
+                let Some(prev) = previous else {
+                    return false;
+                };
+                if prev.x != point.x && prev.y != point.y {
+                    return false;
+                }
+                if !mark_corner(*point, &corners, &mut seen) {
+                    return false;
+                }
+                count += 1;
+                previous = Some(*point);
+            }
+            PathSegment::CubicTo { .. } => return false,
+            PathSegment::Close => {}
+        }
+    }
+    count == 4 && seen.iter().all(|seen| *seen)
+}
+
+fn mark_corner(point: Point, corners: &[(i64, i64); 4], seen: &mut [bool; 4]) -> bool {
+    for (index, (x, y)) in corners.iter().enumerate() {
+        if point.x == *x && point.y == *y {
+            if seen[index] {
+                return false;
+            }
+            seen[index] = true;
+            return true;
+        }
+    }
+    false
+}
+
 fn build_path(segments: &[PathSegment]) -> Option<tiny_skia::Path> {
     let mut builder = PathBuilder::new();
     let mut any = false;
@@ -2142,6 +2255,44 @@ mod tests {
         let outside = (50 * pixmap.width() as usize + 50) * 4;
         assert_eq!(&pixmap.data()[inside..inside + 4], &[255, 0, 0, 255]);
         assert_eq!(&pixmap.data()[outside..outside + 4], &[255, 255, 255, 255]);
+    }
+
+    #[test]
+    fn a_fractional_rectangle_clip_is_aliased() {
+        // A 10.5..20.5 rectangle collapses to the integral device rect
+        // [10, 21) x [79, 90): its edges get no coverage mask.
+        let list = DisplayList {
+            ops: vec![DrawOp::Clip {
+                bbox: Rect::new(10_500_000, 10_500_000, 20_500_000, 20_500_000),
+                segments: vec![
+                    PathSegment::MoveTo(Point::new(10_500_000, 10_500_000)),
+                    PathSegment::LineTo(Point::new(20_500_000, 10_500_000)),
+                    PathSegment::LineTo(Point::new(20_500_000, 20_500_000)),
+                    PathSegment::LineTo(Point::new(10_500_000, 20_500_000)),
+                    PathSegment::Close,
+                ],
+                even_odd: false,
+                ops: vec![page_rect([1.0, 0.0, 0.0, 1.0], crate::BlendMode::Normal)],
+            }],
+        };
+        let viewport = Viewport {
+            x: 0.0,
+            y: 0.0,
+            width: 100.0,
+            height: 100.0,
+            scale: 1.0,
+            rotate: 0,
+        };
+        let pixmap = render(&list, &viewport).unwrap();
+        let pixel = |x: usize, y: usize| {
+            let offset = (y * pixmap.width() as usize + x) * 4;
+            pixmap.data()[offset..offset + 4].to_vec()
+        };
+        // Page y 15 is device y 85.
+        assert_eq!(pixel(9, 85), vec![255, 255, 255, 255]);
+        assert_eq!(pixel(10, 85), vec![255, 0, 0, 255]);
+        assert_eq!(pixel(20, 85), vec![255, 0, 0, 255]);
+        assert_eq!(pixel(21, 85), vec![255, 255, 255, 255]);
     }
 
     #[test]
