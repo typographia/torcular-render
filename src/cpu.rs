@@ -257,6 +257,23 @@ fn draw_op(
             blend,
         } => {
             if let Some(mut pixmap) = decode_image(image) {
+                // pdfium forces the Darken blend for DeviceCMYK images so K
+                // coverage darkens (cpdf_imagerenderer.cpp:177-184).  The
+                // override only applies on the direct path: an image with
+                // its own /SMask is drawn through DrawMaskedImage before the
+                // colour-space probe, and a non-unit alpha or non-Normal
+                // blend is composited through a transparency group where the
+                // image itself is painted Normal.
+                let effective_blend = if image.color_space == ImageColorSpace::Cmyk
+                    && image.smask.is_none()
+                    && tint.is_none()
+                    && alpha.clamp(0.0, 1.0) >= 0.999
+                    && *blend == crate::BlendMode::Normal
+                {
+                    crate::BlendMode::Darken
+                } else {
+                    *blend
+                };
                 let mut opacity = alpha.clamp(0.0, 1.0);
                 if let Some(tint) = tint {
                     let red = (tint[0].clamp(0.0, 1.0) * 255.0).round() as u8;
@@ -298,7 +315,7 @@ fn draw_op(
                         pixmap.as_ref(),
                         &PixmapPaint {
                             opacity,
-                            blend_mode: blend_mode(*blend),
+                            blend_mode: blend_mode(effective_blend),
                             // pdfium uses the bilinear transformer for
                             // arbitrary image matrices.
                             quality: tiny_skia::FilterQuality::Bilinear,
@@ -365,7 +382,7 @@ fn draw_op(
                     pixmap,
                     &PixmapPaint {
                         opacity,
-                        blend_mode: blend_mode(*blend),
+                        blend_mode: blend_mode(effective_blend),
                         quality: tiny_skia::FilterQuality::Nearest,
                     },
                     image_transform,
@@ -489,20 +506,29 @@ fn draw_op(
                 Pixmap::new(canvas.width(), canvas.height()).ok_or_else(|| RenderError {
                     message: "cannot allocate a soft mask".to_string(),
                 })?;
+            if *luminance {
+                // pdfium clears the luminosity mask bitmap to /BC before
+                // rendering the mask group; /BC defaults to opaque black
+                // (cpdf_renderstatus.cpp:1531-1536 and 1604-1613).  The
+                // content layer does not carry a non-default /BC yet, so the
+                // default black backdrop is filled here.
+                mask_pixmap.fill(Color::BLACK);
+            }
             {
                 let mut mask_canvas = mask_pixmap.as_mut();
                 for child in mask_list.ops.as_slice() {
                     draw_op(&mut mask_canvas, child, transform, viewport, None)?;
                 }
             }
-            let mut local = Mask::from_pixmap(
-                mask_pixmap.as_ref(),
-                if *luminance {
-                    tiny_skia::MaskType::Luminance
-                } else {
-                    tiny_skia::MaskType::Alpha
-                },
-            );
+            let mut local = if *luminance {
+                // Rec.601 luminance (pdfium FXRGB2GRAY, fx_dib.h:210), not
+                // the Rec.709 weights tiny-skia's luminance mask uses.
+                luminance_mask(mask_pixmap.as_ref()).ok_or_else(|| RenderError {
+                    message: "cannot build a soft mask".to_string(),
+                })?
+            } else {
+                Mask::from_pixmap(mask_pixmap.as_ref(), tiny_skia::MaskType::Alpha)
+            };
             if let Some(transfer) = transfer {
                 for value in local.data_mut() {
                     *value = transfer[*value as usize];
@@ -513,24 +539,65 @@ fn draw_op(
                     *dst = (*dst).min(*value);
                 }
             }
-            let mut temp =
-                Pixmap::new(canvas.width(), canvas.height()).ok_or_else(|| RenderError {
+            // An image carrying its own /SMask discards the ExtGState soft
+            // mask for that object while every other mark in the same masked
+            // span still receives it (pdfium cpdf_renderstatus.cpp:681-688
+            // drops the mask dictionary when the image has an /SMask key).
+            // Render masked runs into their own buffer and paint the exempt
+            // images straight through so z-order is preserved.  A clip is
+            // split along the same boundaries so an exempt image keeps its
+            // clip while its siblings keep the graphics-state mask.
+            let width = canvas.width();
+            let height = canvas.height();
+            let allocate_temp = || {
+                Pixmap::new(width, height).ok_or_else(|| RenderError {
                     message: "cannot allocate a soft-masked group".to_string(),
-                })?;
-            {
-                let mut temp_canvas = temp.as_mut();
-                for child in ops {
-                    draw_op(&mut temp_canvas, child, transform, viewport, None)?;
+                })
+            };
+            if contains_exempt_image(ops) {
+                for piece in split_soft_masked_ops(ops) {
+                    match piece {
+                        SoftMaskPiece::Masked(run) => {
+                            let mut temp = allocate_temp()?;
+                            {
+                                let mut temp_canvas = temp.as_mut();
+                                for child in &run {
+                                    draw_op(&mut temp_canvas, child, transform, viewport, None)?;
+                                }
+                            }
+                            canvas.draw_pixmap(
+                                0,
+                                0,
+                                temp.as_ref(),
+                                &PixmapPaint::default(),
+                                Transform::identity(),
+                                Some(&local),
+                            );
+                        }
+                        SoftMaskPiece::Exempt(op) => {
+                            // The parent clip/nested mask still applies; only
+                            // the graphics-state mask is discarded.
+                            draw_op(canvas, &op, transform, viewport, mask)?;
+                        }
+                    }
                 }
+            } else {
+                let mut temp = allocate_temp()?;
+                {
+                    let mut temp_canvas = temp.as_mut();
+                    for child in ops {
+                        draw_op(&mut temp_canvas, child, transform, viewport, None)?;
+                    }
+                }
+                canvas.draw_pixmap(
+                    0,
+                    0,
+                    temp.as_ref(),
+                    &PixmapPaint::default(),
+                    Transform::identity(),
+                    Some(&local),
+                );
             }
-            canvas.draw_pixmap(
-                0,
-                0,
-                temp.as_ref(),
-                &PixmapPaint::default(),
-                Transform::identity(),
-                Some(&local),
-            );
         }
         DrawOp::Group {
             alpha,
@@ -866,6 +933,22 @@ fn pdfium_stretch(pixmap: PixmapRef, dest_w: u32, dest_h: u32) -> Option<Pixmap>
         }
     }
     Some(out)
+}
+
+/// Convert a rendered luminosity soft-mask group to an 8-bpp mask with
+/// pdfium's Rec.601 byte weights, `(30R + 59G + 11B) / 100`
+/// (`FXRGB2GRAY`, core/fxge/dib/fx_dib.h:210).  The mask buffer starts as an
+/// opaque /BC backdrop (default black), so the channels are already the
+/// composited colour and no unpremultiply is needed.
+fn luminance_mask(pixmap: PixmapRef) -> Option<Mask> {
+    let mut mask = Mask::new(pixmap.width(), pixmap.height())?;
+    let (pixels, _) = pixmap.data().as_chunks::<4>();
+    for (value, pixel) in mask.data_mut().iter_mut().zip(pixels) {
+        let weighted =
+            30 * u32::from(pixel[0]) + 59 * u32::from(pixel[1]) + 11 * u32::from(pixel[2]);
+        *value = (weighted / 100) as u8;
+    }
+    Some(mask)
 }
 
 fn blend_mode(mode: crate::BlendMode) -> tiny_skia::BlendMode {
@@ -1378,6 +1461,78 @@ fn decode_raw_image_rgba(image: &ImageData) -> Option<(u32, u32, Vec<u8>)> {
         }
     }
     Some((width as u32, height as u32, rgba))
+}
+
+/// Whether an op subtree contains an image carrying its own `/SMask`, which
+/// suppresses the graphics-state soft mask for that object (pdfium
+/// `cpdf_renderstatus.cpp:681-688`).  Transparency groups are not descended
+/// into: the mask applies to the group as one object, so an image inside a
+/// form cannot suppress it.
+fn contains_exempt_image(ops: &[DrawOp]) -> bool {
+    ops.iter().any(|op| match op {
+        DrawOp::Image { image, .. } => image.smask.is_some(),
+        DrawOp::Clip { ops, .. } => contains_exempt_image(ops),
+        _ => false,
+    })
+}
+
+/// One z-ordered piece of a soft-masked span.
+enum SoftMaskPiece {
+    /// Ops rendered together into one buffer, then multiplied by the
+    /// graphics-state mask.
+    Masked(Vec<DrawOp>),
+    /// An image (possibly wrapped in clips) whose own `/SMask` suppresses
+    /// the graphics-state mask.
+    Exempt(Box<DrawOp>),
+}
+
+/// Split a soft-masked span into masked runs and exempt images, splitting
+/// clip wrappers along the same boundaries so each piece keeps its clip.
+/// Only called when [`contains_exempt_image`] is true.
+fn split_soft_masked_ops(ops: &[DrawOp]) -> Vec<SoftMaskPiece> {
+    fn flush(pieces: &mut Vec<SoftMaskPiece>, masked: &mut Vec<DrawOp>) {
+        if !masked.is_empty() {
+            pieces.push(SoftMaskPiece::Masked(std::mem::take(masked)));
+        }
+    }
+    let mut pieces = Vec::new();
+    let mut masked: Vec<DrawOp> = Vec::new();
+    for op in ops {
+        match op {
+            DrawOp::Image { image, .. } if image.smask.is_some() => {
+                flush(&mut pieces, &mut masked);
+                pieces.push(SoftMaskPiece::Exempt(Box::new(op.clone())));
+            }
+            DrawOp::Clip {
+                bbox,
+                segments,
+                even_odd,
+                ops: children,
+            } if contains_exempt_image(children) => {
+                flush(&mut pieces, &mut masked);
+                for piece in split_soft_masked_ops(children) {
+                    let (exempt, child_ops) = match piece {
+                        SoftMaskPiece::Masked(run) => (false, run),
+                        SoftMaskPiece::Exempt(op) => (true, vec![*op]),
+                    };
+                    let clip = DrawOp::Clip {
+                        bbox: *bbox,
+                        segments: segments.clone(),
+                        even_odd: *even_odd,
+                        ops: child_ops,
+                    };
+                    if exempt {
+                        pieces.push(SoftMaskPiece::Exempt(Box::new(clip)));
+                    } else {
+                        pieces.push(SoftMaskPiece::Masked(vec![clip]));
+                    }
+                }
+            }
+            _ => masked.push(op.clone()),
+        }
+    }
+    flush(&mut pieces, &mut masked);
+    pieces
 }
 
 /// The same mark as `op` but with its constant alpha forced to 1, used as
@@ -2129,6 +2284,176 @@ mod tests {
         assert_eq!(pixel[0], (200u16 * 128 / 255) as u8);
         assert_eq!(pixel[1], (100u16 * 128 / 255) as u8);
         assert_eq!(pixel[2], (50u16 * 128 / 255) as u8);
+    }
+
+    #[test]
+    fn cmyk_images_composite_with_darken() {
+        let image = |color_space: ImageColorSpace, data: Vec<u8>| ImageData {
+            width: 1,
+            height: 1,
+            bits_per_component: 8,
+            color_space,
+            filter: ImageFilter::Raw,
+            data: Arc::new(data),
+            palette: None,
+            mask_ranges: None,
+            decode: None,
+            image_mask: false,
+            smask: None,
+            matte: None,
+            icc: None,
+        };
+        let image_op = |image: ImageData| DrawOp::Image {
+            bbox: Rect::new(0, 0, 100_000_000, 100_000_000),
+            image: Arc::new(image),
+            matrix: [1.0, 0.0, 0.0, 1.0, 0.0, 0.0],
+            tint: None,
+            alpha: 1.0,
+            blend: crate::BlendMode::Normal,
+        };
+        let blue = page_rect([0.0, 0.0, 1.0, 1.0], crate::BlendMode::Normal);
+        // A white DeviceCMYK image over blue composites with Darken, so the
+        // destination blue survives (pdfium cpdf_imagerenderer.cpp:177-184).
+        let cmyk = render_centre(vec![
+            blue.clone(),
+            image_op(image(ImageColorSpace::Cmyk, vec![0, 0, 0, 0])),
+        ]);
+        assert_eq!(cmyk, [0, 0, 255, 255]);
+        // The same white RGB image composites Normal and covers the blue.
+        let rgb = render_centre(vec![
+            blue,
+            image_op(image(ImageColorSpace::Rgb, vec![255, 255, 255])),
+        ]);
+        assert_eq!(rgb, [255, 255, 255, 255]);
+    }
+
+    #[test]
+    fn image_own_smask_suppresses_the_graphics_state_soft_mask() {
+        let grayscale = |value: u8| ImageData {
+            width: 1,
+            height: 1,
+            bits_per_component: 8,
+            color_space: ImageColorSpace::Gray,
+            filter: ImageFilter::Raw,
+            data: Arc::new(vec![value]),
+            palette: None,
+            mask_ranges: None,
+            decode: None,
+            image_mask: false,
+            smask: None,
+            matte: None,
+            icc: None,
+        };
+        let red = |smask: Option<Arc<ImageData>>| ImageData {
+            width: 1,
+            height: 1,
+            bits_per_component: 8,
+            color_space: ImageColorSpace::Rgb,
+            filter: ImageFilter::Raw,
+            data: Arc::new(vec![255, 0, 0]),
+            palette: None,
+            mask_ranges: None,
+            decode: None,
+            image_mask: false,
+            smask,
+            matte: None,
+            icc: None,
+        };
+        // The graphics-state mask is a 50% grey page: luminance 128.
+        let mask = DisplayList {
+            ops: vec![page_rect([0.5, 0.5, 0.5, 1.0], crate::BlendMode::Normal)],
+        };
+        let image_op = |image: ImageData| DrawOp::Image {
+            bbox: Rect::new(0, 0, 100_000_000, 100_000_000),
+            image: Arc::new(image),
+            matrix: [1.0, 0.0, 0.0, 1.0, 0.0, 0.0],
+            tint: None,
+            alpha: 1.0,
+            blend: crate::BlendMode::Normal,
+        };
+        let masked_image = |image: ImageData| DrawOp::SoftMask {
+            mask: Arc::new(mask.clone()),
+            luminance: true,
+            transfer: None,
+            ops: vec![image_op(image)],
+        };
+        // The image's own /SMask wins: the graphics-state mask is discarded.
+        let own = render_centre(vec![masked_image(red(Some(Arc::new(grayscale(255)))))]);
+        assert_eq!(own, [255, 0, 0, 255]);
+        // Without an image /SMask the graphics-state mask still applies.
+        let inherited = render_centre(vec![masked_image(red(None))]);
+        assert_eq!(inherited[0], 255);
+        assert!(
+            (120..=136).contains(&inherited[1]) && (120..=136).contains(&inherited[2]),
+            "{inherited:?}"
+        );
+
+        // A clip wrapped around the exempt image is split along the
+        // exemption boundary: the image keeps the clip but not the
+        // graphics-state mask.
+        let clip = DrawOp::Clip {
+            bbox: Rect::new(0, 0, 50_000_000, 100_000_000),
+            segments: vec![
+                PathSegment::MoveTo(Point::new(0, 0)),
+                PathSegment::LineTo(Point::new(50_000_000, 0)),
+                PathSegment::LineTo(Point::new(50_000_000, 100_000_000)),
+                PathSegment::LineTo(Point::new(0, 100_000_000)),
+                PathSegment::Close,
+            ],
+            even_odd: false,
+            ops: vec![image_op(red(Some(Arc::new(grayscale(255)))))],
+        };
+        let list = DisplayList {
+            ops: vec![DrawOp::SoftMask {
+                mask: Arc::new(mask),
+                luminance: true,
+                transfer: None,
+                ops: vec![clip],
+            }],
+        };
+        let viewport = Viewport {
+            x: 0.0,
+            y: 0.0,
+            width: 100.0,
+            height: 100.0,
+            scale: 1.0,
+            rotate: 0,
+        };
+        let pixmap = render(&list, &viewport).unwrap();
+        let pixel = |x: usize, y: usize| {
+            let offset = (y * pixmap.width() as usize + x) * 4;
+            pixmap.data()[offset..offset + 4].to_vec()
+        };
+        assert_eq!(pixel(25, 50), vec![255, 0, 0, 255]);
+        assert_eq!(pixel(75, 50), vec![255, 255, 255, 255]);
+    }
+
+    #[test]
+    fn luminance_soft_masks_use_rec601_weights_and_transfer() {
+        // A pure red mask group: Rec.601 gives (30 * 255) / 100 = 76, not
+        // tiny-skia's Rec.709 result.
+        let mask = DisplayList {
+            ops: vec![page_rect([1.0, 0.0, 0.0, 1.0], crate::BlendMode::Normal)],
+        };
+        let masked = |transfer: Option<Arc<[u8; 256]>>| DrawOp::SoftMask {
+            mask: Arc::new(mask.clone()),
+            luminance: true,
+            transfer,
+            ops: vec![page_rect([0.0, 0.0, 1.0, 1.0], crate::BlendMode::Normal)],
+        };
+        let plain = render_centre(vec![masked(None)]);
+        // 30% blue over white.
+        assert!(
+            (170..=185).contains(&plain[0]) && (170..=185).contains(&plain[1]) && plain[2] == 255,
+            "{plain:?}"
+        );
+
+        // The /TR LUT is indexed by the Rec.601 luminance byte: only index
+        // 76 is opaque, everything else is transparent.
+        let mut transfer = [0u8; 256];
+        transfer[76] = 255;
+        let filtered = render_centre(vec![masked(Some(Arc::new(transfer)))]);
+        assert_eq!(filtered, [0, 0, 255, 255]);
     }
 
     #[test]
