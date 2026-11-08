@@ -9,8 +9,9 @@
 use std::path::Path;
 
 use tiny_skia::{
-    Color, FillRule, GradientStop, IntSize, LinearGradient, Mask, Paint, PathBuilder, Pixmap,
-    PixmapPaint, PixmapRef, RadialGradient, SpreadMode, Stroke, Transform,
+    Color, FillRule, GradientStop, IntSize, LineCap, LineJoin, LinearGradient, Mask, Paint,
+    PathBuilder, Pixmap, PixmapPaint, PixmapRef, RadialGradient, SpreadMode, Stroke, StrokeDash,
+    Transform,
 };
 use torcular_layout::{PageBox, Point, Rect};
 
@@ -157,6 +158,7 @@ fn draw_op(
             fill,
             stroke,
             width,
+            stroke_style,
             even_odd,
             glyph_origin,
             blend,
@@ -199,11 +201,34 @@ fn draw_op(
                 paint.set_color(color_from(*color));
                 paint.blend_mode = blend_mode(*blend);
                 paint.anti_alias = true;
-                let stroke = Stroke {
-                    width: width.max(0.05),
+                let mut spec = Stroke {
+                    // pdfium floors the effective width at one device pixel;
+                    // a zero PDF width is a hairline, not an invisible line.
+                    width: width.max(1.0 / viewport.scale),
                     ..Stroke::default()
                 };
-                canvas.stroke_path(&path, &paint, &stroke, transform, mask);
+                if let Some(style) = stroke_style {
+                    spec.miter_limit = style.miter_limit.max(1.0);
+                    spec.line_cap = match style.cap {
+                        crate::StrokeCap::Butt => LineCap::Butt,
+                        crate::StrokeCap::Round => LineCap::Round,
+                        crate::StrokeCap::Square => LineCap::Square,
+                    };
+                    spec.line_join = match style.join {
+                        crate::StrokeJoin::Miter => LineJoin::Miter,
+                        crate::StrokeJoin::Round => LineJoin::Round,
+                        crate::StrokeJoin::Bevel => LineJoin::Bevel,
+                    };
+                    if !style.dash.is_empty() {
+                        // A dash cycle below 0.1 device pixels is solid in
+                        // practice; pdfium falls back to a solid line.
+                        let cycle: f32 = style.dash.iter().sum();
+                        if cycle * viewport.scale >= 0.1 {
+                            spec.dash = StrokeDash::new(style.dash.clone(), style.dash_offset);
+                        }
+                    }
+                }
+                canvas.stroke_path(&path, &paint, &spec, transform, mask);
             }
         }
         DrawOp::GlyphRun { bbox, .. } => {
@@ -1120,6 +1145,55 @@ mod tests {
     }
 
     #[test]
+    fn dashed_strokes_leave_gaps() {
+        let line = |dash: Option<Vec<f32>>| DrawOp::Path {
+            segments: vec![
+                PathSegment::MoveTo(Point::new(10_000_000, 50_000_000)),
+                PathSegment::LineTo(Point::new(90_000_000, 50_000_000)),
+            ],
+            bbox: Rect::new(10_000_000, 49_000_000, 90_000_000, 51_000_000),
+            fill: None,
+            stroke: Some([1.0, 0.0, 0.0, 1.0]),
+            width: 2.0,
+            stroke_style: dash.map(|dash| {
+                Arc::new(crate::StrokeStyle {
+                    dash,
+                    ..crate::StrokeStyle::default()
+                })
+            }),
+            even_odd: false,
+            glyph_origin: None,
+            blend: crate::BlendMode::Normal,
+        };
+        let viewport = Viewport {
+            x: 0.0,
+            y: 0.0,
+            width: 100.0,
+            height: 100.0,
+            scale: 1.0,
+            rotate: 0,
+        };
+        let red_pixels = |op: DrawOp| {
+            let list = DisplayList { ops: vec![op] };
+            let pixmap = render(&list, &viewport).unwrap();
+            pixmap
+                .data()
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .filter(|pixel| pixel[0] > 200 && pixel[1] < 80)
+                .count()
+        };
+        let solid = red_pixels(line(None));
+        let dashed = red_pixels(line(Some(vec![5.0, 5.0])));
+        assert!(dashed > 0, "dashes must paint");
+        assert!(
+            dashed < solid,
+            "dashes must leave gaps: {dashed} vs {solid}"
+        );
+    }
+
+    #[test]
     fn even_odd_clip_masks_the_overlap() {
         let square = |left: i64, bottom: i64, right: i64, top: i64| {
             vec![
@@ -1138,6 +1212,7 @@ mod tests {
             fill: Some([1.0, 0.0, 0.0, 1.0]),
             stroke: None,
             width: 0.0,
+            stroke_style: None,
             even_odd: false,
             glyph_origin: None,
             blend: crate::BlendMode::Normal,
@@ -1184,6 +1259,7 @@ mod tests {
             fill: Some(color),
             stroke: None,
             width: 1.0,
+            stroke_style: None,
             even_odd: false,
             glyph_origin: None,
             blend: crate::BlendMode::Normal,
@@ -1230,6 +1306,7 @@ mod tests {
                     fill: Some([1.0, 0.0, 0.0, 1.0]),
                     stroke: None,
                     width: 1.0,
+                    stroke_style: None,
                     even_odd: false,
                     glyph_origin: None,
                     blend: crate::BlendMode::Normal,
@@ -1386,6 +1463,7 @@ mod tests {
                     fill: Some([1.0, 0.0, 0.0, 1.0]),
                     stroke: None,
                     width: 1.0,
+                    stroke_style: None,
                     even_odd: false,
                     glyph_origin: None,
                     blend: crate::BlendMode::Normal,
@@ -1433,6 +1511,7 @@ mod tests {
                 fill: Some([1.0, 0.0, 0.0, 1.0]),
                 stroke: None,
                 width: 1.0,
+                stroke_style: None,
                 even_odd: false,
                 glyph_origin: None,
                 blend: crate::BlendMode::Normal,

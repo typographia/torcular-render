@@ -147,6 +147,48 @@ pub enum PathSegment {
     Close,
 }
 
+/// Stroke line cap (PDF `J`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum StrokeCap {
+    #[default]
+    Butt,
+    Round,
+    Square,
+}
+
+/// Stroke line join (PDF `j`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum StrokeJoin {
+    #[default]
+    Miter,
+    Round,
+    Bevel,
+}
+
+/// The non-width part of the stroking parameters (PDF `J`, `j`, `M`, `d`).
+/// `None` on a path means the defaults: butt cap, miter join, limit 10, solid.
+#[derive(Clone, Debug, PartialEq)]
+pub struct StrokeStyle {
+    pub cap: StrokeCap,
+    pub join: StrokeJoin,
+    pub miter_limit: f32,
+    /// Dash lengths in user space; empty means a solid line.
+    pub dash: Vec<f32>,
+    pub dash_offset: f32,
+}
+
+impl Default for StrokeStyle {
+    fn default() -> Self {
+        Self {
+            cap: StrokeCap::Butt,
+            join: StrokeJoin::Miter,
+            miter_limit: 10.0,
+            dash: Vec::new(),
+            dash_offset: 0.0,
+        }
+    }
+}
+
 /// One resolved draw operation.  Order is meaning and must not be changed by
 /// a backend.
 #[derive(Clone, Debug, PartialEq)]
@@ -158,6 +200,8 @@ pub enum DrawOp {
         fill: Option<[f32; 4]>,
         stroke: Option<[f32; 4]>,
         width: f32,
+        /// Cap/join/miter/dash; `None` means the PDF defaults.
+        stroke_style: Option<Arc<StrokeStyle>>,
         even_odd: bool,
         /// Baseline origin for a text glyph.  pdfium rasterises each glyph at
         /// an integer device-pixel origin, so the backend snaps this point.
