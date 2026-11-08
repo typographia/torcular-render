@@ -230,6 +230,8 @@ pub enum DrawOp {
     Image {
         bbox: Rect,
         image: Arc<ImageData>,
+        /// Image unit square -> page space (the CTM at `Do` time).
+        matrix: [f32; 6],
         /// Stencil tint (the current fill colour) for an /ImageMask image.
         tint: Option<[f32; 4]>,
         alpha: f32,

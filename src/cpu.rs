@@ -251,6 +251,7 @@ fn draw_op(
         DrawOp::Image {
             bbox,
             image,
+            matrix,
             tint,
             alpha,
             blend,
@@ -270,6 +271,43 @@ fn draw_op(
                     }
                     opacity = 1.0;
                 }
+                let a = matrix[0];
+                let b = matrix[1];
+                let c = matrix[2];
+                let d = matrix[3];
+                let axis_aligned = b.abs() < 1e-4 && c.abs() < 1e-4;
+                if !axis_aligned {
+                    // Rotated/skewed image: let the skia transform place the
+                    // pixels.  The stretch engine below only represents an
+                    // axis-aligned destination.
+                    let page_from_unit = Transform::from_row(a, b, c, d, matrix[4], matrix[5]);
+                    let unit_from_pixel = Transform::from_row(
+                        1.0 / pixmap.width() as f32,
+                        0.0,
+                        0.0,
+                        -1.0 / pixmap.height() as f32,
+                        0.0,
+                        1.0,
+                    );
+                    let image_transform = transform
+                        .pre_concat(page_from_unit)
+                        .pre_concat(unit_from_pixel);
+                    canvas.draw_pixmap(
+                        0,
+                        0,
+                        pixmap.as_ref(),
+                        &PixmapPaint {
+                            opacity,
+                            blend_mode: blend_mode(*blend),
+                            // pdfium uses the bilinear transformer for
+                            // arbitrary image matrices.
+                            quality: tiny_skia::FilterQuality::Bilinear,
+                        },
+                        image_transform,
+                        mask,
+                    );
+                    return Ok(());
+                }
                 let left = bbox.left as f32 / 1_000_000.0;
                 let right = bbox.right as f32 / 1_000_000.0;
                 let top = bbox.top as f32 / 1_000_000.0;
@@ -287,6 +325,18 @@ fn draw_op(
                 let dest_top = y0.floor();
                 let dest_w = (x1.ceil() - dest_left).max(1.0) as u32;
                 let dest_h = (y1.ceil() - dest_top).max(1.0) as u32;
+                let flip_x = a < 0.0;
+                let flip_y = d < 0.0;
+                let (sx, tx) = if flip_x {
+                    (-1.0, dest_left + dest_w as f32)
+                } else {
+                    (1.0, dest_left)
+                };
+                let (sy, ty) = if flip_y {
+                    (-1.0, dest_top + dest_h as f32)
+                } else {
+                    (1.0, dest_top)
+                };
                 let stretched;
                 let (pixmap, image_transform) =
                     match pdfium_stretch(pixmap.as_ref(), dest_w, dest_h) {
@@ -294,16 +344,16 @@ fn draw_op(
                             stretched = resampled;
                             (
                                 stretched.as_ref(),
-                                Transform::from_row(1.0, 0.0, 0.0, 1.0, dest_left, dest_top),
+                                Transform::from_row(sx, 0.0, 0.0, sy, tx, ty),
                             )
                         }
                         None => (
                             pixmap.as_ref(),
                             Transform::from_row(
-                                (x1 - x0) / pixmap.width() as f32,
+                                (x1 - x0) / pixmap.width() as f32 * sx,
                                 0.0,
                                 0.0,
-                                (y1 - y0) / pixmap.height() as f32,
+                                (y1 - y0) / pixmap.height() as f32 * sy,
                                 x0,
                                 y0,
                             ),
@@ -1225,6 +1275,7 @@ mod tests {
             ops: vec![DrawOp::Image {
                 bbox: Rect::new(0, 0, 100_000_000, 100_000_000),
                 image: Arc::new(image),
+                matrix: [1.0, 0.0, 0.0, 1.0, 0.0, 0.0],
                 tint: None,
                 alpha: 1.0,
                 blend: crate::BlendMode::Normal,
@@ -1257,6 +1308,56 @@ mod tests {
         let viewport = Viewport::from_page_box(&page, 72.0);
         assert_eq!(viewport.pixel_width(), 1224);
         assert_eq!(viewport.pixel_height(), 1584);
+    }
+
+    #[test]
+    fn image_matrix_mirrors_the_picture() {
+        let image = ImageData {
+            width: 2,
+            height: 1,
+            bits_per_component: 8,
+            color_space: ImageColorSpace::Rgb,
+            filter: ImageFilter::Raw,
+            data: Arc::new(vec![255, 0, 0, 0, 255, 0]),
+            palette: None,
+            mask_ranges: None,
+            decode: None,
+            image_mask: false,
+            smask: None,
+            icc: None,
+        };
+        let render_image = |matrix: [f32; 6]| {
+            let list = DisplayList {
+                ops: vec![DrawOp::Image {
+                    bbox: Rect::new(0, 0, 100_000_000, 100_000_000),
+                    image: Arc::new(image.clone()),
+                    matrix,
+                    tint: None,
+                    alpha: 1.0,
+                    blend: crate::BlendMode::Normal,
+                }],
+            };
+            let viewport = Viewport {
+                x: 0.0,
+                y: 0.0,
+                width: 100.0,
+                height: 100.0,
+                scale: 1.0,
+                rotate: 0,
+            };
+            let pixmap = render(&list, &viewport).unwrap();
+            let pixel = |x: usize| {
+                let offset = (50 * pixmap.width() as usize + x) * 4;
+                pixmap.data()[offset..offset + 4].to_vec()
+            };
+            (pixel(10), pixel(90))
+        };
+        let (left, right) = render_image([1.0, 0.0, 0.0, 1.0, 0.0, 0.0]);
+        assert_eq!(left, vec![255, 0, 0, 255]);
+        assert_eq!(right, vec![0, 255, 0, 255]);
+        let (left, right) = render_image([-1.0, 0.0, 0.0, 1.0, 1.0, 0.0]);
+        assert_eq!(left, vec![0, 255, 0, 255]);
+        assert_eq!(right, vec![255, 0, 0, 255]);
     }
 
     #[test]
@@ -1306,6 +1407,7 @@ mod tests {
             ops: vec![DrawOp::Image {
                 bbox: Rect::new(0, 0, 100_000_000, 100_000_000),
                 image: Arc::new(image),
+                matrix: [1.0, 0.0, 0.0, 1.0, 0.0, 0.0],
                 tint: Some([1.0, 0.0, 0.0, 1.0]),
                 alpha: 1.0,
                 blend: crate::BlendMode::Normal,
