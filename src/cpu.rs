@@ -532,21 +532,85 @@ fn draw_op(
                 Some(&local),
             );
         }
-        DrawOp::Group { alpha, blend, ops } => {
-            let mut temp =
+        DrawOp::Group {
+            alpha,
+            blend,
+            isolated,
+            knockout,
+            ops,
+        } => {
+            let allocate = |what: &str| {
                 Pixmap::new(canvas.width(), canvas.height()).ok_or_else(|| RenderError {
-                    message: "cannot allocate a transparency group".to_string(),
-                })?;
-            {
-                let mut temp_canvas = temp.as_mut();
+                    message: format!("cannot allocate a {what}"),
+                })
+            };
+            // A non-isolated group composites against the page (its initial
+            // backdrop is the current canvas), while an isolated group starts
+            // from an empty buffer (pdfium cpdf_renderstatus.cpp:724-741;
+            // pdf.js canvas.js:3487-3493).  When the group is opaque and
+            // normal, starting from a copy of the backdrop lets inner blend
+            // modes interact with the real page (pdf.js replaceBackdrop,
+            // canvas.js:3519-3535).
+            let opaque_normal =
+                alpha.clamp(0.0, 1.0) >= 0.999 && *blend == crate::BlendMode::Normal;
+            let needs_backdrop = !*isolated && (*knockout || opaque_normal);
+            let backdrop = if needs_backdrop {
+                Some(canvas.as_ref().to_owned())
+            } else {
+                None
+            };
+            let mut content = if !*isolated && opaque_normal {
+                backdrop
+                    .as_ref()
+                    .expect("a non-isolated opaque group copies the backdrop")
+                    .as_ref()
+                    .to_owned()
+            } else {
+                allocate("transparency group")?
+            };
+            if *knockout && !*isolated {
+                // Knockout: each element is composited against the group's
+                // initial backdrop, then merged into the group with its own
+                // coverage (pdfium cfx_agg_devicedriver.cpp:1507-1524,
+                // 540-600; pdf.js #compositeKnockoutSurface).
+                let backdrop = backdrop.as_ref().expect("allocated for knockout");
                 for child in ops {
-                    draw_op(&mut temp_canvas, child, transform, viewport, None)?;
+                    let mut marks = allocate("knockout element")?;
+                    {
+                        let mut marks_canvas = marks.as_mut();
+                        // Coverage is the element's geometry, not its alpha:
+                        // render the same mark at full alpha so a 50%
+                        // element still knocks out the full shape (pdf.js
+                        // #createKnockoutMaskCanvas, canvas.js:1578-1636).
+                        let coverage_op = coverage_op(child);
+                        draw_op(&mut marks_canvas, &coverage_op, transform, viewport, None)?;
+                    }
+                    let mut element = backdrop.as_ref().to_owned();
+                    {
+                        let mut element_canvas = element.as_mut();
+                        draw_op(&mut element_canvas, child, transform, viewport, None)?;
+                    }
+                    let coverage = Mask::from_pixmap(marks.as_ref(), tiny_skia::MaskType::Alpha);
+                    let mut content_canvas = content.as_mut();
+                    content_canvas.draw_pixmap(
+                        0,
+                        0,
+                        element.as_ref(),
+                        &PixmapPaint::default(),
+                        Transform::identity(),
+                        Some(&coverage),
+                    );
+                }
+            } else {
+                let mut content_canvas = content.as_mut();
+                for child in ops {
+                    draw_op(&mut content_canvas, child, transform, viewport, None)?;
                 }
             }
             canvas.draw_pixmap(
                 0,
                 0,
-                temp.as_ref(),
+                content.as_ref(),
                 &PixmapPaint {
                     opacity: alpha.clamp(0.0, 1.0),
                     blend_mode: blend_mode(*blend),
@@ -756,6 +820,25 @@ fn decode_image(image: &ImageData) -> Option<Pixmap> {
                 let alpha = mask[mask_index] as u32;
                 let index = (y as usize * width as usize + x as usize) * 4;
                 rgba[index + 3] = ((rgba[index + 3] as u32 * alpha) / 255) as u8;
+            }
+        }
+    }
+    if let Some(matte) = &image.matte {
+        // The `/SMask /Matte` colour is in the parent image's colour space
+        // and the decoded samples are preblended with the mask alpha.  Undo
+        // the preblend before tiny-skia premultiplies: pdfium
+        // cpdf_imagerenderer.cpp:292-312; pdf.js image.js:737-772 (an
+        // alpha of 0 is treated as white paper).
+        let matte_rgb = matte_rgb(image, matte);
+        for pixel in rgba.as_chunks_mut::<4>().0 {
+            let alpha = u32::from(pixel[3]);
+            if alpha == 0 {
+                pixel[..3].copy_from_slice(&[255, 255, 255]);
+                continue;
+            }
+            for (channel, matte) in pixel[..3].iter_mut().zip(matte_rgb) {
+                let value = (f32::from(*channel) - matte) * 255.0 / alpha as f32 + matte;
+                *channel = value.clamp(0.0, 255.0).round() as u8;
             }
         }
     }
@@ -1013,6 +1096,47 @@ fn decode_jpx_image_rgba(image: &ImageData) -> Option<(u32, u32, Vec<u8>)> {
     Some((width, height, rgba))
 }
 
+/// Convert `/SMask /Matte` components (in the parent image's colour space)
+/// to the RGB triple the unpremultiply formula works in.
+fn matte_rgb(image: &ImageData, matte: &[f32]) -> [f32; 3] {
+    let component = |index: usize| matte.get(index).copied().unwrap_or(0.0).clamp(0.0, 1.0);
+    match image.color_space {
+        ImageColorSpace::Gray => {
+            let gray = component(0) * 255.0;
+            [gray, gray, gray]
+        }
+        ImageColorSpace::Rgb => [
+            component(0) * 255.0,
+            component(1) * 255.0,
+            component(2) * 255.0,
+        ],
+        ImageColorSpace::Cmyk => {
+            let rgb = crate::cmyk::to_rgb(
+                (component(0) * 255.0).round() as u8,
+                (component(1) * 255.0).round() as u8,
+                (component(2) * 255.0).round() as u8,
+                (component(3) * 255.0).round() as u8,
+            );
+            [f32::from(rgb[0]), f32::from(rgb[1]), f32::from(rgb[2])]
+        }
+        ImageColorSpace::Indexed => {
+            // The single component is the palette index (pdf.js
+            // IndexedCS.getRgbItem, colorspace.js:495-508).
+            let index = matte.first().copied().unwrap_or(0.0).round().max(0.0) as usize;
+            let palette = image.palette.as_deref();
+            let entry = palette
+                .and_then(|palette| palette.get(index))
+                .copied()
+                .unwrap_or([0, 0, 0]);
+            [
+                f32::from(entry[0]),
+                f32::from(entry[1]),
+                f32::from(entry[2]),
+            ]
+        }
+    }
+}
+
 /// `/Decode` bounds for one component; missing or short arrays fall back to
 /// the PDF defaults (0..1 for colour, 0..max for an index).
 fn decode_bounds(image: &ImageData, component: usize, maximum: u32) -> (f32, f32) {
@@ -1173,6 +1297,55 @@ fn decode_raw_image_rgba(image: &ImageData) -> Option<(u32, u32, Vec<u8>)> {
     Some((width as u32, height as u32, rgba))
 }
 
+/// The same mark as `op` but with its constant alpha forced to 1, used as
+/// the geometric coverage of a knockout element.  An invisible mark keeps
+/// its zero alpha.
+fn coverage_op(op: &DrawOp) -> DrawOp {
+    let mut copy = op.clone();
+    match &mut copy {
+        DrawOp::Path {
+            fill,
+            stroke,
+            blend,
+            ..
+        } => {
+            for color in [fill.as_mut(), stroke.as_mut()].into_iter().flatten() {
+                if color[3] > 0.0 {
+                    color[3] = 1.0;
+                }
+            }
+            *blend = crate::BlendMode::Normal;
+        }
+        DrawOp::Image {
+            alpha, tint, blend, ..
+        } => {
+            if *alpha > 0.0 {
+                *alpha = 1.0;
+            }
+            if let Some(tint) = tint {
+                if tint[3] > 0.0 {
+                    tint[3] = 1.0;
+                }
+            }
+            *blend = crate::BlendMode::Normal;
+        }
+        DrawOp::Shading { alpha, blend, .. } => {
+            if *alpha > 0.0 {
+                *alpha = 1.0;
+            }
+            *blend = crate::BlendMode::Normal;
+        }
+        DrawOp::Group { alpha, blend, .. } => {
+            if *alpha > 0.0 {
+                *alpha = 1.0;
+            }
+            *blend = crate::BlendMode::Normal;
+        }
+        DrawOp::GlyphRun { .. } | DrawOp::SoftMask { .. } | DrawOp::Clip { .. } => {}
+    }
+    copy
+}
+
 fn build_path(segments: &[PathSegment]) -> Option<tiny_skia::Path> {
     let mut builder = PathBuilder::new();
     let mut any = false;
@@ -1269,6 +1442,7 @@ mod tests {
             decode: None,
             image_mask: false,
             smask: None,
+            matte: None,
             icc: None,
         };
         let list = DisplayList {
@@ -1324,6 +1498,7 @@ mod tests {
             decode: None,
             image_mask: false,
             smask: None,
+            matte: None,
             icc: None,
         };
         let render_image = |matrix: [f32; 6]| {
@@ -1374,6 +1549,7 @@ mod tests {
             decode: None,
             image_mask: true,
             smask: None,
+            matte: None,
             icc: None,
         };
         let (_, _, rgba) = decode_image_rgba(&image).expect("decodes");
@@ -1401,6 +1577,7 @@ mod tests {
             decode: None,
             image_mask: true,
             smask: None,
+            matte: None,
             icc: None,
         };
         let list = DisplayList {
@@ -1445,6 +1622,7 @@ mod tests {
             decode: Some(Arc::new(vec![1.0, 0.0])),
             image_mask: false,
             smask: None,
+            matte: None,
             icc: None,
         };
         let (_, _, rgba) = decode_image_rgba(&image).expect("decodes");
@@ -1465,6 +1643,7 @@ mod tests {
             decode: None,
             image_mask: false,
             smask: None,
+            matte: None,
             icc: None,
         };
         let (_, _, rgba) = decode_image_rgba(&image).expect("decodes");
@@ -1485,6 +1664,7 @@ mod tests {
             decode: None,
             image_mask: false,
             smask: None,
+            matte: None,
             icc: None,
         };
         let image = ImageData {
@@ -1499,6 +1679,7 @@ mod tests {
             decode: None,
             image_mask: false,
             smask: Some(Arc::new(mask)),
+            matte: None,
             icc: None,
         };
         let pixmap = decode_image(&image).expect("decodes");
@@ -1519,6 +1700,7 @@ mod tests {
             decode: None,
             image_mask: false,
             smask: None,
+            matte: None,
             icc: None,
         };
         let (_, _, rgba) = decode_image_rgba(&image).expect("decodes");
@@ -1675,6 +1857,8 @@ mod tests {
             ops: vec![DrawOp::Group {
                 alpha: 0.5,
                 blend: crate::BlendMode::Normal,
+                isolated: true,
+                knockout: false,
                 ops: vec![DrawOp::Path {
                     segments: vec![
                         PathSegment::MoveTo(Point::new(0, 0)),
@@ -1723,6 +1907,7 @@ mod tests {
                 decode: None,
                 image_mask: false,
                 smask,
+                matte: None,
                 icc: None,
             }
         };
@@ -1911,5 +2096,174 @@ mod tests {
         let pixmap = render(&list, &viewport).unwrap();
         let offset = (50 * pixmap.width() as usize + 50) * 4;
         assert_eq!(&pixmap.data()[offset..offset + 4], &[255, 0, 0, 255]);
+    }
+
+    fn page_rect(fill: [f32; 4], blend: crate::BlendMode) -> DrawOp {
+        DrawOp::Path {
+            segments: vec![
+                PathSegment::MoveTo(Point::new(0, 0)),
+                PathSegment::LineTo(Point::new(100_000_000, 0)),
+                PathSegment::LineTo(Point::new(100_000_000, 100_000_000)),
+                PathSegment::LineTo(Point::new(0, 100_000_000)),
+                PathSegment::Close,
+            ],
+            bbox: Rect::new(0, 0, 100_000_000, 100_000_000),
+            fill: Some(fill),
+            stroke: None,
+            width: 1.0,
+            stroke_style: None,
+            even_odd: false,
+            glyph_origin: None,
+            blend,
+        }
+    }
+
+    fn render_centre(ops: Vec<DrawOp>) -> [u8; 4] {
+        let list = DisplayList { ops };
+        let viewport = Viewport {
+            x: 0.0,
+            y: 0.0,
+            width: 100.0,
+            height: 100.0,
+            scale: 1.0,
+            rotate: 0,
+        };
+        let pixmap = render(&list, &viewport).unwrap();
+        let offset = (50 * pixmap.width() as usize + 50) * 4;
+        pixmap.data()[offset..offset + 4]
+            .try_into()
+            .expect("four channels")
+    }
+
+    #[test]
+    fn group_alpha_is_applied_once_to_the_group_buffer() {
+        let red = [1.0, 0.0, 0.0, 1.0];
+        let grouped = render_centre(vec![DrawOp::Group {
+            alpha: 0.5,
+            blend: crate::BlendMode::Normal,
+            isolated: true,
+            knockout: false,
+            ops: vec![page_rect(red, crate::BlendMode::Normal); 2],
+        }]);
+        // The buffer fades once: 50% red over white.
+        assert!(
+            grouped[0] > 240 && (118..=136).contains(&grouped[1]),
+            "{grouped:?}"
+        );
+
+        // Baking the alpha into each mark instead would reach 75%.
+        let per_object = render_centre(vec![
+            page_rect([1.0, 0.0, 0.0, 0.5], crate::BlendMode::Normal),
+            page_rect([1.0, 0.0, 0.0, 0.5], crate::BlendMode::Normal),
+        ]);
+        assert!((55..=72).contains(&per_object[1]), "{per_object:?}");
+    }
+
+    #[test]
+    fn non_isolated_group_copies_the_backdrop() {
+        let red = page_rect([1.0, 0.0, 0.0, 1.0], crate::BlendMode::Normal);
+        let multiply_blue = page_rect([0.0, 0.0, 1.0, 1.0], crate::BlendMode::Multiply);
+        let isolated = render_centre(vec![
+            red.clone(),
+            DrawOp::Group {
+                alpha: 1.0,
+                blend: crate::BlendMode::Normal,
+                isolated: true,
+                knockout: false,
+                ops: vec![multiply_blue.clone()],
+            },
+        ]);
+        // Multiply against an empty backdrop keeps the source colour.
+        assert!(isolated[2] > 240 && isolated[0] < 16, "{isolated:?}");
+
+        let non_isolated = render_centre(vec![
+            red,
+            DrawOp::Group {
+                alpha: 1.0,
+                blend: crate::BlendMode::Normal,
+                isolated: false,
+                knockout: false,
+                ops: vec![multiply_blue],
+            },
+        ]);
+        // Multiply against the copied red backdrop darkens to black.
+        assert!(
+            non_isolated[..3].iter().all(|channel| *channel < 16),
+            "{non_isolated:?}"
+        );
+    }
+
+    #[test]
+    fn knockout_group_composites_children_against_the_initial_backdrop() {
+        let first = page_rect([1.0, 0.0, 0.0, 0.5], crate::BlendMode::Normal);
+        let second = page_rect([0.0, 0.0, 1.0, 0.5], crate::BlendMode::Normal);
+        let knockout = render_centre(vec![DrawOp::Group {
+            alpha: 1.0,
+            blend: crate::BlendMode::Normal,
+            isolated: false,
+            knockout: true,
+            ops: vec![first.clone(), second.clone()],
+        }]);
+        // The blue mark composites against the white backdrop, not against
+        // the red mark underneath it.
+        assert!(
+            (120..=136).contains(&knockout[0])
+                && (120..=136).contains(&knockout[1])
+                && knockout[2] > 240,
+            "{knockout:?}"
+        );
+
+        let normal = render_centre(vec![first, second]);
+        // Without knockout the blue mark lands over the red one.
+        assert!(
+            (120..=136).contains(&normal[0])
+                && (55..=72).contains(&normal[1])
+                && (180..=200).contains(&normal[2]),
+            "{normal:?}"
+        );
+    }
+
+    #[test]
+    fn matte_unpremultiplies_the_soft_mask_colour() {
+        let mask = |value: u8| ImageData {
+            width: 1,
+            height: 1,
+            bits_per_component: 8,
+            color_space: ImageColorSpace::Gray,
+            filter: ImageFilter::Raw,
+            data: Arc::new(vec![value]),
+            palette: None,
+            mask_ranges: None,
+            decode: None,
+            image_mask: false,
+            smask: None,
+            matte: None,
+            icc: None,
+        };
+        let image = |colour: u8, matte: Option<Arc<Vec<f32>>>| ImageData {
+            width: 1,
+            height: 1,
+            bits_per_component: 8,
+            color_space: ImageColorSpace::Rgb,
+            filter: ImageFilter::Raw,
+            data: Arc::new(vec![colour, colour, colour]),
+            palette: None,
+            mask_ranges: None,
+            decode: None,
+            image_mask: false,
+            smask: Some(Arc::new(mask(128))),
+            matte,
+            icc: None,
+        };
+        // (64 - 0) * 255 / 128 = 128; premultiplied by the 50% mask = 64.
+        // Without /Matte the premultiplied value would be 32.
+        let unmatted = decode_image(&image(64, Some(Arc::new(vec![0.0, 0.0, 0.0])))).unwrap();
+        assert_eq!(unmatted.data()[0], 64);
+        assert_eq!(unmatted.data()[3], 128);
+
+        // (200 - 127.5) * 255 / 128 + 127.5 = 272, clamped to 255 and
+        // premultiplied to 128.
+        let clamped = decode_image(&image(200, Some(Arc::new(vec![0.5, 0.5, 0.5])))).unwrap();
+        assert_eq!(clamped.data()[0], 128);
     }
 }

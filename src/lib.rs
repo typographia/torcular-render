@@ -56,6 +56,10 @@ pub struct ImageData {
     pub image_mask: bool,
     /// Optional `/SMask` grayscale image used as per-pixel alpha.
     pub smask: Option<Arc<ImageData>>,
+    /// `/Matte` from the `/SMask` dictionary, in the colour space of this
+    /// image.  When present the decoded colour samples are preblended with
+    /// the mask alpha and must be unmatted before compositing.
+    pub matte: Option<Arc<Vec<f32>>>,
     /// Matrix/TRC `/ICCBased` profile applied after decoding.
     pub icc: Option<Arc<icc::IccTransform>>,
 }
@@ -249,8 +253,15 @@ pub enum DrawOp {
     },
     /// A transparency group with a constant alpha and blend mode.
     Group {
+        /// Constant alpha applied once to the composited group buffer.
         alpha: f32,
         blend: BlendMode,
+        /// `/Group /I`: the group starts from an empty (transparent)
+        /// backdrop instead of the page content.
+        isolated: bool,
+        /// `/Group /K`: each child composites against the group's initial
+        /// backdrop rather than the running group result.
+        knockout: bool,
         ops: Vec<DrawOp>,
     },
     /// A soft-masked group.  `mask` is a display list rendered to a mask.
