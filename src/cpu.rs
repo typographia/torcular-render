@@ -267,9 +267,10 @@ fn draw_glyph_run(
             glyph: Some(glyph), ..
         } = op
         {
-            if glyphs.last().map_or(true, |last| {
-                last.origin != glyph.origin || last.advance != glyph.advance
-            }) {
+            if glyphs
+                .last()
+                .is_none_or(|last| last.origin != glyph.origin || last.advance != glyph.advance)
+            {
                 glyphs.push(*glyph);
             }
         }
