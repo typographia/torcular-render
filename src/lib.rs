@@ -200,6 +200,23 @@ pub enum StrokeJoin {
     Bevel,
 }
 
+/// Per-glyph data for pdfium's bitmap-glyph origin snapping.  `origin` and
+/// `advance` are page-space, unsnapped; the backend rounds the device origin
+/// and shifts a glyph by one device pixel when the accumulated fractional
+/// advance error exceeds half a pixel (pdfium `AdjustGlyphSpace`,
+/// cfx_renderdevice.cpp:52-92).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct GlyphSnap {
+    pub origin: Point,
+    /// Page-space displacement to the next glyph of the run.
+    pub advance: Point,
+    /// Text object id: glyphs of one run share it.
+    pub run: u32,
+    /// Effective font size in page points; text above 50 device pixels is
+    /// drawn as an outline without origin snapping.
+    pub size: f32,
+}
+
 /// The non-width part of the stroking parameters (PDF `J`, `j`, `M`, `d`).
 /// `None` on a path means the defaults: butt cap, miter join, limit 10, solid.
 #[derive(Clone, Debug, PartialEq)]
@@ -238,9 +255,8 @@ pub enum DrawOp {
         /// Cap/join/miter/dash; `None` means the PDF defaults.
         stroke_style: Option<Arc<StrokeStyle>>,
         even_odd: bool,
-        /// Baseline origin for a text glyph.  pdfium rasterises each glyph at
-        /// an integer device-pixel origin, so the backend snaps this point.
-        glyph_origin: Option<Point>,
+        /// Bitmap-glyph snapping data (fill-only text below 50 device px).
+        glyph: Option<GlyphSnap>,
         /// The graphics-state blend mode.  Per ISO 32000 the marking
         /// operation blends against the current backdrop directly — the
         /// enclosing group buffer — not against a fresh isolated group.

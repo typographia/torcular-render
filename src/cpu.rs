@@ -120,9 +120,7 @@ pub fn render(list: &DisplayList, viewport: &Viewport) -> Result<Pixmap, RenderE
 
     let transform = viewport.transform();
     let mut canvas = pixmap.as_mut();
-    for op in &list.ops {
-        draw_op(&mut canvas, op, transform, viewport, None)?;
-    }
+    draw_ops(&mut canvas, &list.ops, transform, viewport, None)?;
     Ok(pixmap)
 }
 
@@ -145,6 +143,203 @@ pub fn write_png(pixmap: &Pixmap, path: &Path) -> Result<(), RenderError> {
     Ok(())
 }
 
+/// Draws a list of operations, grouping consecutive bitmap-glyph paths of one
+/// text run so their origins can be snapped with pdfium's accumulated-advance
+/// correction.
+fn draw_ops(
+    canvas: &mut tiny_skia::PixmapMut<'_>,
+    ops: &[DrawOp],
+    transform: Transform,
+    viewport: &Viewport,
+    mask: Option<&Mask>,
+) -> Result<(), RenderError> {
+    let mut index = 0;
+    while index < ops.len() {
+        let run = match &ops[index] {
+            DrawOp::Path {
+                glyph: Some(glyph), ..
+            } => Some(glyph.run),
+            _ => None,
+        };
+        if let Some(run) = run {
+            let mut end = index + 1;
+            while end < ops.len() {
+                match &ops[end] {
+                    DrawOp::Path {
+                        glyph: Some(glyph), ..
+                    } if glyph.run == run => end += 1,
+                    _ => break,
+                }
+            }
+            draw_glyph_run(canvas, &ops[index..end], transform, viewport, mask)?;
+            index = end;
+        } else {
+            draw_op(canvas, &ops[index], transform, viewport, mask)?;
+            index += 1;
+        }
+    }
+    Ok(())
+}
+
+/// Device-pixel shifts for one run, following pdfium `AdjustGlyphSpace`
+/// (cfx_renderdevice.cpp:52-92): every origin is rounded to the device grid,
+/// then walking the run right-to-left, a glyph moves one pixel towards its
+/// successor when the true spacing exceeds the snapped spacing by more than
+/// half a pixel.  Runs that are not axis-aligned in device space are snapped
+/// but not corrected.
+fn glyph_run_shifts(
+    glyphs: &[crate::GlyphSnap],
+    transform: Transform,
+    viewport: &Viewport,
+) -> Vec<(f32, f32)> {
+    let mut shifts = vec![(0.0, 0.0); glyphs.len()];
+    if glyphs.is_empty() {
+        return shifts;
+    }
+    // Text taller than 50 device units takes pdfium's outline path, which
+    // does not snap the bitmap-glyph origin.
+    if glyphs[0].size * viewport.scale > 50.0 {
+        return shifts;
+    }
+    let device = glyphs
+        .iter()
+        .map(|glyph| {
+            let mut point = tiny_skia::Point::from_xy(
+                glyph.origin.x as f32 / 1_000_000.0,
+                glyph.origin.y as f32 / 1_000_000.0,
+            );
+            transform.map_point(&mut point);
+            point
+        })
+        .collect::<Vec<_>>();
+    let mut snapped = device
+        .iter()
+        .map(|point| (point.x.round() as i32, point.y.round() as i32))
+        .collect::<Vec<_>>();
+    let vertical = snapped.last().map(|last| last.0) == snapped.first().map(|first| first.0);
+    let same_row = snapped.last().map(|last| last.1) == snapped.first().map(|first| first.1);
+    if vertical || same_row {
+        for i in (2..glyphs.len()).rev() {
+            let next = snapped[i];
+            let current = snapped[i - 1];
+            let (next_int, current_int) = if vertical {
+                (next.1, current.1)
+            } else {
+                (next.0, current.0)
+            };
+            let (next_f, current_f) = if vertical {
+                (device[i].y, device[i - 1].y)
+            } else {
+                (device[i].x, device[i - 1].x)
+            };
+            let space = next_int - current_int;
+            let error = (next_f - current_f).abs() - (space as f32).abs();
+            if error > 0.5 {
+                let adjust = if space > 0 { -1 } else { 1 };
+                if vertical {
+                    snapped[i - 1].1 += adjust;
+                } else {
+                    snapped[i - 1].0 += adjust;
+                }
+            }
+        }
+    }
+    for ((shift, snapped), device) in shifts.iter_mut().zip(snapped.iter()).zip(device.iter()) {
+        // Relative to the unsnapped device origin, so the rasteriser moves
+        // the path onto the snapped pixel and applies the correction.
+        *shift = (snapped.0 as f32 - device.x, snapped.1 as f32 - device.y);
+    }
+    shifts
+}
+
+fn draw_glyph_run(
+    canvas: &mut tiny_skia::PixmapMut<'_>,
+    ops: &[DrawOp],
+    transform: Transform,
+    viewport: &Viewport,
+    mask: Option<&Mask>,
+) -> Result<(), RenderError> {
+    // Fill and stroke ops of one glyph share the origin/advance; collect the
+    // distinct glyphs in run order for the advance correction.
+    let mut glyphs: Vec<crate::GlyphSnap> = Vec::new();
+    for op in ops {
+        if let DrawOp::Path {
+            glyph: Some(glyph), ..
+        } = op
+        {
+            if glyphs.last().map_or(true, |last| {
+                last.origin != glyph.origin || last.advance != glyph.advance
+            }) {
+                glyphs.push(*glyph);
+            }
+        }
+    }
+    let shifts = glyph_run_shifts(&glyphs, transform, viewport);
+    for op in ops {
+        let Some(glyph) = (match op {
+            DrawOp::Path { glyph, .. } => glyph.as_ref(),
+            _ => None,
+        }) else {
+            draw_op(canvas, op, transform, viewport, mask)?;
+            continue;
+        };
+        let index = glyphs
+            .iter()
+            .position(|candidate| {
+                candidate.origin == glyph.origin && candidate.advance == glyph.advance
+            })
+            .unwrap_or(0);
+        let (device_dx, device_dy) = shifts[index];
+        if device_dx.abs() < 1e-4 && device_dy.abs() < 1e-4 {
+            draw_op(canvas, op, transform, viewport, mask)?;
+            continue;
+        }
+        let (page_dx, page_dy) = page_delta(transform, device_dx, device_dy);
+        let mut shifted = op.clone();
+        if let DrawOp::Path { segments, .. } = &mut shifted {
+            translate_segments(segments, page_dx, page_dy);
+        }
+        draw_op(canvas, &shifted, transform, viewport, mask)?;
+    }
+    Ok(())
+}
+
+/// A device-space translation expressed in page units, for a snapped glyph.
+fn page_delta(transform: Transform, dx: f32, dy: f32) -> (f32, f32) {
+    let Some(inverse) = transform.invert() else {
+        return (dx, dy);
+    };
+    let mut zero = tiny_skia::Point::from_xy(0.0, 0.0);
+    inverse.map_point(&mut zero);
+    let mut delta = tiny_skia::Point::from_xy(dx, dy);
+    inverse.map_point(&mut delta);
+    (delta.x - zero.x, delta.y - zero.y)
+}
+
+fn translate_segments(segments: &mut [PathSegment], dx: f32, dy: f32) {
+    let dx = (dx * 1_000_000.0).round() as i64;
+    let dy = (dy * 1_000_000.0).round() as i64;
+    let shift = |point: &mut Point| {
+        point.x += dx;
+        point.y += dy;
+    };
+    for segment in segments {
+        match segment {
+            PathSegment::MoveTo(point) | PathSegment::LineTo(point) => shift(point),
+            PathSegment::CubicTo {
+                control1,
+                control2,
+                to,
+            } => {
+                shift(control1);
+                shift(control2);
+                shift(to);
+            }
+            PathSegment::Close => {}
+        }
+    }
+}
+
 fn draw_op(
     canvas: &mut tiny_skia::PixmapMut<'_>,
     op: &DrawOp,
@@ -160,30 +355,14 @@ fn draw_op(
             width,
             stroke_style,
             even_odd,
-            glyph_origin,
             blend,
             ..
         } => {
-            let mut path = build_path(segments).ok_or_else(|| RenderError {
+            // Glyph-origin snapping is applied by `draw_glyph_run` before a
+            // run reaches this arm.
+            let path = build_path(segments).ok_or_else(|| RenderError {
                 message: "empty or invalid path".to_string(),
             })?;
-            if let Some(origin) = glyph_origin.filter(|_| viewport.rotate == 0) {
-                let mut mapped = tiny_skia::Point::from_xy(
-                    origin.x as f32 / 1_000_000.0,
-                    origin.y as f32 / 1_000_000.0,
-                );
-                transform.map_point(&mut mapped);
-                let dx = mapped.x.round() - mapped.x;
-                let dy = mapped.y.round() - mapped.y;
-                if dx.abs() > 1e-4 || dy.abs() > 1e-4 {
-                    if let Some(snapped) = path.clone().transform(Transform::from_translate(
-                        dx / viewport.scale,
-                        -dy / viewport.scale,
-                    )) {
-                        path = snapped;
-                    }
-                }
-            }
             if let Some(color) = fill {
                 let mut paint = Paint::default();
                 paint.set_color(color_from(*color));
@@ -430,9 +609,13 @@ fn draw_op(
                 let cell_transform =
                     Transform::from_translate(-min_x, -min_y).pre_concat(transform);
                 let mut cell_canvas = cell.as_mut();
-                for child in pattern.cell.ops.as_slice() {
-                    draw_op(&mut cell_canvas, child, cell_transform, viewport, None)?;
-                }
+                draw_ops(
+                    &mut cell_canvas,
+                    pattern.cell.ops.as_slice(),
+                    cell_transform,
+                    viewport,
+                    None,
+                )?;
             }
             if !pattern.colored {
                 // An uncoloured cell is an alpha mask painted with the
@@ -669,9 +852,13 @@ fn draw_op(
             }
             {
                 let mut mask_canvas = mask_pixmap.as_mut();
-                for child in mask_list.ops.as_slice() {
-                    draw_op(&mut mask_canvas, child, transform, viewport, None)?;
-                }
+                draw_ops(
+                    &mut mask_canvas,
+                    mask_list.ops.as_slice(),
+                    transform,
+                    viewport,
+                    None,
+                )?;
             }
             let mut local = if *luminance {
                 // Rec.601 luminance (pdfium FXRGB2GRAY, fx_dib.h:210), not
@@ -714,9 +901,7 @@ fn draw_op(
                             let mut temp = allocate_temp()?;
                             {
                                 let mut temp_canvas = temp.as_mut();
-                                for child in &run {
-                                    draw_op(&mut temp_canvas, child, transform, viewport, None)?;
-                                }
+                                draw_ops(&mut temp_canvas, &run, transform, viewport, None)?;
                             }
                             canvas.draw_pixmap(
                                 0,
@@ -738,9 +923,7 @@ fn draw_op(
                 let mut temp = allocate_temp()?;
                 {
                     let mut temp_canvas = temp.as_mut();
-                    for child in ops {
-                        draw_op(&mut temp_canvas, child, transform, viewport, None)?;
-                    }
+                    draw_ops(&mut temp_canvas, ops, transform, viewport, None)?;
                 }
                 canvas.draw_pixmap(
                     0,
@@ -808,7 +991,13 @@ fn draw_op(
                     let mut element = backdrop.as_ref().to_owned();
                     {
                         let mut element_canvas = element.as_mut();
-                        draw_op(&mut element_canvas, child, transform, viewport, None)?;
+                        draw_ops(
+                            &mut element_canvas,
+                            std::slice::from_ref(child),
+                            transform,
+                            viewport,
+                            None,
+                        )?;
                     }
                     let coverage = Mask::from_pixmap(marks.as_ref(), tiny_skia::MaskType::Alpha);
                     let mut content_canvas = content.as_mut();
@@ -823,9 +1012,7 @@ fn draw_op(
                 }
             } else {
                 let mut content_canvas = content.as_mut();
-                for child in ops {
-                    draw_op(&mut content_canvas, child, transform, viewport, None)?;
-                }
+                draw_ops(&mut content_canvas, ops, transform, viewport, None)?;
             }
             canvas.draw_pixmap(
                 0,
@@ -862,9 +1049,7 @@ fn draw_op(
                 })?;
             {
                 let mut pattern_canvas = pattern.as_mut();
-                for child in ops {
-                    draw_op(&mut pattern_canvas, child, transform, viewport, None)?;
-                }
+                draw_ops(&mut pattern_canvas, ops, transform, viewport, None)?;
             }
             let mut mask_pixmap =
                 Pixmap::new(canvas.width(), canvas.height()).ok_or_else(|| RenderError {
@@ -981,9 +1166,7 @@ fn draw_op(
                 }
                 None => local,
             };
-            for child in ops {
-                draw_op(canvas, child, transform, viewport, Some(&combined))?;
-            }
+            draw_ops(canvas, ops, transform, viewport, Some(&combined))?;
         }
     }
     Ok(())
@@ -2349,7 +2532,7 @@ mod tests {
                 })
             }),
             even_odd: false,
-            glyph_origin: None,
+            glyph: None,
             blend: crate::BlendMode::Normal,
         };
         let viewport = Viewport {
@@ -2401,7 +2584,7 @@ mod tests {
             width: 0.0,
             stroke_style: None,
             even_odd: false,
-            glyph_origin: None,
+            glyph: None,
             blend: crate::BlendMode::Normal,
         };
         let viewport = Viewport {
@@ -2449,7 +2632,7 @@ mod tests {
             width: 1.0,
             stroke_style: None,
             even_odd: false,
-            glyph_origin: None,
+            glyph: None,
             blend: crate::BlendMode::Normal,
         };
         let list = DisplayList {
@@ -2499,7 +2682,7 @@ mod tests {
                     width: 1.0,
                     stroke_style: None,
                     even_odd: false,
-                    glyph_origin: None,
+                    glyph: None,
                     blend: crate::BlendMode::Normal,
                 }],
             }],
@@ -2901,7 +3084,7 @@ mod tests {
                     width: 1.0,
                     stroke_style: None,
                     even_odd: false,
-                    glyph_origin: None,
+                    glyph: None,
                     blend: crate::BlendMode::Normal,
                 }],
             }],
@@ -2955,7 +3138,7 @@ mod tests {
                     width: 1.0,
                     stroke_style: None,
                     even_odd: false,
-                    glyph_origin: None,
+                    glyph: None,
                     blend: crate::BlendMode::Normal,
                 }],
             }],
@@ -2996,7 +3179,7 @@ mod tests {
                 width: 1.0,
                 stroke_style: None,
                 even_odd: false,
-                glyph_origin: None,
+                glyph: None,
                 blend: crate::BlendMode::Normal,
             }],
         }
@@ -3078,6 +3261,97 @@ mod tests {
     }
 
     #[test]
+    fn glyph_run_snaps_origins_and_corrects_the_advance() {
+        let glyph = |x: f32, advance: f32| crate::GlyphSnap {
+            origin: Point::new((x * 1_000_000.0).round() as i64, 50_000_000),
+            advance: Point::new((advance * 1_000_000.0).round() as i64, 0),
+            run: 1,
+            size: 10.0,
+        };
+        let viewport = Viewport {
+            x: 0.0,
+            y: 0.0,
+            width: 100.0,
+            height: 100.0,
+            scale: 1.0,
+            rotate: 0,
+        };
+        let transform = viewport.transform();
+        // Device origins 0.2, 0.8, 1.4 snap to 0, 1, 1.  The 0.6 gap against
+        // the snapped 0 exceeds half a pixel, so the middle glyph corrects
+        // one pixel towards the right (pdfium AdjustGlyphSpace).
+        let shifts = glyph_run_shifts(
+            &[glyph(0.2, 0.6), glyph(0.8, 0.6), glyph(1.4, 0.4)],
+            transform,
+            &viewport,
+        );
+        assert!((shifts[0].0 + 0.2).abs() < 1e-4, "{shifts:?}");
+        assert!((shifts[1].0 - 1.2).abs() < 1e-4, "{shifts:?}");
+        assert!((shifts[2].0 + 0.4).abs() < 1e-4, "{shifts:?}");
+        assert!(shifts.iter().all(|shift| shift.1.abs() < 1e-4));
+
+        // Text above 50 device units is an outline: no snapping.
+        let mut large = glyph(0.2, 0.6);
+        large.size = 60.0;
+        assert_eq!(
+            glyph_run_shifts(&[large], transform, &viewport),
+            vec![(0.0, 0.0)]
+        );
+    }
+
+    #[test]
+    fn a_glyph_is_painted_at_its_snapped_device_origin() {
+        // A 1x1 square at page x=2.3 would leave a 70% coverage edge at
+        // device pixel 2; snapping moves it to 2.0 so the pixel is solid.
+        let square = |glyph: Option<crate::GlyphSnap>| DrawOp::Path {
+            segments: vec![
+                PathSegment::MoveTo(Point::new(2_300_000, 5_000_000)),
+                PathSegment::LineTo(Point::new(3_300_000, 5_000_000)),
+                PathSegment::LineTo(Point::new(3_300_000, 6_000_000)),
+                PathSegment::LineTo(Point::new(2_300_000, 6_000_000)),
+                PathSegment::Close,
+            ],
+            bbox: Rect::new(2_300_000, 5_000_000, 3_300_000, 6_000_000),
+            fill: Some([1.0, 0.0, 0.0, 1.0]),
+            stroke: None,
+            width: 1.0,
+            stroke_style: None,
+            even_odd: false,
+            glyph,
+            blend: crate::BlendMode::Normal,
+        };
+        let snapped = crate::GlyphSnap {
+            origin: Point::new(2_300_000, 5_000_000),
+            advance: Point::new(1_000_000, 0),
+            run: 7,
+            size: 10.0,
+        };
+        let viewport = Viewport {
+            x: 0.0,
+            y: 0.0,
+            width: 20.0,
+            height: 20.0,
+            scale: 1.0,
+            rotate: 0,
+        };
+        let render_one = |glyph| {
+            let list = DisplayList {
+                ops: vec![square(glyph)],
+            };
+            render(&list, &viewport).unwrap()
+        };
+        let snapped_pixmap = render_one(Some(snapped));
+        let offset = (14 * snapped_pixmap.width() as usize + 2) * 4;
+        assert_eq!(
+            &snapped_pixmap.data()[offset..offset + 4],
+            &[255, 0, 0, 255]
+        );
+        let unsnapped_pixmap = render_one(None);
+        let unsnapped = &unsnapped_pixmap.data()[offset..offset + 4];
+        assert!(unsnapped[1] > 40, "{unsnapped:?}");
+    }
+
+    #[test]
     fn a_fractional_rectangle_clip_is_aliased() {
         // A 10.5..20.5 rectangle collapses to the integral device rect
         // [10, 21) x [79, 90): its edges get no coverage mask.
@@ -3144,7 +3418,7 @@ mod tests {
                 width: 1.0,
                 stroke_style: None,
                 even_odd: false,
-                glyph_origin: None,
+                glyph: None,
                 blend: crate::BlendMode::Normal,
             }],
         };
@@ -3176,7 +3450,7 @@ mod tests {
             width: 1.0,
             stroke_style: None,
             even_odd: false,
-            glyph_origin: None,
+            glyph: None,
             blend,
         }
     }
