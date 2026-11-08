@@ -480,6 +480,7 @@ fn draw_op(
             mask: mask_list,
             luminance,
             transfer,
+            backdrop,
             ops,
         } => {
             let mut mask_pixmap =
@@ -489,10 +490,20 @@ fn draw_op(
             if *luminance {
                 // pdfium clears the luminosity mask bitmap to /BC before
                 // rendering the mask group; /BC defaults to opaque black
-                // (cpdf_renderstatus.cpp:1531-1536 and 1604-1613).  The
-                // content layer does not carry a non-default /BC yet, so the
-                // default black backdrop is filled here.
-                mask_pixmap.fill(Color::BLACK);
+                // (cpdf_renderstatus.cpp:1531-1536 and 1604-1638).  The
+                // content layer converts /BC through the mask group's /CS.
+                let color = backdrop
+                    .map(|color| {
+                        Color::from_rgba(
+                            color[0].clamp(0.0, 1.0),
+                            color[1].clamp(0.0, 1.0),
+                            color[2].clamp(0.0, 1.0),
+                            color[3].clamp(0.0, 1.0),
+                        )
+                        .unwrap_or(Color::BLACK)
+                    })
+                    .unwrap_or(Color::BLACK);
+                mask_pixmap.fill(color);
             }
             {
                 let mut mask_canvas = mask_pixmap.as_mut();
@@ -2285,6 +2296,7 @@ mod tests {
                 }),
                 luminance: true,
                 transfer: None,
+                backdrop: None,
                 ops: vec![rect([1.0, 0.0, 0.0, 1.0])],
             }],
         };
@@ -2471,6 +2483,7 @@ mod tests {
             mask: Arc::new(mask.clone()),
             luminance: true,
             transfer: None,
+            backdrop: None,
             ops: vec![image_op(image)],
         };
         // The image's own /SMask wins: the graphics-state mask is discarded.
@@ -2505,6 +2518,7 @@ mod tests {
                 mask: Arc::new(mask),
                 luminance: true,
                 transfer: None,
+                backdrop: None,
                 ops: vec![clip],
             }],
         };
@@ -2536,6 +2550,7 @@ mod tests {
             mask: Arc::new(mask.clone()),
             luminance: true,
             transfer,
+            backdrop: None,
             ops: vec![page_rect([0.0, 0.0, 1.0, 1.0], crate::BlendMode::Normal)],
         };
         let plain = render_centre(vec![masked(None)]);
@@ -2551,6 +2566,26 @@ mod tests {
         transfer[76] = 255;
         let filtered = render_centre(vec![masked(Some(Arc::new(transfer)))]);
         assert_eq!(filtered, [0, 0, 255, 255]);
+    }
+
+    #[test]
+    fn a_soft_mask_uses_its_bc_backdrop() {
+        // An empty luminosity mask shows the backdrop: the default black
+        // hides the mark, while a 50% grey /BC leaves half coverage.
+        let empty = DisplayList::default();
+        let masked = |backdrop: Option<[f32; 4]>| DrawOp::SoftMask {
+            mask: Arc::new(empty.clone()),
+            luminance: true,
+            transfer: None,
+            backdrop,
+            ops: vec![page_rect([0.0, 0.0, 1.0, 1.0], crate::BlendMode::Normal)],
+        };
+        assert_eq!(render_centre(vec![masked(None)]), [255, 255, 255, 255]);
+        let half = render_centre(vec![masked(Some([0.5, 0.5, 0.5, 1.0]))]);
+        assert!(
+            (120..=135).contains(&half[0]) && (120..=135).contains(&half[1]) && half[2] == 255,
+            "{half:?}"
+        );
     }
 
     #[test]

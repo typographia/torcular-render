@@ -274,6 +274,9 @@ pub enum DrawOp {
         luminance: bool,
         /// Optional transfer function LUT applied to the mask values.
         transfer: Option<Arc<[u8; 256]>>,
+        /// `/SMask /BC` (already converted to RGB) for a luminosity mask.
+        /// `None` keeps pdfium's default opaque-black backdrop.
+        backdrop: Option<[f32; 4]>,
         ops: Vec<DrawOp>,
     },
     /// A stencil (`/ImageMask`) used as the mask for a fill pattern: `ops`
