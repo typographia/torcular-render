@@ -290,8 +290,22 @@ pub enum DrawOp {
         segments: Vec<PathSegment>,
         /// `W*` clips with the even-odd rule; `W` uses nonzero winding.
         even_odd: bool,
+        /// Clip to the *stroke band* of `segments` instead of its fill.  This
+        /// is pdfium's `SetClip_PathStroke`; a pattern used as the stroke
+        /// colour is painted through this band (cpdf_renderstatus.cpp
+        /// `ClipPattern..SelectClipPath`).
+        stroke: Option<Arc<ClipStroke>>,
         ops: Vec<DrawOp>,
     },
+}
+
+/// The stroking parameters of a stroked clip.  The band is the outline that a
+/// `DrawOp::Path` with the same width/style would cover.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ClipStroke {
+    pub width: f32,
+    /// Cap/join/miter/dash; `None` means the PDF defaults.
+    pub style: Option<Arc<StrokeStyle>>,
 }
 
 impl DrawOp {

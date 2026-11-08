@@ -201,33 +201,7 @@ fn draw_op(
                 paint.set_color(color_from(*color));
                 paint.blend_mode = blend_mode(*blend);
                 paint.anti_alias = true;
-                let mut spec = Stroke {
-                    // pdfium floors the effective width at one device pixel;
-                    // a zero PDF width is a hairline, not an invisible line.
-                    width: width.max(1.0 / viewport.scale),
-                    ..Stroke::default()
-                };
-                if let Some(style) = stroke_style {
-                    spec.miter_limit = style.miter_limit.max(1.0);
-                    spec.line_cap = match style.cap {
-                        crate::StrokeCap::Butt => LineCap::Butt,
-                        crate::StrokeCap::Round => LineCap::Round,
-                        crate::StrokeCap::Square => LineCap::Square,
-                    };
-                    spec.line_join = match style.join {
-                        crate::StrokeJoin::Miter => LineJoin::Miter,
-                        crate::StrokeJoin::Round => LineJoin::Round,
-                        crate::StrokeJoin::Bevel => LineJoin::Bevel,
-                    };
-                    if !style.dash.is_empty() {
-                        // A dash cycle below 0.1 device pixels is solid in
-                        // practice; pdfium falls back to a solid line.
-                        let cycle: f32 = style.dash.iter().sum();
-                        if cycle * viewport.scale >= 0.1 {
-                            spec.dash = StrokeDash::new(style.dash.clone(), style.dash_offset);
-                        }
-                    }
-                }
+                let spec = stroke_spec(*width, stroke_style.as_deref(), viewport);
                 canvas.stroke_path(&path, &paint, &spec, transform, mask);
             }
         }
@@ -757,6 +731,7 @@ fn draw_op(
             bbox,
             segments,
             even_odd,
+            stroke,
             ops,
         } => {
             // Build a device mask from the exact clip path, or its bbox when
@@ -778,7 +753,23 @@ fn draw_op(
             // pdfium collapses a rectangular clip to an integral device rect
             // with no anti-aliasing (`SetClip_Rect`, cfx_renderdevice.cpp);
             // any other path becomes an 8-bpp coverage mask.
-            if let Some(device_rect) =
+            if let Some(stroke) = stroke {
+                // A pattern used as a stroke colour is painted through the
+                // stroked path (`SetClip_PathStroke`, cpdf_renderstatus.cpp
+                // `ClipPattern`), so the clip is the stroke band rather than
+                // the filled path.
+                let mut band =
+                    Pixmap::new(canvas.width(), canvas.height()).ok_or_else(|| RenderError {
+                        message: "cannot allocate a stroke clip mask".to_string(),
+                    })?;
+                let mut paint = Paint::default();
+                paint.set_color(Color::WHITE);
+                paint.anti_alias = true;
+                let spec = stroke_spec(stroke.width, stroke.style.as_deref(), viewport);
+                band.as_mut()
+                    .stroke_path(&clip_path, &paint, &spec, transform, None);
+                local = Mask::from_pixmap(band.as_ref(), tiny_skia::MaskType::Alpha);
+            } else if let Some(device_rect) =
                 clip_device_rect(segments, *bbox, transform, canvas.width(), canvas.height())
             {
                 let mut builder = PathBuilder::new();
@@ -817,6 +808,38 @@ fn draw_op(
         }
     }
     Ok(())
+}
+
+/// The tiny-skia stroke parameters for a PDF stroke width and style.
+fn stroke_spec(width: f32, style: Option<&crate::StrokeStyle>, viewport: &Viewport) -> Stroke {
+    let mut spec = Stroke {
+        // pdfium floors the effective width at one device pixel; a zero PDF
+        // width is a hairline, not an invisible line.
+        width: width.max(1.0 / viewport.scale),
+        ..Stroke::default()
+    };
+    if let Some(style) = style {
+        spec.miter_limit = style.miter_limit.max(1.0);
+        spec.line_cap = match style.cap {
+            crate::StrokeCap::Butt => LineCap::Butt,
+            crate::StrokeCap::Round => LineCap::Round,
+            crate::StrokeCap::Square => LineCap::Square,
+        };
+        spec.line_join = match style.join {
+            crate::StrokeJoin::Miter => LineJoin::Miter,
+            crate::StrokeJoin::Round => LineJoin::Round,
+            crate::StrokeJoin::Bevel => LineJoin::Bevel,
+        };
+        if !style.dash.is_empty() {
+            // A dash cycle below 0.1 device pixels is solid in practice;
+            // pdfium falls back to a solid line.
+            let cycle: f32 = style.dash.iter().sum();
+            if cycle * viewport.scale >= 0.1 {
+                spec.dash = StrokeDash::new(style.dash.clone(), style.dash_offset);
+            }
+        }
+    }
+    spec
 }
 
 /// Largest intermediate image we pre-scale in memory.  Beyond this the
@@ -1507,6 +1530,7 @@ fn split_soft_masked_ops(ops: &[DrawOp]) -> Vec<SoftMaskPiece> {
                 bbox,
                 segments,
                 even_odd,
+                stroke,
                 ops: children,
             } if contains_exempt_image(children) => {
                 flush(&mut pieces, &mut masked);
@@ -1519,6 +1543,7 @@ fn split_soft_masked_ops(ops: &[DrawOp]) -> Vec<SoftMaskPiece> {
                         bbox: *bbox,
                         segments: segments.clone(),
                         even_odd: *even_odd,
+                        stroke: stroke.clone(),
                         ops: child_ops,
                     };
                     if exempt {
@@ -2153,6 +2178,7 @@ mod tests {
                     bbox: Rect::new(0, 0, 100_000_000, 100_000_000),
                     segments: segments.clone(),
                     even_odd,
+                    stroke: None,
                     ops: vec![fill_page.clone()],
                 }],
             };
@@ -2401,6 +2427,7 @@ mod tests {
                 PathSegment::Close,
             ],
             even_odd: false,
+            stroke: None,
             ops: vec![image_op(red(Some(Arc::new(grayscale(255)))))],
         };
         let list = DisplayList {
@@ -2548,6 +2575,7 @@ mod tests {
                 bbox: Rect::new(0, 0, 10_000_000, 10_000_000),
                 segments: Vec::new(),
                 even_odd: false,
+                stroke: None,
                 ops: vec![DrawOp::Path {
                     segments: vec![
                         PathSegment::MoveTo(Point::new(0, 0)),
@@ -2583,6 +2611,65 @@ mod tests {
     }
 
     #[test]
+    fn a_stroked_clip_masks_to_the_stroke_band() {
+        // A clip whose path is stroked keeps only the 10-unit band around the
+        // 20..80 rectangle; the filled interior stays untouchable.
+        let segments = vec![
+            PathSegment::MoveTo(Point::new(20_000_000, 20_000_000)),
+            PathSegment::LineTo(Point::new(80_000_000, 20_000_000)),
+            PathSegment::LineTo(Point::new(80_000_000, 80_000_000)),
+            PathSegment::LineTo(Point::new(20_000_000, 80_000_000)),
+            PathSegment::Close,
+        ];
+        let list = DisplayList {
+            ops: vec![DrawOp::Clip {
+                bbox: Rect::new(10_000_000, 10_000_000, 90_000_000, 90_000_000),
+                segments,
+                even_odd: false,
+                stroke: Some(Arc::new(crate::ClipStroke {
+                    width: 10.0,
+                    style: None,
+                })),
+                ops: vec![DrawOp::Path {
+                    segments: vec![
+                        PathSegment::MoveTo(Point::new(0, 0)),
+                        PathSegment::LineTo(Point::new(100_000_000, 0)),
+                        PathSegment::LineTo(Point::new(100_000_000, 100_000_000)),
+                        PathSegment::LineTo(Point::new(0, 100_000_000)),
+                        PathSegment::Close,
+                    ],
+                    bbox: Rect::new(0, 0, 100_000_000, 100_000_000),
+                    fill: Some([1.0, 0.0, 0.0, 1.0]),
+                    stroke: None,
+                    width: 1.0,
+                    stroke_style: None,
+                    even_odd: false,
+                    glyph_origin: None,
+                    blend: crate::BlendMode::Normal,
+                }],
+            }],
+        };
+        let viewport = Viewport {
+            x: 0.0,
+            y: 0.0,
+            width: 100.0,
+            height: 100.0,
+            scale: 1.0,
+            rotate: 0,
+        };
+        let pixmap = render(&list, &viewport).unwrap();
+        let pixel = |x: usize, y: usize| {
+            let offset = (y * pixmap.width() as usize + x) * 4;
+            pixmap.data()[offset..offset + 4].to_vec()
+        };
+        // The left edge band covers x in [15, 25] at mid height; the centre
+        // stays white and beyond the band is white again.
+        assert_eq!(pixel(20, 50), vec![255, 0, 0, 255]);
+        assert_eq!(pixel(50, 50), vec![255, 255, 255, 255]);
+        assert_eq!(pixel(50, 10), vec![255, 255, 255, 255]);
+    }
+
+    #[test]
     fn a_fractional_rectangle_clip_is_aliased() {
         // A 10.5..20.5 rectangle collapses to the integral device rect
         // [10, 21) x [79, 90): its edges get no coverage mask.
@@ -2597,6 +2684,7 @@ mod tests {
                     PathSegment::Close,
                 ],
                 even_odd: false,
+                stroke: None,
                 ops: vec![page_rect([1.0, 0.0, 0.0, 1.0], crate::BlendMode::Normal)],
             }],
         };
