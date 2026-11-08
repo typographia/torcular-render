@@ -272,6 +272,17 @@ pub enum DrawOp {
         transfer: Option<Arc<[u8; 256]>>,
         ops: Vec<DrawOp>,
     },
+    /// A stencil (`/ImageMask`) used as the mask for a fill pattern: `ops`
+    /// are the pattern's marks, painted through the stencil alpha.
+    StencilMask {
+        mask: Arc<ImageData>,
+        /// Image unit square -> page space (the CTM at `Do` time).
+        matrix: [f32; 6],
+        bbox: Rect,
+        alpha: f32,
+        blend: BlendMode,
+        ops: Vec<DrawOp>,
+    },
     /// A clip group; ops inside are clipped to `bbox` (or the exact path in
     /// `segments` when present).
     Clip {
@@ -289,6 +300,7 @@ impl DrawOp {
             Self::Path { bbox, .. }
             | Self::Image { bbox, .. }
             | Self::Shading { bbox, .. }
+            | Self::StencilMask { bbox, .. }
             | Self::Clip { bbox, .. } => *bbox,
             Self::GlyphRun { bbox, .. } => *bbox,
             Self::Group { .. } | Self::SoftMask { .. } => Rect::ZERO,

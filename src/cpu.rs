@@ -620,6 +620,72 @@ fn draw_op(
                 mask,
             );
         }
+        DrawOp::StencilMask {
+            mask: stencil,
+            matrix,
+            bbox: _,
+            alpha,
+            blend,
+            ops,
+        } => {
+            // An /ImageMask used as a fill-pattern tint: paint the pattern
+            // marks, then multiply them by the stencil alpha (pdfium
+            // cpdf_imagerenderer.cpp:330-390 DrawPatternImage; pdf.js
+            // canvas.js:4080-4120 fills the mask canvas with the pattern
+            // using source-in).
+            let Some(stencil_pixmap) = decode_image(stencil) else {
+                return Ok(());
+            };
+            let mut pattern =
+                Pixmap::new(canvas.width(), canvas.height()).ok_or_else(|| RenderError {
+                    message: "cannot allocate a pattern stencil".to_string(),
+                })?;
+            {
+                let mut pattern_canvas = pattern.as_mut();
+                for child in ops {
+                    draw_op(&mut pattern_canvas, child, transform, viewport, None)?;
+                }
+            }
+            let mut mask_pixmap =
+                Pixmap::new(canvas.width(), canvas.height()).ok_or_else(|| RenderError {
+                    message: "cannot allocate a stencil mask".to_string(),
+                })?;
+            {
+                let mut mask_canvas = mask_pixmap.as_mut();
+                let image_transform = image_device_transform(
+                    *matrix,
+                    transform,
+                    stencil_pixmap.width(),
+                    stencil_pixmap.height(),
+                );
+                mask_canvas.draw_pixmap(
+                    0,
+                    0,
+                    stencil_pixmap.as_ref(),
+                    &PixmapPaint {
+                        // A stencil is a one-bit mask: pdfium magnifies it
+                        // by nearest sampling, so its edges stay hard.
+                        quality: tiny_skia::FilterQuality::Nearest,
+                        ..PixmapPaint::default()
+                    },
+                    image_transform,
+                    None,
+                );
+            }
+            let coverage = Mask::from_pixmap(mask_pixmap.as_ref(), tiny_skia::MaskType::Alpha);
+            canvas.draw_pixmap(
+                0,
+                0,
+                pattern.as_ref(),
+                &PixmapPaint {
+                    opacity: alpha.clamp(0.0, 1.0),
+                    blend_mode: blend_mode(*blend),
+                    quality: tiny_skia::FilterQuality::Nearest,
+                },
+                Transform::identity(),
+                Some(&coverage),
+            );
+        }
         DrawOp::Clip {
             bbox,
             segments,
@@ -1342,8 +1408,33 @@ fn coverage_op(op: &DrawOp) -> DrawOp {
             *blend = crate::BlendMode::Normal;
         }
         DrawOp::GlyphRun { .. } | DrawOp::SoftMask { .. } | DrawOp::Clip { .. } => {}
+        DrawOp::StencilMask { alpha, blend, .. } => {
+            if *alpha > 0.0 {
+                *alpha = 1.0;
+            }
+            *blend = crate::BlendMode::Normal;
+        }
     }
     copy
+}
+
+/// The transform from an image's pixel grid to device pixels: the image
+/// unit square is mapped to the page by `matrix` and the page to the device
+/// by the viewport `transform`.
+fn image_device_transform(
+    matrix: [f32; 6],
+    transform: Transform,
+    width: u32,
+    height: u32,
+) -> Transform {
+    let page_from_unit = Transform::from_row(
+        matrix[0], matrix[1], matrix[2], matrix[3], matrix[4], matrix[5],
+    );
+    let unit_from_pixel =
+        Transform::from_row(1.0 / width as f32, 0.0, 0.0, -1.0 / height as f32, 0.0, 1.0);
+    transform
+        .pre_concat(page_from_unit)
+        .pre_concat(unit_from_pixel)
 }
 
 fn build_path(segments: &[PathSegment]) -> Option<tiny_skia::Path> {
