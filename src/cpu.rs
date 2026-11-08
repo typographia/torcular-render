@@ -310,8 +310,10 @@ fn draw_op(
                 // pdfium stretches images onto the outer integer device rect
                 // (Cfx_AggImageRenderer: GetUnitRect().GetOuterRect()) and
                 // resamples each axis independently: area-averaged when
-                // minifying, nearest-sampled at the destination pixel centre
-                // when magnifying.  Pre-scale here so the 1:1 blit is exact.
+                // minifying, and nearest-sampled at the destination pixel
+                // centre when magnifying unless `/Interpolate` selects
+                // bilinear.  Pre-scale here so the 1:1 blit is exact.
+                let interpolate = image.interpolate || image_forces_bilinear(image);
                 let dest_left = x0.floor();
                 let dest_top = y0.floor();
                 let dest_w = (x1.ceil() - dest_left).max(1.0) as u32;
@@ -330,7 +332,7 @@ fn draw_op(
                 };
                 let stretched;
                 let (pixmap, image_transform) =
-                    match pdfium_stretch(pixmap.as_ref(), dest_w, dest_h) {
+                    match pdfium_stretch(pixmap.as_ref(), dest_w, dest_h, interpolate) {
                         Some(resampled) => {
                             stretched = resampled;
                             (
@@ -357,7 +359,11 @@ fn draw_op(
                     &PixmapPaint {
                         opacity,
                         blend_mode: blend_mode(effective_blend),
-                        quality: tiny_skia::FilterQuality::Nearest,
+                        quality: if interpolate {
+                            tiny_skia::FilterQuality::Bilinear
+                        } else {
+                            tiny_skia::FilterQuality::Nearest
+                        },
                     },
                     image_transform,
                     mask,
@@ -846,22 +852,68 @@ fn stroke_spec(width: f32, style: Option<&crate::StrokeStyle>, viewport: &Viewpo
 /// canvas would only hold a fraction of the result, so keep drawing scaled.
 const PDFIUM_STRETCH_MAX_PIXELS: u64 = 16 << 20;
 
+/// pdfium forces bilinear sampling for images whose decoded bitmap exceeds
+/// `kHugeImageSize` (60,000,000 bytes; cpdf_dib.h:39,
+/// cpdf_imagerenderer.cpp:438-446) unless halftoning is requested.
+fn image_forces_bilinear(image: &ImageData) -> bool {
+    let bits_per_pixel = match image.color_space {
+        // Indexed samples are expanded to one palette byte per pixel.
+        ImageColorSpace::Indexed => 8,
+        ImageColorSpace::Gray => 8,
+        ImageColorSpace::Rgb => 24,
+        ImageColorSpace::Cmyk => 32,
+    };
+    let bytes = u64::from(image.width)
+        .saturating_mul(u64::from(image.height))
+        .saturating_mul(bits_per_pixel / 8);
+    bytes > 60_000_000
+}
+
 /// One 16.16 fixed-point source weight: `(source index, weight)`.
 type StretchWeight = (usize, u32);
 
 /// pdfium's `CStretchEngine::WeightTable` weights for one axis: an
 /// area-average (box) filter over the destination pixel's source footprint
 /// when minifying, nearest sampling at the destination pixel centre when
-/// magnifying.  Weights use 16.16 fixed point with pdfium's rounding-error
-/// redistribution so each row sums to exactly `1 << 16`.
+/// magnifying, or a two-tap bilinear sample at the interpolation point when
+/// `/Interpolate` is set.  Weights use 16.16 fixed point with pdfium's
+/// rounding-error redistribution so each row sums to exactly `1 << 16`.
 fn stretch_weights(dest_len: usize, src_len: usize) -> Vec<Vec<StretchWeight>> {
+    stretch_weights_with(dest_len, src_len, false)
+}
+
+fn stretch_weights_with(
+    dest_len: usize,
+    src_len: usize,
+    interpolate: bool,
+) -> Vec<Vec<StretchWeight>> {
     const ONE: i64 = 1 << 16;
     let scale = src_len as f64 / dest_len as f64;
     let mut table = Vec::with_capacity(dest_len);
     for dp in 0..dest_len {
         if scale < 1.0 {
+            let pos = dp as f64 * scale + scale / 2.0;
+            if interpolate {
+                // Bilinear: the two source samples around the mapped point
+                // with their 16.16 fractional weights (pdfium
+                // cstretchengine.cpp:170-193).
+                let src_start = ((pos - 0.5).floor().max(0.0) as usize).min(src_len - 1);
+                let src_end = ((pos + 0.5).floor() as i64).clamp(0, src_len as i64 - 1) as usize;
+                if src_start >= src_end {
+                    table.push(vec![(src_start, ONE as u32)]);
+                } else {
+                    let second = ((pos - src_start as f64 - 0.5) * ONE as f64)
+                        .round()
+                        .clamp(0.0, ONE as f64) as u32;
+                    table.push(vec![
+                        (src_start, ONE as u32 - second),
+                        (src_start + 1, second),
+                    ]);
+                }
+                continue;
+            }
             // Magnification: sample at the destination pixel centre.
-            let pos = (dp as f64 * scale + scale / 2.0).floor();
+            let pos = pos.floor();
             let pos = (pos.max(0.0) as usize).min(src_len - 1);
             table.push(vec![(pos, ONE as u32)]);
             continue;
@@ -905,7 +957,12 @@ fn stretch_weights(dest_len: usize, src_len: usize) -> Vec<Vec<StretchWeight>> {
 /// Resample a premultiplied RGBA pixmap to `dest_w` x `dest_h` the way
 /// pdfium does (rows first, then columns).  Returns `None` when no
 /// resampling is needed or the destination is too large to buffer.
-fn pdfium_stretch(pixmap: PixmapRef, dest_w: u32, dest_h: u32) -> Option<Pixmap> {
+fn pdfium_stretch(
+    pixmap: PixmapRef,
+    dest_w: u32,
+    dest_h: u32,
+    interpolate: bool,
+) -> Option<Pixmap> {
     let src_w = pixmap.width() as usize;
     let src_h = pixmap.height() as usize;
     if dest_w == 0 || dest_h == 0 || src_w == 0 || src_h == 0 {
@@ -920,7 +977,7 @@ fn pdfium_stretch(pixmap: PixmapRef, dest_w: u32, dest_h: u32) -> Option<Pixmap>
     let src = pixmap.data();
     let src_stride = pixmap.width() as usize * 4;
     // Vertical pass into an intermediate buffer at source width.
-    let weights_y = stretch_weights(dest_h as usize, src_h);
+    let weights_y = stretch_weights_with(dest_h as usize, src_h, interpolate);
     let mut intermediate = vec![0u8; dest_h as usize * src_w * 4];
     for (dy, weights) in weights_y.iter().enumerate() {
         let out = &mut intermediate[dy * src_w * 4..(dy + 1) * src_w * 4];
@@ -939,7 +996,7 @@ fn pdfium_stretch(pixmap: PixmapRef, dest_w: u32, dest_h: u32) -> Option<Pixmap>
     let mut out = Pixmap::new(dest_w, dest_h)?;
     let out_data = out.data_mut();
     let out_stride = dest_w as usize * 4;
-    let weights_x = stretch_weights(dest_w as usize, src_w);
+    let weights_x = stretch_weights_with(dest_w as usize, src_w, interpolate);
     for dy in 0..dest_h as usize {
         let row = &intermediate[dy * src_w * 4..(dy + 1) * src_w * 4];
         for (dx, weights) in weights_x.iter().enumerate() {
@@ -1828,6 +1885,7 @@ mod tests {
             smask: None,
             matte: None,
             icc: None,
+            interpolate: false,
         };
         let list = DisplayList {
             ops: vec![DrawOp::Image {
@@ -1884,6 +1942,7 @@ mod tests {
             smask: None,
             matte: None,
             icc: None,
+            interpolate: false,
         };
         let render_image = |matrix: [f32; 6]| {
             let list = DisplayList {
@@ -1935,6 +1994,7 @@ mod tests {
             smask: None,
             matte: None,
             icc: None,
+            interpolate: false,
         };
         let (_, _, rgba) = decode_image_rgba(&image).expect("decodes");
         assert_eq!(rgba, vec![255, 255, 255, 0, 255, 255, 255, 255]);
@@ -1963,6 +2023,7 @@ mod tests {
             smask: None,
             matte: None,
             icc: None,
+            interpolate: false,
         };
         let list = DisplayList {
             ops: vec![DrawOp::Image {
@@ -2008,6 +2069,7 @@ mod tests {
             smask: None,
             matte: None,
             icc: None,
+            interpolate: false,
         };
         let (_, _, rgba) = decode_image_rgba(&image).expect("decodes");
         assert_eq!(rgba, vec![0, 0, 0, 255, 255, 255, 255, 255]);
@@ -2029,6 +2091,7 @@ mod tests {
             smask: None,
             matte: None,
             icc: None,
+            interpolate: false,
         };
         let (_, _, rgba) = decode_image_rgba(&image).expect("decodes");
         assert_eq!(rgba, vec![255, 0, 0, 0, 0, 255, 0, 255]);
@@ -2050,6 +2113,7 @@ mod tests {
             smask: None,
             matte: None,
             icc: None,
+            interpolate: false,
         };
         let image = ImageData {
             width: 1,
@@ -2065,6 +2129,7 @@ mod tests {
             smask: Some(Arc::new(mask)),
             matte: None,
             icc: None,
+            interpolate: false,
         };
         let pixmap = decode_image(&image).expect("decodes");
         assert_eq!(pixmap.data()[3], 255);
@@ -2086,6 +2151,7 @@ mod tests {
             smask: None,
             matte: None,
             icc: None,
+            interpolate: false,
         };
         let (_, _, rgba) = decode_image_rgba(&image).expect("decodes");
         assert_eq!(rgba, vec![0, 0, 0, 0, 0, 255, 0, 255]);
@@ -2294,6 +2360,7 @@ mod tests {
                 smask,
                 matte: None,
                 icc: None,
+                interpolate: false,
             }
         };
         let mask = make(ImageColorSpace::Gray, vec![128], None);
@@ -2328,6 +2395,7 @@ mod tests {
             smask: None,
             matte: None,
             icc: None,
+            interpolate: false,
         };
         let image_op = |image: ImageData| DrawOp::Image {
             bbox: Rect::new(0, 0, 100_000_000, 100_000_000),
@@ -2369,6 +2437,7 @@ mod tests {
             smask: None,
             matte: None,
             icc: None,
+            interpolate: false,
         };
         let red = |smask: Option<Arc<ImageData>>| ImageData {
             width: 1,
@@ -2384,6 +2453,7 @@ mod tests {
             smask,
             matte: None,
             icc: None,
+            interpolate: false,
         };
         // The graphics-state mask is a 50% grey page: luminance 128.
         let mask = DisplayList {
@@ -2503,7 +2573,7 @@ mod tests {
         for (x, value) in [0u8, 85, 170, 255].iter().enumerate() {
             pixmap.data_mut()[x * 4..x * 4 + 4].copy_from_slice(&[*value, *value, *value, 255]);
         }
-        let out = pdfium_stretch(pixmap.as_ref(), 2, 1).unwrap();
+        let out = pdfium_stretch(pixmap.as_ref(), 2, 1, false).unwrap();
         assert_eq!(out.width(), 2);
         // Each destination pixel averages its 2x source footprint.
         assert_eq!(out.data()[0], 42);
@@ -2517,11 +2587,54 @@ mod tests {
         for (x, value) in [10u8, 200].iter().enumerate() {
             pixmap.data_mut()[x * 4..x * 4 + 4].copy_from_slice(&[*value, *value, *value, 255]);
         }
-        let out = pdfium_stretch(pixmap.as_ref(), 4, 1).unwrap();
+        let out = pdfium_stretch(pixmap.as_ref(), 4, 1, false).unwrap();
         // Centre sampling: 0.25->src 0, 0.75->src 0, 1.25->src 1, 1.75->src 1.
         for (x, expected) in [10u8, 10, 200, 200].iter().enumerate() {
             assert_eq!(out.data()[x * 4], *expected);
         }
+    }
+
+    #[test]
+    fn pdfium_stretch_bilinear_samples_when_interpolating() {
+        let mut pixmap = Pixmap::new(2, 1).unwrap();
+        for (x, value) in [10u8, 200].iter().enumerate() {
+            pixmap.data_mut()[x * 4..x * 4 + 4].copy_from_slice(&[*value, *value, *value, 255]);
+        }
+        let out = pdfium_stretch(pixmap.as_ref(), 4, 1, true).unwrap();
+        // Two-tap bilinear at the mapped point: 0.75/0.25, 0.25/0.75.
+        assert_eq!(out.data()[0], 10);
+        assert_eq!(out.data()[4], 57);
+        assert_eq!(out.data()[8], 152);
+        assert_eq!(out.data()[12], 200);
+        // Minification keeps pdfium's area-average weights even when
+        // /Interpolate is set (the rule pins MinificationFilter).
+        let out = pdfium_stretch(pixmap.as_ref(), 1, 1, true).unwrap();
+        assert_eq!(out.data()[0], 105);
+    }
+
+    #[test]
+    fn a_large_source_image_forces_bilinear_sampling() {
+        let image = ImageData {
+            width: 5000,
+            height: 4000,
+            bits_per_component: 8,
+            color_space: ImageColorSpace::Rgb,
+            filter: ImageFilter::Raw,
+            data: Arc::new(Vec::new()),
+            palette: None,
+            mask_ranges: None,
+            decode: None,
+            image_mask: false,
+            smask: None,
+            matte: None,
+            icc: None,
+            interpolate: false,
+        };
+        // 5000 * 4000 * 3 = 60,000,000, the exact kHugeImageSize boundary.
+        assert!(!image_forces_bilinear(&image));
+        let mut wider = image.clone();
+        wider.width = 5001;
+        assert!(image_forces_bilinear(&wider));
     }
 
     #[test]
@@ -2530,7 +2643,7 @@ mod tests {
         for x in 0..3 {
             pixmap.data_mut()[x * 4..x * 4 + 4].copy_from_slice(&[x as u8 * 80, 0, 0, 255]);
         }
-        assert!(pdfium_stretch(pixmap.as_ref(), 3, 2).is_none());
+        assert!(pdfium_stretch(pixmap.as_ref(), 3, 2, false).is_none());
     }
 
     #[test]
@@ -2894,6 +3007,7 @@ mod tests {
             smask: None,
             matte: None,
             icc: None,
+            interpolate: false,
         };
         let image = |colour: u8, matte: Option<Arc<Vec<f32>>>| ImageData {
             width: 1,
@@ -2909,6 +3023,7 @@ mod tests {
             smask: Some(Arc::new(mask(128))),
             matte,
             icc: None,
+            interpolate: false,
         };
         // (64 - 0) * 255 / 128 = 128; premultiplied by the 50% mask = 64.
         // Without /Matte the premultiplied value would be 32.

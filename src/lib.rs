@@ -62,6 +62,10 @@ pub struct ImageData {
     pub matte: Option<Arc<Vec<f32>>>,
     /// Matrix/TRC `/ICCBased` profile applied after decoding.
     pub icc: Option<Arc<icc::IccTransform>>,
+    /// `/Interpolate true`: sample bilinearly when magnifying.  Without it
+    /// magnification samples the nearest source pixel; minification is
+    /// area-averaged either way (pdfium `CStretchEngine::WeightTable`).
+    pub interpolate: bool,
 }
 
 /// The blend modes Torcular currently understands.
