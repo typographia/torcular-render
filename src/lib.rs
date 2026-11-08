@@ -48,6 +48,9 @@ pub struct ImageData {
     pub palette: Option<Arc<Vec<[u8; 3]>>>,
     /// `/Mask` colour-key ranges, alternating minimum and maximum.
     pub mask_ranges: Option<Arc<Vec<i64>>>,
+    /// `/Decode` array mapping raw samples to component values.  Defaults
+    /// are 0..1 for colour components and 0..(2^bpc-1) for an index.
+    pub decode: Option<Arc<Vec<f32>>>,
     /// Optional `/SMask` grayscale image used as per-pixel alpha.
     pub smask: Option<Arc<ImageData>>,
     /// Matrix/TRC `/ICCBased` profile applied after decoding.

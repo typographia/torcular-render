@@ -711,6 +711,60 @@ fn decode_image(image: &ImageData) -> Option<Pixmap> {
 
 fn decode_image_rgba(image: &ImageData) -> Option<(u32, u32, Vec<u8>)> {
     let (width, height, mut rgba) = decode_image_rgba_inner(image)?;
+    // Image codecs return 8-bit samples; apply /Decode to Gray/RGB results
+    // after the codec so inverting arrays work for DCT/JPX too.  CMYK was
+    // already converted; Indexed does not use a codec.
+    if !matches!(image.filter, ImageFilter::Raw)
+        && image.decode.is_some()
+        && matches!(
+            image.color_space,
+            ImageColorSpace::Gray | ImageColorSpace::Rgb
+        )
+    {
+        let components = if image.color_space == ImageColorSpace::Gray {
+            1
+        } else {
+            3
+        };
+        for pixel in rgba.as_chunks_mut::<4>().0 {
+            for (component, channel) in pixel[..components].iter_mut().enumerate() {
+                let (minimum, maximum_value) = decode_bounds(image, component, 255);
+                let raw = f32::from(*channel) / 255.0;
+                *channel = ((minimum + raw * (maximum_value - minimum)).clamp(0.0, 1.0) * 255.0)
+                    .round() as u8;
+            }
+        }
+    }
+    if let Some(ranges) = &image.mask_ranges {
+        if !matches!(image.filter, ImageFilter::Raw)
+            && image.smask.is_none()
+            && matches!(
+                image.color_space,
+                ImageColorSpace::Gray | ImageColorSpace::Rgb
+            )
+            && ranges.len() >= 2
+        {
+            let components = if image.color_space == ImageColorSpace::Gray {
+                1
+            } else {
+                3
+            };
+            for pixel in rgba.as_chunks_mut::<4>().0 {
+                let masked = pixel[..components]
+                    .iter()
+                    .enumerate()
+                    .all(|(component, channel)| {
+                        let value = i64::from(*channel);
+                        let low = ranges[component * 2].clamp(0, 255);
+                        let high = ranges[component * 2 + 1].clamp(0, 255);
+                        low <= value && value <= high
+                    });
+                if masked {
+                    pixel[3] = 0;
+                }
+            }
+        }
+    }
     if let Some(icc) = &image.icc {
         let (pixels, _) = rgba.as_chunks_mut::<4>();
         for pixel in pixels {
@@ -894,6 +948,48 @@ fn decode_jpx_image_rgba(image: &ImageData) -> Option<(u32, u32, Vec<u8>)> {
     Some((width, height, rgba))
 }
 
+/// `/Decode` bounds for one component; missing or short arrays fall back to
+/// the PDF defaults (0..1 for colour, 0..max for an index).
+fn decode_bounds(image: &ImageData, component: usize, maximum: u32) -> (f32, f32) {
+    if image.color_space == ImageColorSpace::Indexed {
+        if let Some(decode) = &image.decode {
+            if decode.len() >= 2 {
+                return (decode[0], decode[1]);
+            }
+        }
+        return (0.0, maximum as f32);
+    }
+    image
+        .decode
+        .as_ref()
+        .and_then(|decode| {
+            (decode.len() >= component * 2 + 2)
+                .then(|| (decode[component * 2], decode[component * 2 + 1]))
+        })
+        .unwrap_or((0.0, 1.0))
+}
+
+fn decoded_fraction(image: &ImageData, component: usize, sample: u32, maximum: u32) -> f32 {
+    let (minimum, maximum_value) = decode_bounds(image, component, maximum);
+    let raw = if maximum == 0 {
+        0.0
+    } else {
+        sample as f32 / maximum as f32
+    };
+    (minimum + raw * (maximum_value - minimum)).clamp(0.0, 1.0)
+}
+
+fn decoded_index(image: &ImageData, sample: u32, maximum: u32, palette_len: usize) -> usize {
+    let (minimum, maximum_value) = decode_bounds(image, 0, maximum);
+    let raw = if maximum == 0 {
+        0.0
+    } else {
+        sample as f32 / maximum as f32
+    };
+    let index = (minimum + raw * (maximum_value - minimum)).round();
+    (index.max(0.0) as usize).min(palette_len.saturating_sub(1))
+}
+
 fn decode_raw_image_rgba(image: &ImageData) -> Option<(u32, u32, Vec<u8>)> {
     let width = image.width as usize;
     let height = image.height as usize;
@@ -911,13 +1007,6 @@ fn decode_raw_image_rgba(image: &ImageData) -> Option<(u32, u32, Vec<u8>)> {
         return None;
     }
     let maximum = (1u32 << bits) - 1;
-    let to_byte = |value: u32| -> u8 {
-        match bits {
-            8 => value as u8,
-            16 => (value >> 8) as u8,
-            _ => ((value * 255 + maximum / 2) / maximum) as u8,
-        }
-    };
     let mut rgba = Vec::with_capacity(width * height * 4);
     for y in 0..height {
         let row_start = y * row_bytes * 8;
@@ -936,56 +1025,73 @@ fn decode_raw_image_rgba(image: &ImageData) -> Option<(u32, u32, Vec<u8>)> {
             let alpha_index = rgba.len() + 3;
             match image.color_space {
                 ImageColorSpace::Indexed => {
-                    let entry = image
-                        .palette
-                        .as_ref()
-                        .and_then(|palette| palette.get(samples[0] as usize))
+                    let palette = image.palette.as_deref();
+                    let palette_len = palette.map_or(1, Vec::len);
+                    let index = decoded_index(image, samples[0], maximum, palette_len);
+                    let entry = palette
+                        .and_then(|palette| palette.get(index))
                         .copied()
                         .unwrap_or([0, 0, 0]);
                     rgba.extend_from_slice(&[entry[0], entry[1], entry[2], 255]);
                 }
                 ImageColorSpace::Gray => {
-                    let gray = to_byte(samples[0]);
+                    let gray = (decoded_fraction(image, 0, samples[0], maximum) * 255.0)
+                        .round()
+                        .clamp(0.0, 255.0) as u8;
                     rgba.extend_from_slice(&[gray, gray, gray, 255]);
                 }
                 ImageColorSpace::Rgb => {
-                    rgba.extend_from_slice(&[
-                        to_byte(samples[0]),
-                        to_byte(samples[1]),
-                        to_byte(samples[2]),
-                        255,
-                    ]);
+                    let red = (decoded_fraction(image, 0, samples[0], maximum) * 255.0)
+                        .round()
+                        .clamp(0.0, 255.0) as u8;
+                    let green = (decoded_fraction(image, 1, samples[1], maximum) * 255.0)
+                        .round()
+                        .clamp(0.0, 255.0) as u8;
+                    let blue = (decoded_fraction(image, 2, samples[2], maximum) * 255.0)
+                        .round()
+                        .clamp(0.0, 255.0) as u8;
+                    rgba.extend_from_slice(&[red, green, blue, 255]);
                 }
                 ImageColorSpace::Cmyk => {
+                    let channel = |component: usize, sample: u32| {
+                        (decoded_fraction(image, component, sample, maximum) * 255.0)
+                            .round()
+                            .clamp(0.0, 255.0) as u8
+                    };
                     let rgb = crate::cmyk::to_rgb(
-                        to_byte(samples[0]),
-                        to_byte(samples[1]),
-                        to_byte(samples[2]),
-                        to_byte(samples[3]),
+                        channel(0, samples[0]),
+                        channel(1, samples[1]),
+                        channel(2, samples[2]),
+                        channel(3, samples[3]),
                     );
                     rgba.extend_from_slice(&[rgb[0], rgb[1], rgb[2], 255]);
                 }
             }
+            // /Mask compares raw samples (the index for Indexed), clamped to
+            // the bit depth, and is ignored when the image has its own
+            // /SMask (pdfium cpdf_dib.cpp:1244-1252; pdf.js image.js:697-716).
             if let Some(ranges) = &image.mask_ranges {
-                let values: Vec<i64> = match image.color_space {
-                    ImageColorSpace::Indexed => rgba[alpha_index - 3..alpha_index]
-                        .iter()
-                        .map(|value| i64::from(*value))
-                        .collect(),
-                    ImageColorSpace::Gray => vec![i64::from(samples[0])],
-                    ImageColorSpace::Rgb => {
-                        samples[..3].iter().map(|value| i64::from(*value)).collect()
+                if image.smask.is_none() {
+                    let values: Vec<i64> = match image.color_space {
+                        ImageColorSpace::Indexed => vec![i64::from(samples[0])],
+                        ImageColorSpace::Gray => vec![i64::from(samples[0])],
+                        ImageColorSpace::Rgb => {
+                            samples[..3].iter().map(|value| i64::from(*value)).collect()
+                        }
+                        ImageColorSpace::Cmyk => {
+                            samples[..4].iter().map(|value| i64::from(*value)).collect()
+                        }
+                    };
+                    let maximum = i64::from(maximum);
+                    let masked = values.len() * 2 <= ranges.len()
+                        && values.iter().enumerate().all(|(index, value)| {
+                            let low = ranges[index * 2].clamp(0, maximum);
+                            let high = ranges[index * 2 + 1].clamp(0, maximum);
+                            low <= *value && *value <= high
+                        });
+                    if masked {
+                        rgba[alpha_index] = 0;
                     }
-                    ImageColorSpace::Cmyk => {
-                        samples[..4].iter().map(|value| i64::from(*value)).collect()
-                    }
-                };
-                let masked = values.len() * 2 <= ranges.len()
-                    && values.iter().enumerate().all(|(index, value)| {
-                        ranges[index * 2] <= *value && *value <= ranges[index * 2 + 1]
-                    });
-                if masked {
-                    rgba[alpha_index] = 0;
                 }
             }
         }
@@ -1086,6 +1192,7 @@ mod tests {
             data: Arc::new(b"not a jpeg".to_vec()),
             palette: None,
             mask_ranges: None,
+            decode: None,
             smask: None,
             icc: None,
         };
@@ -1127,6 +1234,76 @@ mod tests {
     }
 
     #[test]
+    fn grayscale_decode_array_inverts() {
+        let image = ImageData {
+            width: 2,
+            height: 1,
+            bits_per_component: 1,
+            color_space: ImageColorSpace::Gray,
+            filter: ImageFilter::Raw,
+            data: Arc::new(vec![0b1000_0000]),
+            palette: None,
+            mask_ranges: None,
+            decode: Some(Arc::new(vec![1.0, 0.0])),
+            smask: None,
+            icc: None,
+        };
+        let (_, _, rgba) = decode_image_rgba(&image).expect("decodes");
+        assert_eq!(rgba, vec![0, 0, 0, 255, 255, 255, 255, 255]);
+    }
+
+    #[test]
+    fn indexed_colour_key_uses_the_raw_index() {
+        let image = ImageData {
+            width: 2,
+            height: 1,
+            bits_per_component: 8,
+            color_space: ImageColorSpace::Indexed,
+            filter: ImageFilter::Raw,
+            data: Arc::new(vec![0, 1]),
+            palette: Some(Arc::new(vec![[255, 0, 0], [0, 255, 0]])),
+            mask_ranges: Some(Arc::new(vec![0, 0])),
+            decode: None,
+            smask: None,
+            icc: None,
+        };
+        let (_, _, rgba) = decode_image_rgba(&image).expect("decodes");
+        assert_eq!(rgba, vec![255, 0, 0, 0, 0, 255, 0, 255]);
+    }
+
+    #[test]
+    fn image_smask_suppresses_the_colour_key_mask() {
+        let mask = ImageData {
+            width: 1,
+            height: 1,
+            bits_per_component: 8,
+            color_space: ImageColorSpace::Gray,
+            filter: ImageFilter::Raw,
+            data: Arc::new(vec![255]),
+            palette: None,
+            mask_ranges: None,
+            decode: None,
+            smask: None,
+            icc: None,
+        };
+        let image = ImageData {
+            width: 1,
+            height: 1,
+            bits_per_component: 8,
+            color_space: ImageColorSpace::Gray,
+            filter: ImageFilter::Raw,
+            data: Arc::new(vec![0]),
+            palette: None,
+            mask_ranges: Some(Arc::new(vec![0, 0])),
+            decode: None,
+            smask: Some(Arc::new(mask)),
+            icc: None,
+        };
+        let pixmap = decode_image(&image).expect("decodes");
+        assert_eq!(pixmap.data()[3], 255);
+    }
+
+    #[test]
     fn indexed_image_uses_palette_and_colour_key_mask() {
         let image = ImageData {
             width: 2,
@@ -1137,6 +1314,7 @@ mod tests {
             data: Arc::new(vec![0, 1]),
             palette: Some(Arc::new(vec![[0, 0, 0], [0, 255, 0]])),
             mask_ranges: Some(Arc::new(vec![0, 0, 0, 0, 0, 0])),
+            decode: None,
             smask: None,
             icc: None,
         };
@@ -1339,6 +1517,7 @@ mod tests {
                 data: Arc::new(data),
                 palette: None,
                 mask_ranges: None,
+                decode: None,
                 smask,
                 icc: None,
             }
