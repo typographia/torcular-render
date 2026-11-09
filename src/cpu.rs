@@ -286,6 +286,33 @@ fn device_bounds(bbox: Rect, transform: Transform) -> Option<(f32, f32, f32, f32
     Some((min_x, min_y, max_x - min_x, max_y - min_y))
 }
 
+/// Extra device pixels a marking op can paint outside its path bbox.
+/// Strokes extend by half the line width, and miter joins by up to the miter
+/// limit; culling with a fixed small margin would clip thick strokes when a
+/// tile edge runs near them.
+fn cull_margin(op: &DrawOp, transform: Transform) -> f32 {
+    match op {
+        DrawOp::Path {
+            stroke: Some(_),
+            width,
+            stroke_style,
+            ..
+        } => {
+            let scale = transform
+                .sx
+                .abs()
+                .max(transform.sy.abs())
+                .max(transform.kx.abs())
+                .max(transform.ky.abs());
+            let miter = stroke_style
+                .as_ref()
+                .map_or(10.0, |style| style.miter_limit.clamp(1.0, 20.0));
+            8.0 + width * scale * miter * 2.0
+        }
+        _ => 8.0,
+    }
+}
+
 fn draw_ops_culled(
     canvas: &mut tiny_skia::PixmapMut<'_>,
     ops: &[DrawOp],
@@ -331,7 +358,7 @@ fn draw_ops_culled(
                             break;
                         }
                     }
-                    bounds.is_none_or(|bounds| clip.intersects(bounds, 64.0))
+                    bounds.is_none_or(|bounds| clip.intersects(bounds, 8.0))
                 }
                 None => true,
             };
@@ -341,8 +368,9 @@ fn draw_ops_culled(
             index = end;
         } else {
             let visible = match clip {
-                Some(clip) => device_bounds(ops[index].bbox(), transform)
-                    .is_none_or(|bounds| clip.intersects(bounds, 64.0)),
+                Some(clip) => device_bounds(ops[index].bbox(), transform).is_none_or(|bounds| {
+                    clip.intersects(bounds, cull_margin(&ops[index], transform))
+                }),
                 None => true,
             };
             if visible {
