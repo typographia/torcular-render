@@ -1678,7 +1678,21 @@ struct ImageCache {
 
 /// Bounded decoded-image cache.  Tiling re-walks the display list once per
 /// tile, so without this a full-page photo would be decoded for every tile.
-const IMAGE_CACHE_BUDGET: usize = 64 * 1024 * 1024;
+/// Default decoded-image budget; JS can change it via
+/// `TorcularDocument.setCacheLimits({imageBytes})`.
+const IMAGE_CACHE_BUDGET_DEFAULT: usize = 64 * 1024 * 1024;
+
+thread_local! {
+    static IMAGE_CACHE_BUDGET_CELL: Cell<usize> = const { Cell::new(IMAGE_CACHE_BUDGET_DEFAULT) };
+}
+
+pub fn image_cache_budget() -> usize {
+    IMAGE_CACHE_BUDGET_CELL.with(Cell::get)
+}
+
+pub fn set_image_cache_budget(bytes: usize) {
+    IMAGE_CACHE_BUDGET_CELL.with(|cell| cell.set(bytes));
+}
 
 thread_local! {
     static IMAGE_CACHE: RefCell<ImageCache> = RefCell::new(ImageCache::default());
@@ -1804,10 +1818,10 @@ fn decode_image_cached(image: &ImageData) -> Option<Arc<Pixmap>> {
     // Very large images stay uncached: one of them would exceed the budget
     // and evict everything else.  Thumbnail renders skip the cache entirely
     // so a sidebar sweep cannot evict the page-render working set.
-    if bytes <= IMAGE_CACHE_BUDGET / 2 && !IMAGE_CACHE_SKIP.with(Cell::get) {
+    if bytes <= image_cache_budget() / 2 && !IMAGE_CACHE_SKIP.with(Cell::get) {
         IMAGE_CACHE.with(|cache| {
             let mut cache = cache.borrow_mut();
-            while cache.bytes.saturating_add(bytes) > IMAGE_CACHE_BUDGET {
+            while cache.bytes.saturating_add(bytes) > image_cache_budget() {
                 let Some(oldest) = cache.order.pop_front() else {
                     break;
                 };
