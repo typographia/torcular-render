@@ -483,10 +483,18 @@ fn draw_op(
                 let right = bbox.right as f32 / 1_000_000.0;
                 let top = bbox.top as f32 / 1_000_000.0;
                 let bottom = bbox.bottom as f32 / 1_000_000.0;
-                let x0 = (left - viewport.x) * viewport.scale;
-                let x1 = (right - viewport.x) * viewport.scale;
-                let y0 = (viewport.y + viewport.height - top) * viewport.scale;
-                let y1 = (viewport.y + viewport.height - bottom) * viewport.scale;
+                // Place through the current device transform, not the page
+                // viewport: tiling cells and other sub-canvases pass a
+                // translated transform while the viewport still describes
+                // the page.
+                let mut corner_a = tiny_skia::Point::from_xy(left, top);
+                let mut corner_b = tiny_skia::Point::from_xy(right, bottom);
+                transform.map_point(&mut corner_a);
+                transform.map_point(&mut corner_b);
+                let x0 = corner_a.x.min(corner_b.x);
+                let x1 = corner_a.x.max(corner_b.x);
+                let y0 = corner_a.y.min(corner_b.y);
+                let y1 = corner_a.y.max(corner_b.y);
                 // pdfium stretches images onto the outer integer device rect
                 // (Cfx_AggImageRenderer: GetUnitRect().GetOuterRect()) and
                 // resamples each axis independently: area-averaged when
@@ -746,10 +754,18 @@ fn draw_op(
                 let right = bbox.right as f32 / 1_000_000.0;
                 let top = bbox.top as f32 / 1_000_000.0;
                 let bottom = bbox.bottom as f32 / 1_000_000.0;
-                let x0 = (left - viewport.x) * viewport.scale;
-                let x1 = (right - viewport.x) * viewport.scale;
-                let y0 = (viewport.y + viewport.height - top) * viewport.scale;
-                let y1 = (viewport.y + viewport.height - bottom) * viewport.scale;
+                // Place through the current device transform, not the page
+                // viewport: tiling cells and other sub-canvases pass a
+                // translated transform while the viewport still describes
+                // the page.
+                let mut corner_a = tiny_skia::Point::from_xy(left, top);
+                let mut corner_b = tiny_skia::Point::from_xy(right, bottom);
+                transform.map_point(&mut corner_a);
+                transform.map_point(&mut corner_b);
+                let x0 = corner_a.x.min(corner_b.x);
+                let x1 = corner_a.x.max(corner_b.x);
+                let y0 = corner_a.y.min(corner_b.y);
+                let y1 = corner_a.y.max(corner_b.y);
                 let sx = (x1 - x0) / pixmap.width() as f32;
                 let sy = (y1 - y0) / pixmap.height() as f32;
                 let transform = if *flip_y {
@@ -3224,6 +3240,73 @@ mod tests {
         assert_eq!(pixel(12, 95), vec![255, 0, 0, 255]);
         assert_eq!(pixel(2, 85), vec![255, 0, 0, 255]);
         assert_eq!(pixel(7, 95), vec![255, 255, 255, 255]);
+    }
+
+    #[test]
+    fn an_image_cell_tiling_pattern_paints_its_image() {
+        let image = crate::ImageData {
+            width: 2,
+            height: 2,
+            bits_per_component: 8,
+            color_space: crate::ImageColorSpace::Rgb,
+            filter: crate::ImageFilter::Raw,
+            data: vec![255, 0, 0, 0, 255, 0, 0, 0, 255, 255, 255, 255].into(),
+            palette: None,
+            mask_ranges: None,
+            decode: None,
+            image_mask: false,
+            smask: None,
+            matte: None,
+            icc: None,
+            interpolate: false,
+        };
+        let cell = DisplayList {
+            ops: vec![DrawOp::Clip {
+                bbox: Rect::new(10_000_000, 423_000_000, 42_000_000, 455_000_000),
+                segments: Vec::new(),
+                even_odd: false,
+                stroke: None,
+                ops: vec![DrawOp::Image {
+                    bbox: Rect::new(10_000_000, 423_000_000, 42_000_000, 455_000_000),
+                    image: Arc::new(image),
+                    matrix: [32.0, 0.0, 0.0, 32.0, 10.0, 423.0],
+                    tint: None,
+                    alpha: 1.0,
+                    blend: crate::BlendMode::Normal,
+                }],
+            }],
+        };
+        let pattern = crate::TilingPatternData {
+            cell: Arc::new(cell),
+            matrix: [16.0, 0.0, 0.0, -16.0, 0.0, 475.0],
+            bbox: [0.625, 1.25, 2.625, 3.25],
+            x_step: 2.0,
+            y_step: 2.0,
+            colored: true,
+        };
+        let list = DisplayList {
+            ops: vec![DrawOp::TilingPattern {
+                bbox: Rect::new(10_000_000, 391_000_000, 74_000_000, 455_000_000),
+                pattern: Arc::new(pattern),
+                tint: None,
+                alpha: 1.0,
+                blend: crate::BlendMode::Normal,
+            }],
+        };
+        let viewport = Viewport {
+            x: 0.0,
+            y: 0.0,
+            width: 100.0,
+            height: 500.0,
+            scale: 1.0,
+            rotate: 0,
+        };
+        let pixmap = render(&list, &viewport).unwrap();
+        let pixel = |x: usize, y: usize| {
+            let offset = (y * pixmap.width() as usize + x) * 4;
+            pixmap.data()[offset..offset + 4].to_vec()
+        };
+        assert_eq!(pixel(20, 60), vec![255, 0, 0, 255]);
     }
 
     #[test]
