@@ -1014,28 +1014,49 @@ fn draw_op(
                     )
                 })
                 .collect::<Vec<_>>();
+
             let gradient = match &shading.kind {
-                ShadingKind::Axial { start, end } => LinearGradient::new(
-                    tiny_skia::Point::from_xy(start[0], start[1]),
-                    tiny_skia::Point::from_xy(end[0], end[1]),
-                    stops,
-                    SpreadMode::Pad,
-                    Transform::identity(),
-                ),
+                ShadingKind::Axial { start, end } => {
+                    // The gradient pipeline feeds DEVICE pixel coords through
+                    // points_to_unit_ts. The gradient start/end must be in the
+                    // same device space: apply the rendering transform to map
+                    // from display-list coords to device pixels.
+                    LinearGradient::new(
+                        tiny_skia::Point::from_xy(start[0], start[1]),
+                        tiny_skia::Point::from_xy(end[0], end[1]),
+                        stops,
+                        SpreadMode::Pad,
+                        Transform::identity(),
+                    )
+                }
                 ShadingKind::Radial {
                     start,
                     start_radius,
                     end,
                     end_radius,
-                } => RadialGradient::new(
-                    tiny_skia::Point::from_xy(start[0], start[1]),
-                    *start_radius,
-                    tiny_skia::Point::from_xy(end[0], end[1]),
-                    *end_radius,
-                    stops,
-                    SpreadMode::Pad,
-                    Transform::identity(),
-                ),
+                } => {
+                    let sx = start[0] as f32 / 1_000_000.0;
+                    let sy = start[1] as f32 / 1_000_000.0;
+                    let ex = end[0] as f32 / 1_000_000.0;
+                    let ey = end[1] as f32 / 1_000_000.0;
+                    let mut sp = tiny_skia::Point::from_xy(sx, sy);
+                    let mut ep = tiny_skia::Point::from_xy(ex, ey);
+                    transform.map_point(&mut sp);
+                    transform.map_point(&mut ep);
+                    let scale = ((transform.sx * transform.sx + transform.ky * transform.ky)
+                        .sqrt()
+                        + (transform.sy * transform.sy + transform.kx * transform.kx).sqrt())
+                        / 2.0;
+                    RadialGradient::new(
+                        sp,
+                        *start_radius / 1_000_000.0 * scale,
+                        ep,
+                        *end_radius / 1_000_000.0 * scale,
+                        stops,
+                        SpreadMode::Pad,
+                        Transform::identity(),
+                    )
+                }
                 ShadingKind::Sampled { .. } => None,
             };
             if let Some(gradient) = gradient {
