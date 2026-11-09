@@ -167,7 +167,19 @@ pub fn render_tile(
         full.tx - x as f32 + BLEED as f32,
         full.ty - y as f32 + BLEED as f32,
     );
-    draw_ops(&mut padded.as_mut(), &list.ops, transform, viewport, None)?;
+    draw_ops_culled(
+        &mut padded.as_mut(),
+        &list.ops,
+        transform,
+        viewport,
+        None,
+        Some(DeviceClip {
+            x: BLEED as f32,
+            y: BLEED as f32,
+            width: width as f32,
+            height: height as f32,
+        }),
+    )?;
 
     if BLEED == 0 {
         return Ok(padded);
@@ -213,6 +225,75 @@ fn draw_ops(
     viewport: &Viewport,
     mask: Option<&Mask>,
 ) -> Result<(), RenderError> {
+    draw_ops_culled(canvas, ops, transform, viewport, mask, None)
+}
+
+/// Device-space rectangle `(x, y, width, height)` used to skip operations
+/// that cannot touch a tile.
+#[derive(Clone, Copy)]
+struct DeviceClip {
+    x: f32,
+    y: f32,
+    width: f32,
+    height: f32,
+}
+
+impl DeviceClip {
+    fn intersects(&self, bbox: (f32, f32, f32, f32), margin: f32) -> bool {
+        bbox.0 < self.x + self.width + margin
+            && bbox.0 + bbox.2 > self.x - margin
+            && bbox.1 < self.y + self.height + margin
+            && bbox.1 + bbox.3 > self.y - margin
+    }
+}
+
+/// Device-space bounds of a display-list bbox, or `None` when the bbox is
+/// empty/degenerate (conservatively treated as visible).
+fn device_bounds(bbox: Rect, transform: Transform) -> Option<(f32, f32, f32, f32)> {
+    if bbox.width() <= 0 || bbox.height() <= 0 {
+        return None;
+    }
+    let points = [
+        (
+            bbox.left as f32 / 1_000_000.0,
+            bbox.bottom as f32 / 1_000_000.0,
+        ),
+        (
+            bbox.left as f32 / 1_000_000.0,
+            bbox.top as f32 / 1_000_000.0,
+        ),
+        (
+            bbox.right as f32 / 1_000_000.0,
+            bbox.bottom as f32 / 1_000_000.0,
+        ),
+        (
+            bbox.right as f32 / 1_000_000.0,
+            bbox.top as f32 / 1_000_000.0,
+        ),
+    ];
+    let mut min_x = f32::INFINITY;
+    let mut min_y = f32::INFINITY;
+    let mut max_x = f32::NEG_INFINITY;
+    let mut max_y = f32::NEG_INFINITY;
+    for (x, y) in points {
+        let mut point = tiny_skia::Point::from_xy(x, y);
+        transform.map_point(&mut point);
+        min_x = min_x.min(point.x);
+        min_y = min_y.min(point.y);
+        max_x = max_x.max(point.x);
+        max_y = max_y.max(point.y);
+    }
+    Some((min_x, min_y, max_x - min_x, max_y - min_y))
+}
+
+fn draw_ops_culled(
+    canvas: &mut tiny_skia::PixmapMut<'_>,
+    ops: &[DrawOp],
+    transform: Transform,
+    viewport: &Viewport,
+    mask: Option<&Mask>,
+    clip: Option<DeviceClip>,
+) -> Result<(), RenderError> {
     let mut index = 0;
     while index < ops.len() {
         let run = match &ops[index] {
@@ -231,10 +312,42 @@ fn draw_ops(
                     _ => break,
                 }
             }
-            draw_glyph_run(canvas, &ops[index..end], transform, viewport, mask)?;
+            let visible = match clip {
+                Some(clip) => {
+                    let mut bounds: Option<(f32, f32, f32, f32)> = None;
+                    for op in &ops[index..end] {
+                        if let Some(b) = device_bounds(op.bbox(), transform) {
+                            bounds = Some(match bounds {
+                                Some((x, y, w, h)) => (
+                                    x.min(b.0),
+                                    y.min(b.1),
+                                    (x + w).max(b.0 + b.2) - x.min(b.0),
+                                    (y + h).max(b.1 + b.3) - y.min(b.1),
+                                ),
+                                None => b,
+                            });
+                        } else {
+                            bounds = None;
+                            break;
+                        }
+                    }
+                    bounds.is_none_or(|bounds| clip.intersects(bounds, 64.0))
+                }
+                None => true,
+            };
+            if visible {
+                draw_glyph_run(canvas, &ops[index..end], transform, viewport, mask)?;
+            }
             index = end;
         } else {
-            draw_op(canvas, &ops[index], transform, viewport, mask)?;
+            let visible = match clip {
+                Some(clip) => device_bounds(ops[index].bbox(), transform)
+                    .is_none_or(|bounds| clip.intersects(bounds, 64.0)),
+                None => true,
+            };
+            if visible {
+                draw_op(canvas, &ops[index], transform, viewport, mask)?;
+            }
             index += 1;
         }
     }
