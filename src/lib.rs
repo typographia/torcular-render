@@ -13,8 +13,8 @@ pub mod cpu;
 pub mod icc;
 
 pub use cpu::{
-    clear_image_cache, image_cache_bytes, prune_image_cache, render, render_tile, write_png,
-    RenderError, Viewport,
+    clear_image_cache, image_cache_bytes, prune_image_cache, render, render_tile,
+    with_image_cache_disabled, write_png, RenderError, Viewport,
 };
 
 /// The colour space of an image XObject.

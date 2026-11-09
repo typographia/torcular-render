@@ -6,7 +6,7 @@
 //! slice.  The renderer says so in the CLI rather than pretending the boxes
 //! are glyphs.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::Path;
 use std::sync::Arc;
@@ -1682,6 +1682,22 @@ const IMAGE_CACHE_BUDGET: usize = 64 * 1024 * 1024;
 
 thread_local! {
     static IMAGE_CACHE: RefCell<ImageCache> = RefCell::new(ImageCache::default());
+    /// When set, decoded images are used but not stored in the cache.
+    /// Thumbnail rendering sets this so a sidebar sweep does not evict the
+    /// page-render working set with full-resolution pixmaps nobody needs.
+    static IMAGE_CACHE_SKIP: Cell<bool> = const { Cell::new(false) };
+}
+
+/// Runs `f` with the decoded-image cache in bypass mode: existing entries
+/// are still read (a recently rendered page's images are reused), but new
+/// decodes are not stored.
+pub fn with_image_cache_disabled<T>(f: impl FnOnce() -> T) -> T {
+    IMAGE_CACHE_SKIP.with(|flag| {
+        let previous = flag.replace(true);
+        let result = f();
+        flag.set(previous);
+        result
+    })
 }
 
 fn arc_addr<T>(value: Option<&Arc<T>>) -> usize {
@@ -1786,8 +1802,9 @@ fn decode_image_cached(image: &ImageData) -> Option<Arc<Pixmap>> {
     let bytes = pixmap.data().len();
     let data = Arc::downgrade(&image.data);
     // Very large images stay uncached: one of them would exceed the budget
-    // and evict everything else.
-    if bytes <= IMAGE_CACHE_BUDGET / 2 {
+    // and evict everything else.  Thumbnail renders skip the cache entirely
+    // so a sidebar sweep cannot evict the page-render working set.
+    if bytes <= IMAGE_CACHE_BUDGET / 2 && !IMAGE_CACHE_SKIP.with(Cell::get) {
         IMAGE_CACHE.with(|cache| {
             let mut cache = cache.borrow_mut();
             while cache.bytes.saturating_add(bytes) > IMAGE_CACHE_BUDGET {
@@ -2869,6 +2886,53 @@ mod tests {
         let viewport = Viewport::from_page_box(&page, 72.0);
         assert_eq!(viewport.pixel_width(), 1224);
         assert_eq!(viewport.pixel_height(), 1584);
+    }
+
+    #[test]
+    fn image_cache_bypass_skips_insert_but_keeps_read() {
+        let image = ImageData {
+            width: 2,
+            height: 1,
+            bits_per_component: 8,
+            color_space: ImageColorSpace::Rgb,
+            filter: ImageFilter::Raw,
+            data: Arc::new(vec![255, 0, 0, 0, 255, 0]),
+            palette: None,
+            mask_ranges: None,
+            decode: None,
+            image_mask: false,
+            smask: None,
+            matte: None,
+            icc: None,
+            interpolate: false,
+        };
+        // Normal decode populates the cache.
+        let cached = decode_image_cached(&image).expect("decodes");
+        let before = image_cache_bytes();
+        assert!(before > 0);
+
+        // A bypass decode of the same image still reads from the cache.
+        let hit = with_image_cache_disabled(|| decode_image_cached(&image).expect("read"));
+        assert!(Arc::ptr_eq(&cached, &hit));
+        assert_eq!(image_cache_bytes(), before, "bypass read grew the cache");
+
+        // A bypass decode of a different image does not insert.
+        let other = ImageData {
+            data: Arc::new(vec![0, 0, 255, 0, 0, 255]),
+            ..image.clone()
+        };
+        with_image_cache_disabled(|| {
+            decode_image_cached(&other).expect("decodes but not cached");
+        });
+        assert_eq!(image_cache_bytes(), before, "bypass insert grew the cache");
+
+        // The next normal decode inserts again.
+        let third = ImageData {
+            data: Arc::new(vec![0, 0, 255, 255, 0, 0]),
+            ..image.clone()
+        };
+        decode_image_cached(&third).expect("decodes and caches");
+        assert!(image_cache_bytes() > before, "normal decode did not insert");
     }
 
     #[test]
