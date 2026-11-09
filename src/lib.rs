@@ -13,7 +13,8 @@ pub mod cpu;
 pub mod icc;
 
 pub use cpu::{
-    clear_image_cache, prune_image_cache, render, render_tile, write_png, RenderError, Viewport,
+    clear_image_cache, image_cache_bytes, prune_image_cache, render, render_tile, write_png,
+    RenderError, Viewport,
 };
 
 /// The colour space of an image XObject.
@@ -395,6 +396,115 @@ impl DisplayList {
     pub fn is_empty(&self) -> bool {
         self.ops.is_empty()
     }
+
+    /// Approximate heap bytes retained by this list: the op array plus image
+    /// samples, palettes, nested pattern/group/mask lists and segment arrays.
+    /// Shared images are counted once.  A viewer uses it as a cache budget,
+    /// so overestimating slightly is safer than undercounting.
+    pub fn estimated_bytes(&self) -> usize {
+        let mut seen = std::collections::HashSet::new();
+        std::mem::size_of::<Self>() + self.estimated_op_bytes(&mut seen)
+    }
+
+    fn estimated_op_bytes(&self, seen: &mut std::collections::HashSet<usize>) -> usize {
+        Self::ops_estimated_bytes(&self.ops, self.ops.capacity(), seen)
+    }
+
+    fn ops_estimated_bytes(
+        ops: &[DrawOp],
+        capacity: usize,
+        seen: &mut std::collections::HashSet<usize>,
+    ) -> usize {
+        let mut bytes = capacity * std::mem::size_of::<DrawOp>();
+        for op in ops {
+            match op {
+                DrawOp::Path {
+                    segments,
+                    stroke_style,
+                    ..
+                } => {
+                    bytes += segments.capacity() * std::mem::size_of::<PathSegment>();
+                    if let Some(style) = stroke_style {
+                        bytes += std::mem::size_of::<StrokeStyle>()
+                            + style.dash.capacity() * std::mem::size_of::<f32>();
+                    }
+                }
+                DrawOp::GlyphRun { font, text, .. } => {
+                    bytes += font.capacity() + text.capacity();
+                }
+                DrawOp::Image { image, .. } => {
+                    bytes += image_estimated_bytes(image, seen);
+                }
+                DrawOp::TilingPattern { pattern, .. } => {
+                    bytes += std::mem::size_of::<TilingPatternData>()
+                        + pattern.cell.estimated_op_bytes(seen);
+                }
+                DrawOp::Shading { shading, .. } => {
+                    bytes += std::mem::size_of::<ShadingData>()
+                        + shading.stops.capacity() * std::mem::size_of::<(f32, [f32; 4])>();
+                }
+                DrawOp::Group { ops, .. } => {
+                    bytes += Self::ops_estimated_bytes(ops, ops.capacity(), seen);
+                }
+                DrawOp::SoftMask {
+                    mask,
+                    transfer,
+                    ops,
+                    ..
+                } => {
+                    bytes += mask.estimated_op_bytes(seen);
+                    if let Some(transfer) = transfer {
+                        bytes += std::mem::size_of_val(&**transfer);
+                    }
+                    bytes += Self::ops_estimated_bytes(ops, ops.capacity(), seen);
+                }
+                DrawOp::StencilMask { mask, ops, .. } => {
+                    bytes += image_estimated_bytes(mask, seen);
+                    bytes += Self::ops_estimated_bytes(ops, ops.capacity(), seen);
+                }
+                DrawOp::Clip {
+                    segments,
+                    stroke,
+                    ops,
+                    ..
+                } => {
+                    bytes += segments.capacity() * std::mem::size_of::<PathSegment>();
+                    if let Some(stroke) = stroke {
+                        bytes += std::mem::size_of::<ClipStroke>();
+                        if let Some(style) = &stroke.style {
+                            bytes += style.dash.capacity() * std::mem::size_of::<f32>();
+                        }
+                    }
+                    bytes += Self::ops_estimated_bytes(ops, ops.capacity(), seen);
+                }
+            }
+        }
+        bytes
+    }
+}
+
+fn image_estimated_bytes(image: &ImageData, seen: &mut std::collections::HashSet<usize>) -> usize {
+    let key = Arc::as_ptr(&image.data) as *const () as usize;
+    if !seen.insert(key) {
+        return 0;
+    }
+    let mut bytes = std::mem::size_of::<ImageData>() + image.data.capacity();
+    if let Some(palette) = &image.palette {
+        bytes += palette.capacity() * std::mem::size_of::<[u8; 3]>();
+    }
+    if let Some(ranges) = &image.mask_ranges {
+        bytes += ranges.capacity() * std::mem::size_of::<i64>();
+    }
+    if let Some(decode) = &image.decode {
+        bytes += decode.capacity() * std::mem::size_of::<f32>();
+    }
+    if let Some(smask) = &image.smask {
+        bytes += image_estimated_bytes(smask, seen);
+    }
+    if let Some(matte) = &image.matte {
+        bytes += matte.capacity() * std::mem::size_of::<f32>();
+    }
+    bytes
 }
 
 /// The only interface a raster backend needs to implement.
@@ -447,5 +557,39 @@ mod tests {
             blend: BlendMode::Normal,
         });
         assert_eq!(list.ops.len(), 2);
+    }
+
+    #[test]
+    fn display_bytes_count_a_shared_image_once() {
+        let image = Arc::new(ImageData {
+            width: 1000,
+            height: 250,
+            bits_per_component: 8,
+            color_space: ImageColorSpace::Rgb,
+            filter: ImageFilter::Raw,
+            data: Arc::new(vec![0u8; 1_000_000]),
+            palette: None,
+            mask_ranges: None,
+            decode: None,
+            image_mask: false,
+            smask: None,
+            matte: None,
+            icc: None,
+            interpolate: false,
+        });
+        let mut list = DisplayList::default();
+        for _ in 0..2 {
+            list.push(DrawOp::Image {
+                bbox: Rect::ZERO,
+                image: image.clone(),
+                matrix: [0.0, 1.0, -1.0, 0.0, 0.0, 0.0],
+                tint: None,
+                alpha: 1.0,
+                blend: BlendMode::Normal,
+            });
+        }
+        let bytes = list.estimated_bytes();
+        assert!(bytes >= 1_000_000);
+        assert!(bytes < 1_500_000, "{bytes}");
     }
 }

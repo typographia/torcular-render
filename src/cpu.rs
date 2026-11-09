@@ -1746,6 +1746,11 @@ pub fn prune_image_cache() {
     });
 }
 
+/// Bytes currently held by the decoded-image cache.
+pub fn image_cache_bytes() -> usize {
+    IMAGE_CACHE.with(|cache| cache.borrow().bytes)
+}
+
 /// Drops every decoded image.  Used when a document is closed.
 pub fn clear_image_cache() {
     IMAGE_CACHE.with(|cache| {
