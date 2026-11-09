@@ -1017,13 +1017,16 @@ fn draw_op(
 
             let gradient = match &shading.kind {
                 ShadingKind::Axial { start, end } => {
-                    // The gradient pipeline feeds DEVICE pixel coords through
-                    // points_to_unit_ts. The gradient start/end must be in the
-                    // same device space: apply the rendering transform to map
-                    // from display-list coords to device pixels.
+                    // Gradient coords are in micro-points (display list unit);
+                    // convert to points for tiny_skia (same as rect_path does
+                    // for the fill path via `points()`).
+                    let sx = start[0] / 1_000_000.0;
+                    let sy = start[1] / 1_000_000.0;
+                    let ex = end[0] / 1_000_000.0;
+                    let ey = end[1] / 1_000_000.0;
                     LinearGradient::new(
-                        tiny_skia::Point::from_xy(start[0], start[1]),
-                        tiny_skia::Point::from_xy(end[0], end[1]),
+                        tiny_skia::Point::from_xy(sx, sy),
+                        tiny_skia::Point::from_xy(ex, ey),
                         stops,
                         SpreadMode::Pad,
                         Transform::identity(),
@@ -3750,8 +3753,8 @@ mod tests {
                 bbox: Rect::new(0, 0, 100_000_000, 100_000_000),
                 shading: Arc::new(crate::ShadingData {
                     kind: crate::ShadingKind::Axial {
-                        start: [0.0, 50.0],
-                        end: [100.0, 50.0],
+                        start: [0.0, 50_000_000.0],
+                        end: [100_000_000.0, 50_000_000.0],
                     },
                     stops: vec![(0.0, [1.0, 0.0, 0.0, 1.0]), (1.0, [0.0, 0.0, 1.0, 1.0])],
                     extend: [true, true],
