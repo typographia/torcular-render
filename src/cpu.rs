@@ -6,7 +6,10 @@
 //! slice.  The renderer says so in the CLI rather than pretending the boxes
 //! are glyphs.
 
+use std::cell::RefCell;
+use std::collections::{HashMap, VecDeque};
 use std::path::Path;
+use std::sync::Arc;
 
 use tiny_skia::{
     Color, FillRule, GradientStop, IntSize, LineCap, LineJoin, LinearGradient, Mask, Paint,
@@ -471,7 +474,22 @@ fn draw_op(
             alpha,
             blend,
         } => {
-            if let Some(mut pixmap) = decode_image(image) {
+            if let Some(base) = decode_image_cached(image) {
+                let tinted = tint.as_ref().map(|tint| {
+                    let mut pixmap = (*base).clone();
+                    let red = (tint[0].clamp(0.0, 1.0) * 255.0).round() as u8;
+                    let green = (tint[1].clamp(0.0, 1.0) * 255.0).round() as u8;
+                    let blue = (tint[2].clamp(0.0, 1.0) * 255.0).round() as u8;
+                    let tint_alpha = tint[3].clamp(0.0, 1.0);
+                    for pixel in pixmap.data_mut().as_chunks_mut::<4>().0 {
+                        pixel[0] = red;
+                        pixel[1] = green;
+                        pixel[2] = blue;
+                        pixel[3] = (f32::from(pixel[3]) * tint_alpha).round() as u8;
+                    }
+                    pixmap
+                });
+                let pixmap: &Pixmap = tinted.as_ref().unwrap_or_else(|| base.as_ref());
                 // pdfium forces the Darken blend for DeviceCMYK images so K
                 // coverage darkens (cpdf_imagerenderer.cpp:177-184).  The
                 // override only applies on the direct path: an image with
@@ -489,20 +507,11 @@ fn draw_op(
                 } else {
                     *blend
                 };
-                let mut opacity = alpha.clamp(0.0, 1.0);
-                if let Some(tint) = tint {
-                    let red = (tint[0].clamp(0.0, 1.0) * 255.0).round() as u8;
-                    let green = (tint[1].clamp(0.0, 1.0) * 255.0).round() as u8;
-                    let blue = (tint[2].clamp(0.0, 1.0) * 255.0).round() as u8;
-                    let tint_alpha = tint[3].clamp(0.0, 1.0);
-                    for pixel in pixmap.data_mut().as_chunks_mut::<4>().0 {
-                        pixel[0] = red;
-                        pixel[1] = green;
-                        pixel[2] = blue;
-                        pixel[3] = (f32::from(pixel[3]) * tint_alpha).round() as u8;
-                    }
-                    opacity = 1.0;
-                }
+                let opacity = if tint.is_some() {
+                    1.0
+                } else {
+                    alpha.clamp(0.0, 1.0)
+                };
                 let a = matrix[0];
                 let b = matrix[1];
                 let c = matrix[2];
@@ -1118,7 +1127,7 @@ fn draw_op(
             // cpdf_imagerenderer.cpp:330-390 DrawPatternImage; pdf.js
             // canvas.js:4080-4120 fills the mask canvas with the pattern
             // using source-in).
-            let Some(stencil_pixmap) = decode_image(stencil) else {
+            let Some(stencil_pixmap) = decode_image_cached(stencil) else {
                 return Ok(());
             };
             let mut pattern =
@@ -1144,7 +1153,7 @@ fn draw_op(
                 mask_canvas.draw_pixmap(
                     0,
                     0,
-                    stencil_pixmap.as_ref(),
+                    stencil_pixmap.as_ref().as_ref(),
                     &PixmapPaint {
                         // A stencil is a one-bit mask: pdfium magnifies it
                         // by nearest sampling, so its edges stay hard.
@@ -1487,6 +1496,147 @@ fn blend_mode(mode: crate::BlendMode) -> tiny_skia::BlendMode {
         B::Color => T::Color,
         B::Luminosity => T::Luminosity,
     }
+}
+
+/// Identity of one decoded image.  The pointers are stable while the
+/// display list (and therefore the `ImageData` Arcs) is alive; a cached
+/// page reuses the same Arcs across every tile render.
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+struct ImageCacheKey {
+    data: usize,
+    data_len: usize,
+    width: u32,
+    height: u32,
+    filter: u8,
+    globals: usize,
+    bits: u8,
+    color_space: u8,
+    palette: usize,
+    masks: usize,
+    decode: usize,
+    smask: usize,
+    matte: usize,
+    icc: usize,
+}
+
+struct ImageCacheEntry {
+    pixmap: Arc<Pixmap>,
+    /// The source buffer the key's pointer refers to.  Addresses are reused
+    /// after a document is dropped, so a hit is only valid while this weak
+    /// reference still upgrades; otherwise a new image at the same address
+    /// would receive the old pixels.
+    data: std::sync::Weak<Vec<u8>>,
+}
+
+#[derive(Default)]
+struct ImageCache {
+    entries: HashMap<ImageCacheKey, ImageCacheEntry>,
+    order: VecDeque<ImageCacheKey>,
+    bytes: usize,
+}
+
+/// Bounded decoded-image cache.  Tiling re-walks the display list once per
+/// tile, so without this a full-page photo would be decoded for every tile.
+const IMAGE_CACHE_BUDGET: usize = 64 * 1024 * 1024;
+
+thread_local! {
+    static IMAGE_CACHE: RefCell<ImageCache> = RefCell::new(ImageCache::default());
+}
+
+fn arc_addr<T>(value: Option<&Arc<T>>) -> usize {
+    value.map_or(0, |value| Arc::as_ptr(value) as *const () as usize)
+}
+
+fn image_cache_key(image: &ImageData) -> ImageCacheKey {
+    let (filter, globals) = match &image.filter {
+        ImageFilter::Raw => (0u8, 0usize),
+        ImageFilter::Dct => (1, 0),
+        ImageFilter::Jbig2 { globals } => (
+            2,
+            globals
+                .as_ref()
+                .map_or(0, |value| Arc::as_ptr(value) as *const u8 as usize),
+        ),
+        ImageFilter::Jpx => (3, 0),
+    };
+    ImageCacheKey {
+        data: Arc::as_ptr(&image.data) as *const u8 as usize,
+        data_len: image.data.len(),
+        width: image.width,
+        height: image.height,
+        filter,
+        globals,
+        bits: image.bits_per_component,
+        color_space: image.color_space as u8,
+        palette: image
+            .palette
+            .as_ref()
+            .map_or(0, |value| Arc::as_ptr(value) as *const u8 as usize),
+        masks: image
+            .mask_ranges
+            .as_ref()
+            .map_or(0, |value| Arc::as_ptr(value) as *const u8 as usize),
+        decode: arc_addr(image.decode.as_ref()),
+        smask: arc_addr(image.smask.as_ref()),
+        matte: arc_addr(image.matte.as_ref()),
+        icc: arc_addr(image.icc.as_ref()),
+    }
+}
+
+fn decode_image_cached(image: &ImageData) -> Option<Arc<Pixmap>> {
+    let key = image_cache_key(image);
+    let hit = IMAGE_CACHE.with(|cache| {
+        let mut cache = cache.borrow_mut();
+        let hit = cache.entries.get(&key).and_then(|entry| {
+            // The address in `key` may have been recycled by a different
+            // document; only a still-live source buffer makes the hit valid.
+            entry.data.upgrade().map(|_| entry.pixmap.clone())
+        });
+        if hit.is_some() {
+            cache.order.retain(|entry| *entry != key);
+            cache.order.push_back(key);
+        } else if cache.entries.remove(&key).is_some() {
+            // Stale entry: drop it so it cannot grow the budget forever.
+            cache.order.retain(|entry| *entry != key);
+        }
+        hit
+    });
+    if hit.is_some() {
+        return hit;
+    }
+    let pixmap = Arc::new(decode_image(image)?);
+    let bytes = pixmap.data().len();
+    let data = Arc::downgrade(&image.data);
+    // Very large images stay uncached: one of them would exceed the budget
+    // and evict everything else.
+    if bytes <= IMAGE_CACHE_BUDGET / 2 {
+        IMAGE_CACHE.with(|cache| {
+            let mut cache = cache.borrow_mut();
+            while cache.bytes.saturating_add(bytes) > IMAGE_CACHE_BUDGET {
+                let Some(oldest) = cache.order.pop_front() else {
+                    break;
+                };
+                if let Some(old) = cache.entries.remove(&oldest) {
+                    cache.bytes = cache.bytes.saturating_sub(old.pixmap.data().len());
+                }
+            }
+            if cache
+                .entries
+                .insert(
+                    key,
+                    ImageCacheEntry {
+                        pixmap: pixmap.clone(),
+                        data,
+                    },
+                )
+                .is_none()
+            {
+                cache.bytes += bytes;
+                cache.order.push_back(key);
+            }
+        });
+    }
+    Some(pixmap)
 }
 
 fn decode_image(image: &ImageData) -> Option<Pixmap> {
@@ -2541,6 +2691,35 @@ mod tests {
         let viewport = Viewport::from_page_box(&page, 72.0);
         assert_eq!(viewport.pixel_width(), 1224);
         assert_eq!(viewport.pixel_height(), 1584);
+    }
+
+    #[test]
+    fn decoded_images_are_cached_between_draws() {
+        let image = ImageData {
+            width: 2,
+            height: 1,
+            bits_per_component: 8,
+            color_space: ImageColorSpace::Rgb,
+            filter: ImageFilter::Raw,
+            data: Arc::new(vec![255, 0, 0, 0, 255, 0]),
+            palette: None,
+            mask_ranges: None,
+            decode: None,
+            image_mask: false,
+            smask: None,
+            matte: None,
+            icc: None,
+            interpolate: false,
+        };
+        let first = decode_image_cached(&image).expect("decodes");
+        let second = decode_image_cached(&image).expect("cached");
+        assert!(Arc::ptr_eq(&first, &second));
+
+        // A different data buffer is a different image, not a cache hit.
+        let mut other = image.clone();
+        other.data = Arc::new(other.data.as_ref().clone());
+        let third = decode_image_cached(&other).expect("decodes");
+        assert!(!Arc::ptr_eq(&first, &third));
     }
 
     #[test]
