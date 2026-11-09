@@ -361,9 +361,13 @@ fn draw_op(
         } => {
             // Glyph-origin snapping is applied by `draw_glyph_run` before a
             // run reaches this arm.
-            let path = build_path(segments).ok_or_else(|| RenderError {
-                message: "empty or invalid path".to_string(),
-            })?;
+            // A painting operator after only a `m` (or a path whose points
+            // collapse) has no geometry: PDF 32000-1 8.5.3.1 leaves nothing
+            // to paint, and pdfium skips the path rather than failing the
+            // page (cpdf_renderstatus.cpp DrawPath no-ops on an empty path).
+            let Some(path) = build_path(segments) else {
+                return Ok(());
+            };
             if let Some(color) = fill {
                 let mut paint = Paint::default();
                 paint.set_color(color_from(*color));
@@ -2228,7 +2232,7 @@ fn color_from(rgba: [f32; 4]) -> Color {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::PathSegment;
+    use crate::{PathSegment, StrokeStyle};
     use std::sync::Arc;
     use torcular_layout::{Point, Rect};
 
@@ -2282,6 +2286,101 @@ mod tests {
         let pixmap = render(&list, &viewport).unwrap();
         // The page starts white; a failed decode adds no grey placeholder.
         assert!(pixmap
+            .data()
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .all(|pixel| *pixel == [255, 255, 255, 255]));
+    }
+
+    /// A path holding only a moveto has no geometry. PDF 32000-1 8.5.3.1
+    /// paints nothing and pdfium skips the op; the page still renders.
+    #[test]
+    fn a_moveto_only_path_paints_nothing() {
+        let list = DisplayList {
+            ops: vec![DrawOp::Path {
+                segments: vec![PathSegment::MoveTo(Point::new(10_000_000, 10_000_000))],
+                bbox: Rect::new(10_000_000, 10_000_000, 10_000_000, 10_000_000),
+                fill: Some([0.0, 0.0, 0.0, 1.0]),
+                stroke: Some([0.0, 0.0, 0.0, 1.0]),
+                width: 1.0,
+                stroke_style: None,
+                even_odd: false,
+                glyph: None,
+                blend: crate::BlendMode::Normal,
+            }],
+        };
+        let viewport = Viewport {
+            x: 0.0,
+            y: 0.0,
+            width: 100.0,
+            height: 100.0,
+            scale: 1.0,
+            rotate: 0,
+        };
+        let pixmap = render(&list, &viewport).unwrap();
+        assert!(pixmap
+            .data()
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .all(|pixel| *pixel == [255, 255, 255, 255]));
+    }
+
+    /// pdfium turns a path that moves to a point and immediately closes it
+    /// into a zero-length closed segment for round line caps, which paints a
+    /// dot (cpdf_streamcontentparser.cpp, AddPathObjectFromPoints). Butt and
+    /// square caps leave it unpainted.
+    #[test]
+    fn a_closed_move_with_round_cap_paints_a_dot() {
+        let path_op = |cap| DrawOp::Path {
+            segments: vec![
+                PathSegment::MoveTo(Point::new(50_000_000, 50_000_000)),
+                PathSegment::Close,
+            ],
+            bbox: Rect::new(50_000_000, 50_000_000, 50_000_000, 50_000_000),
+            fill: None,
+            stroke: Some([0.0, 0.0, 0.0, 1.0]),
+            width: 4.0,
+            stroke_style: Some(Arc::new(StrokeStyle {
+                cap,
+                ..StrokeStyle::default()
+            })),
+            even_odd: false,
+            glyph: None,
+            blend: crate::BlendMode::Normal,
+        };
+        let viewport = Viewport {
+            x: 0.0,
+            y: 0.0,
+            width: 100.0,
+            height: 100.0,
+            scale: 1.0,
+            rotate: 0,
+        };
+        let dot = render(
+            &DisplayList {
+                ops: vec![path_op(crate::StrokeCap::Round)],
+            },
+            &viewport,
+        )
+        .unwrap();
+        assert!(
+            dot.data()
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .any(|pixel| *pixel != [255, 255, 255, 255]),
+            "round cap should paint the degenerate closed path"
+        );
+        let butt = render(
+            &DisplayList {
+                ops: vec![path_op(crate::StrokeCap::Butt)],
+            },
+            &viewport,
+        )
+        .unwrap();
+        assert!(butt
             .data()
             .as_chunks::<4>()
             .0
