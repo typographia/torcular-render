@@ -7,7 +7,7 @@
 //! are glyphs.
 
 use std::cell::RefCell;
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::Path;
 use std::sync::Arc;
 
@@ -1722,6 +1722,38 @@ fn image_cache_key(image: &ImageData) -> ImageCacheKey {
         matte: arc_addr(image.matte.as_ref()),
         icc: arc_addr(image.icc.as_ref()),
     }
+}
+
+/// Drops decoded images whose display list was released.  `decode_image_cached`
+/// already ignores a dead weak key, but the pixels otherwise stay until the
+/// budget evicts them; a viewer releasing pages wants that memory back.
+pub fn prune_image_cache() {
+    IMAGE_CACHE.with(|cache| {
+        let mut cache = cache.borrow_mut();
+        let dead: Vec<ImageCacheKey> = cache
+            .entries
+            .iter()
+            .filter(|(_, entry)| entry.data.strong_count() == 0)
+            .map(|(key, _)| *key)
+            .collect();
+        for key in dead {
+            if let Some(entry) = cache.entries.remove(&key) {
+                cache.bytes = cache.bytes.saturating_sub(entry.pixmap.data().len());
+            }
+        }
+        let live: HashSet<ImageCacheKey> = cache.entries.keys().copied().collect();
+        cache.order.retain(|key| live.contains(key));
+    });
+}
+
+/// Drops every decoded image.  Used when a document is closed.
+pub fn clear_image_cache() {
+    IMAGE_CACHE.with(|cache| {
+        let mut cache = cache.borrow_mut();
+        cache.entries.clear();
+        cache.order.clear();
+        cache.bytes = 0;
+    });
 }
 
 fn decode_image_cached(image: &ImageData) -> Option<Arc<Pixmap>> {
