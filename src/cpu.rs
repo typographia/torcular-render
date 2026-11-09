@@ -3746,6 +3746,116 @@ mod tests {
         assert!(pdfium_stretch(pixmap.as_ref(), 3, 2, false).is_none());
     }
 
+    /// Verifies that a gradient with a non-identity fill transform (Y-flip)
+    /// still produces correct colours — matching pdfium's rendering where
+    /// the gradient axis direction accounts for the flip.
+    /// 2048-stop gradient with Y-flip: same as above but with many stops,
+    /// exercising the general Gradient stage (not EvenlySpaced2StopGradient).
+    #[test]
+    fn many_stop_gradient_with_y_flip_produces_correct_colours() {
+        let n = 2048;
+        let stops: Vec<(f32, [f32; 4])> = (0..n)
+            .map(|i| {
+                let t = i as f32 / (n - 1) as f32;
+                // Simple red→blue interpolation
+                let r = 1.0 - t;
+                let b = t;
+                (t, [r, 0.0, b, 1.0])
+            })
+            .collect();
+        let list = DisplayList {
+            ops: vec![DrawOp::Shading {
+                bbox: Rect::new(0, 0, 500_000_000, 500_000_000),
+                shading: Arc::new(crate::ShadingData {
+                    kind: crate::ShadingKind::Axial {
+                        start: [50_000_000.0, 50_000_000.0],
+                        end: [450_000_000.0, 465_000_000.0],
+                    },
+                    stops,
+                    extend: [true, true],
+                    background: None,
+                    bbox: None,
+                }),
+                flip_y: false,
+                alpha: 1.0,
+                blend: crate::BlendMode::Normal,
+            }],
+        };
+        let viewport = Viewport {
+            x: 0.0,
+            y: 0.0,
+            width: 500.0,
+            height: 500.0,
+            scale: 1.0,
+            rotate: 0,
+        };
+        let pixmap = render(&list, &viewport).unwrap();
+        let row = 250;
+        let offset_at = |x: usize| (row * pixmap.width() as usize + x) * 4;
+        // At x=55 (near gradient start): should be red-dominant
+        let r_start = pixmap.data()[offset_at(55)];
+        let b_start = pixmap.data()[offset_at(55) + 2];
+        // At x=445 (near gradient end): should be blue-dominant
+        let r_end = pixmap.data()[offset_at(445)];
+        let b_end = pixmap.data()[offset_at(445) + 2];
+        println!(
+            "2048 stops: at x=55 r={} b={}; at x=445 r={} b={}",
+            r_start, b_start, r_end, b_end
+        );
+        assert!(r_start > b_start, "start should be red-dominant");
+        assert!(b_end > r_end, "end should be blue-dominant");
+    }
+
+    #[test]
+    fn gradient_with_y_flip_transform_produces_correct_colours() {
+        // Gradient from (50, 50) to (450, 465) in µpt (PDF user space, Y-up)
+        let list = DisplayList {
+            ops: vec![DrawOp::Shading {
+                bbox: Rect::new(0, 0, 500_000_000, 500_000_000),
+                shading: Arc::new(crate::ShadingData {
+                    kind: crate::ShadingKind::Axial {
+                        start: [50_000_000.0, 50_000_000.0],
+                        end: [450_000_000.0, 465_000_000.0],
+                    },
+                    stops: vec![(0.0, [1.0, 0.0, 0.0, 1.0]), (1.0, [0.0, 0.0, 1.0, 1.0])],
+                    extend: [true, true],
+                    background: None,
+                    bbox: None,
+                }),
+                flip_y: false,
+                alpha: 1.0,
+                blend: crate::BlendMode::Normal,
+            }],
+        };
+        // Viewport transform includes the Y-flip: maps µpt to device pixels (Y-down)
+        let viewport = Viewport {
+            x: 0.0,
+            y: 0.0,
+            width: 500.0,
+            height: 500.0,
+            scale: 1.0,
+            rotate: 0,
+        };
+        let pixmap = render(&list, &viewport).unwrap();
+        // Sample a horizontal line at y=250 (centre of the page)
+        // At x=50 (gradient start), the colour should be red
+        // At x=450 (gradient end), the colour should be blue
+        let row = 250;
+        let offset_at = |x: usize| (row * pixmap.width() as usize + x) * 4;
+        let r_start = pixmap.data()[offset_at(55)];
+        let b_start = pixmap.data()[offset_at(55) + 2];
+        let r_end = pixmap.data()[offset_at(445)];
+        let b_end = pixmap.data()[offset_at(445) + 2];
+        println!(
+            "at x=55: r={} b={}; at x=445: r={} b={}",
+            r_start, b_start, r_end, b_end
+        );
+        // At the start of the gradient (x≈50), red dominates
+        assert!(r_start > b_start, "start should be red-dominant");
+        // At the end of the gradient (x≈450), blue dominates
+        assert!(b_end > r_end, "end should be blue-dominant");
+    }
+
     #[test]
     fn an_axial_shading_interpolates_across_the_page() {
         let list = DisplayList {
