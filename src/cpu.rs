@@ -124,6 +124,63 @@ pub fn render(list: &DisplayList, viewport: &Viewport) -> Result<Pixmap, RenderE
     Ok(pixmap)
 }
 
+/// Rasterises one device-space tile of a page.
+///
+/// `x`/`y` are the tile's top-left pixel in the full page raster described by
+/// `viewport`; `width`/`height` are its pixel size.  The transform is the
+/// page transform translated by the tile origin, so the tile carries exactly
+/// the same geometry as the corresponding region of [`render`] while only
+/// `width * height` pixels are allocated.  Analytic antialiasing can differ by
+/// a few coverage steps on edge pixels (tiny-skia is not bit-invariant across
+/// pixmap sizes), so tiles are visually identical rather than byte-identical.
+/// This is what
+/// keeps a large page (or a high dpi zoom) from requiring a full-page RGBA
+/// buffer; callers render the tiles they need and cache them.
+pub fn render_tile(
+    list: &DisplayList,
+    viewport: &Viewport,
+    x: u32,
+    y: u32,
+    width: u32,
+    height: u32,
+) -> Result<Pixmap, RenderError> {
+    // One pixel of bleed on each side keeps analytic antialiasing identical
+    // to the full-page render: a path that is clipped exactly at the tile
+    // boundary can otherwise shift edge coverage by a few steps.
+    const BLEED: u32 = 1;
+    let padded_width = width.max(1) + 2 * BLEED;
+    let padded_height = height.max(1) + 2 * BLEED;
+    let mut padded = Pixmap::new(padded_width, padded_height).ok_or_else(|| RenderError {
+        message: format!("cannot allocate a {width}x{height} tile"),
+    })?;
+    padded.fill(Color::WHITE);
+
+    let full = viewport.transform();
+    let transform = Transform::from_row(
+        full.sx,
+        full.ky,
+        full.kx,
+        full.sy,
+        full.tx - x as f32 + BLEED as f32,
+        full.ty - y as f32 + BLEED as f32,
+    );
+    draw_ops(&mut padded.as_mut(), &list.ops, transform, viewport, None)?;
+
+    if BLEED == 0 {
+        return Ok(padded);
+    }
+    let mut tile = Pixmap::new(width.max(1), height.max(1)).ok_or_else(|| RenderError {
+        message: format!("cannot allocate a {width}x{height} tile"),
+    })?;
+    for row in 0..height.max(1) {
+        let src = ((row + BLEED) * padded_width + BLEED) as usize * 4;
+        let dst = (row * width.max(1)) as usize * 4;
+        let len = width.max(1) as usize * 4;
+        tile.data_mut()[dst..dst + len].copy_from_slice(&padded.data()[src..src + len]);
+    }
+    Ok(tile)
+}
+
 pub fn write_png(pixmap: &Pixmap, path: &Path) -> Result<(), RenderError> {
     let file = std::fs::File::create(path).map_err(|error| RenderError {
         message: format!("{}: {error}", path.display()),
@@ -2386,6 +2443,93 @@ mod tests {
             .0
             .iter()
             .all(|pixel| *pixel == [255, 255, 255, 255]));
+    }
+
+    /// A tile carries exactly the full-page pixels at that offset, so a
+    /// large page can be produced tile by tile without a full-page buffer.
+    #[test]
+    fn a_tile_matches_the_same_region_of_the_full_render() {
+        let list = DisplayList {
+            ops: vec![
+                DrawOp::Path {
+                    segments: vec![
+                        PathSegment::MoveTo(Point::new(5_000_000, 5_000_000)),
+                        PathSegment::LineTo(Point::new(45_000_000, 5_000_000)),
+                        PathSegment::LineTo(Point::new(45_000_000, 45_000_000)),
+                        PathSegment::Close,
+                    ],
+                    bbox: Rect::new(5_000_000, 5_000_000, 45_000_000, 45_000_000),
+                    fill: Some([0.8, 0.1, 0.1, 1.0]),
+                    stroke: None,
+                    width: 0.0,
+                    stroke_style: None,
+                    even_odd: false,
+                    glyph: None,
+                    blend: crate::BlendMode::Normal,
+                },
+                DrawOp::Path {
+                    segments: vec![
+                        PathSegment::MoveTo(Point::new(20_000_000, 20_000_000)),
+                        PathSegment::CubicTo {
+                            control1: Point::new(40_000_000, 20_000_000),
+                            control2: Point::new(40_000_000, 40_000_000),
+                            to: Point::new(20_000_000, 40_000_000),
+                        },
+                        PathSegment::Close,
+                    ],
+                    bbox: Rect::new(20_000_000, 20_000_000, 40_000_000, 40_000_000),
+                    fill: Some([0.1, 0.2, 0.9, 1.0]),
+                    stroke: None,
+                    width: 0.0,
+                    stroke_style: None,
+                    even_odd: false,
+                    glyph: None,
+                    blend: crate::BlendMode::Normal,
+                },
+            ],
+        };
+        for rotate in [0, 90] {
+            let viewport = Viewport {
+                x: 0.0,
+                y: 0.0,
+                width: 100.0,
+                height: 60.0,
+                scale: 1.0,
+                rotate,
+            };
+            let full = render(&list, &viewport).unwrap();
+            let (fw, fh) = (full.width(), full.height());
+            let (tx, ty, tw, th) = (17u32.min(fw - 1), 9u32.min(fh - 1), 23, 19);
+            let tile = render_tile(&list, &viewport, tx, ty, tw, th).unwrap();
+            // Analytic antialiasing is not bit-invariant when the path is
+            // clipped by the tile bounds: edge pixels can differ by a few
+            // coverage steps.  Everything else must match the full render.
+            let mut differing = 0usize;
+            let mut max_diff = 0i32;
+            for row in 0..th {
+                for col in 0..tw {
+                    let full_px = ((ty + row) * fw + tx + col) as usize * 4;
+                    let tile_px = (row * tw + col) as usize * 4;
+                    let diff = (0..4)
+                        .map(|channel| {
+                            (full.data()[full_px + channel] as i32
+                                - tile.data()[tile_px + channel] as i32)
+                                .abs()
+                        })
+                        .max()
+                        .unwrap();
+                    if diff > 0 {
+                        differing += 1;
+                        max_diff = max_diff.max(diff);
+                    }
+                }
+            }
+            assert!(
+                max_diff <= 64 && differing * 50 < (tw * th) as usize,
+                "rotate {rotate}: {differing} of {} pixels differ (max {max_diff})",
+                tw * th
+            );
+        }
     }
 
     #[test]

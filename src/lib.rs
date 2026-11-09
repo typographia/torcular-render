@@ -12,7 +12,7 @@ pub mod cmyk;
 pub mod cpu;
 pub mod icc;
 
-pub use cpu::{render, write_png, RenderError, Viewport};
+pub use cpu::{render, render_tile, write_png, RenderError, Viewport};
 
 /// The colour space of an image XObject.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
