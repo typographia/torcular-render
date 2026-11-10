@@ -10,6 +10,7 @@ use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::Path;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use tiny_skia::{
     Color, FillRule, GradientStop, IntSize, LineCap, LineJoin, LinearGradient, Mask, Paint,
@@ -112,6 +113,84 @@ impl std::fmt::Display for RenderError {
 }
 
 impl std::error::Error for RenderError {}
+
+impl RenderError {
+    pub fn cancelled() -> Self {
+        Self {
+            message: "render cancelled".to_string(),
+        }
+    }
+
+    pub fn is_cancelled(&self) -> bool {
+        self.message == "render cancelled"
+    }
+}
+
+/// A shared cancellation flag.  Renders check it between display-list
+/// operations and abort with [`RenderError::cancelled`] once it is set.
+#[derive(Clone, Default)]
+pub struct CancelHandle(Arc<AtomicBool>);
+
+impl CancelHandle {
+    pub fn new() -> Self {
+        Self(Arc::new(AtomicBool::new(false)))
+    }
+
+    pub fn cancel(&self) {
+        self.0.store(true, Ordering::Relaxed);
+    }
+
+    pub fn is_cancelled(&self) -> bool {
+        self.0.load(Ordering::Relaxed)
+    }
+}
+
+thread_local! {
+    /// The active render's cancel handle.  A TLS slot threads the flag
+    /// through every recursive `draw_ops` entry point (transparency
+    /// groups, soft masks, patterns) without changing their signatures.
+    static ACTIVE_CANCEL: RefCell<Option<CancelHandle>> = const { RefCell::new(None) };
+    /// Wall-clock deadline for the active render.  Unlike the flag this
+    /// works on a single thread: a browser worker can bound a pathological
+    /// page without any cross-thread signalling.
+    static RENDER_DEADLINE: Cell<Option<std::time::Instant>> = const { Cell::new(None) };
+}
+
+/// Runs `f` with a wall-clock deadline: past it, every render in scope
+/// aborts with [`RenderError::cancelled`].
+pub fn with_render_deadline<T>(deadline: Option<std::time::Instant>, f: impl FnOnce() -> T) -> T {
+    RENDER_DEADLINE.with(|slot| {
+        let previous = slot.replace(deadline);
+        let result = f();
+        slot.set(previous);
+        result
+    })
+}
+
+/// Installs `handle` for the duration of `f`; nested renders keep the
+/// innermost handle.  Returns the render's result unchanged on success.
+pub fn with_cancel_handle<T>(
+    handle: CancelHandle,
+    f: impl FnOnce() -> T,
+) -> T {
+    ACTIVE_CANCEL.with(|slot| {
+        let previous = slot.borrow_mut().replace(handle);
+        let result = f();
+        *slot.borrow_mut() = previous;
+        result
+    })
+}
+
+fn render_cancelled() -> bool {
+    if ACTIVE_CANCEL.with(|slot| {
+        slot.borrow()
+            .as_ref()
+            .is_some_and(CancelHandle::is_cancelled)
+    }) {
+        return true;
+    }
+    RENDER_DEADLINE.with(Cell::get).is_some_and(|deadline| std::time::Instant::now() >= deadline)
+}
 
 pub fn render(list: &DisplayList, viewport: &Viewport) -> Result<Pixmap, RenderError> {
     let width = viewport.pixel_width();
@@ -323,6 +402,12 @@ fn draw_ops_culled(
 ) -> Result<(), RenderError> {
     let mut index = 0;
     while index < ops.len() {
+        // One relaxed load per display-list operation is negligible next to
+        // the draw itself and bounds a runaway render (a huge image, a
+        // pathological path) to one operation of latency.
+        if render_cancelled() {
+            return Err(RenderError::cancelled());
+        }
         let run = match &ops[index] {
             DrawOp::Path {
                 glyph: Some(glyph), ..
@@ -2676,6 +2761,50 @@ mod tests {
     use std::sync::Arc;
     use torcular_layout::{Point, Rect};
 
+    #[test]
+    fn cancel_aborts_render_and_leaves_normal_path_intact() {
+        use crate::{DisplayList, DrawOp};
+        // Many independent one-point fill paths: the op loop runs long
+        // enough for the per-op cancellation check to fire early, and no
+        // single op is expensive.
+        let mut ops = Vec::new();
+        for index in 0..4096i64 {
+            ops.push(DrawOp::Path {
+                segments: vec![
+                    PathSegment::MoveTo(Point::new(index, 0)),
+                    PathSegment::LineTo(Point::new(index + 1, 1)),
+                    PathSegment::LineTo(Point::new(index, 2)),
+                ],
+                bbox: Rect::new(index, 0, index + 1, 2),
+                fill: Some([0.0, 0.0, 0.0, 1.0]),
+                stroke: None,
+                glyph: None,
+                stroke_style: None,
+                blend: crate::BlendMode::Normal,
+                even_odd: false,
+                width: 0.0,
+            });
+        }
+        let list = DisplayList { ops };
+        let viewport = Viewport {
+            x: 0.0,
+            y: 0.0,
+            width: 8192.0,
+            height: 2.0,
+            scale: 1.0,
+            rotate: 0,
+        };
+        // Uncancelled: the render completes.
+        let complete = render(&list, &viewport).expect("complete render");
+        assert_eq!(complete.width(), 8192);
+
+        // Cancelled up front: the render aborts with the cancellation
+        // error instead of painting anything.
+        let handle = CancelHandle::new();
+        handle.cancel();
+        let aborted = with_cancel_handle(handle, || render(&list, &viewport));
+        assert!(matches!(aborted, Err(err) if err.is_cancelled()));
+    }
     #[test]
     fn rotated_viewport_swaps_pixel_dimensions() {
         let page = PageBox {
