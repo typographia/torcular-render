@@ -15,7 +15,7 @@ pub mod icc;
 pub use cpu::{
     clear_image_cache, image_cache_budget, image_cache_bytes, prune_image_cache, render,
     render_tile, set_image_cache_budget, with_cancel_handle, with_image_cache_disabled,
-    with_render_deadline, write_png, CancelHandle, RenderError,
+    with_image_decode_cap, with_render_deadline, write_png, CancelHandle, RenderError,
     Viewport,
 };
 

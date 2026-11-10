@@ -1809,6 +1809,65 @@ thread_local! {
     /// Thumbnail rendering sets this so a sidebar sweep does not evict the
     /// page-render working set with full-resolution pixmaps nobody needs.
     static IMAGE_CACHE_SKIP: Cell<bool> = const { Cell::new(false) };
+    /// When set, decoded images whose largest dimension exceeds the cap are
+    /// box-downsampled to it right after decoding.  Thumbnail rendering
+    /// sets this: a 4000x3000 photograph decodes to 48 MB only to be drawn
+    /// into a 100-pixel sidebar tile otherwise.
+    static IMAGE_DECODE_CAP: Cell<Option<u32>> = const { Cell::new(None) };
+}
+
+/// Runs `f` with a decoded-image dimension cap (largest dimension, in
+/// pixels).  Applies only to decodes inside `f`; the page-render paths
+/// never set it, so their pixels are unchanged.
+pub fn with_image_decode_cap<T>(max_dimension: Option<u32>, f: impl FnOnce() -> T) -> T {
+    IMAGE_DECODE_CAP.with(|slot| {
+        let previous = slot.replace(max_dimension);
+        let result = f();
+        slot.set(previous);
+        result
+    })
+}
+
+fn image_decode_cap() -> Option<u32> {
+    IMAGE_DECODE_CAP.with(Cell::get)
+}
+
+/// Box-downsamples `pixmap` so its largest dimension is `cap`, preserving
+/// the aspect ratio.  The data is premultiplied, so averaging the channels
+/// linearly is the correct blend.
+fn downsample_pixmap(pixmap: &Pixmap, cap: u32) -> Option<Pixmap> {
+    let (width, height) = (pixmap.width(), pixmap.height());
+    let scale = width.max(height) as f64 / f64::from(cap);
+    let target_w = ((f64::from(width) / scale).round() as u32).clamp(1, width);
+    let target_h = ((f64::from(height) / scale).round() as u32).clamp(1, height);
+    let source = pixmap.data();
+    let source_w = width as usize;
+    let mut out = Vec::with_capacity(target_w as usize * target_h as usize * 4);
+    for ty in 0..target_h as usize {
+        let y0 = ty as u64 * height as u64 / target_h as u64;
+        let y1 = ((ty as u64 + 1) * height as u64 / target_h as u64).max(y0 + 1);
+        for tx in 0..target_w as usize {
+            let x0 = tx as u64 * width as u64 / target_w as u64;
+            let x1 = ((tx as u64 + 1) * width as u64 / target_w as u64).max(x0 + 1);
+            let mut sums = [0u64; 4];
+            for y in y0..y1 {
+                let row = y as usize * source_w * 4;
+                for x in x0..x1 {
+                    let base = row + x as usize * 4;
+                    sums[0] += u64::from(source[base]);
+                    sums[1] += u64::from(source[base + 1]);
+                    sums[2] += u64::from(source[base + 2]);
+                    sums[3] += u64::from(source[base + 3]);
+                }
+            }
+            let count = ((y1 - y0) * (x1 - x0)) as u64;
+            out.push((sums[0] / count) as u8);
+            out.push((sums[1] / count) as u8);
+            out.push((sums[2] / count) as u8);
+            out.push((sums[3] / count) as u8);
+        }
+    }
+    Pixmap::from_vec(out, IntSize::from_wh(target_w, target_h)?)
 }
 
 /// Runs `f` with the decoded-image cache in bypass mode: existing entries
@@ -1901,6 +1960,12 @@ pub fn clear_image_cache() {
 }
 
 fn decode_image_cached(image: &ImageData) -> Option<Arc<Pixmap>> {
+    // A capped decode is smaller than the cached full-resolution pixmap;
+    // never read the full version (wrong size for the thumbnail) and never
+    // store the small one over the full-res entry.
+    if image_decode_cap().is_some() {
+        return decode_image(image).map(Arc::new);
+    }
     let key = image_cache_key(image);
     let hit = IMAGE_CACHE.with(|cache| {
         let mut cache = cache.borrow_mut();
@@ -2003,7 +2068,16 @@ fn decode_image(image: &ImageData) -> Option<Pixmap> {
         }
     }
     let size = IntSize::from_wh(width, height)?;
-    Pixmap::from_vec(rgba, size)
+    let pixmap = Pixmap::from_vec(rgba, size)?;
+    // The cap applies after /SMask and /Matte compositing so every
+    // component is downsampled consistently, and only when set: page
+    // renders never set it, so their pixels are identical.
+    if let Some(cap) = image_decode_cap() {
+        if width.max(height) > cap {
+            return downsample_pixmap(&pixmap, cap);
+        }
+    }
+    Some(pixmap)
 }
 
 fn decode_image_rgba(image: &ImageData) -> Option<(u32, u32, Vec<u8>)> {
@@ -4630,4 +4704,49 @@ mod tests {
         let clamped = decode_image(&image(200, Some(Arc::new(vec![0.5, 0.5, 0.5])))).unwrap();
         assert_eq!(clamped.data()[0], 128);
     }
+    #[test]
+    fn decode_cap_downsamples_large_images_only() {
+        use super::{decode_image, downsample_pixmap, ImageData};
+        // A 64x64 raw gray image: each 8x8 block is a flat shade, so the
+        // 8x8 downsample must reproduce the block shades exactly.
+        let mut data = vec![128u8; 64 * 64];
+        for (block_y, row) in data.chunks_mut(64).enumerate() {
+            for (block_x, byte) in row.iter_mut().enumerate() {
+                *byte = ((block_y * 8 + block_x / 8) * 7 % 255) as u8;
+            }
+        }
+        let image = ImageData {
+            data: Arc::new(data),
+            width: 64,
+            height: 64,
+            filter: crate::ImageFilter::Raw,
+            bits_per_component: 8,
+            color_space: crate::ImageColorSpace::Gray,
+            palette: None,
+            mask_ranges: None,
+            decode: None,
+            smask: None,
+            image_mask: false,
+            matte: None,
+            icc: None,
+            interpolate: false,
+        };
+        let capped = super::with_image_decode_cap(Some(8), || decode_image(&image))
+            .expect("capped decode");
+        assert_eq!((capped.width(), capped.height()), (8, 8));
+        // Uncapped: the full 64x64 decode.
+        let full = super::with_image_decode_cap(None, || decode_image(&image))
+            .expect("full decode");
+        assert_eq!((full.width(), full.height()), (64, 64));
+        // The invariant that matters: a capped decode is the downsample of
+        // the full decode (the cap sits after all compositing, so the two
+        // paths see identical source pixels).
+        let from_full = downsample_pixmap(&full, 8).expect("downsample");
+        assert_eq!(capped.data(), from_full.data());
+        assert_ne!(capped.data(), full.data());
+        // Direct downsampling keeps the size cap.
+        let small = downsample_pixmap(&full, 16).expect("downsample");
+        assert_eq!((small.width(), small.height()), (16, 16));
+    }
+
 }
