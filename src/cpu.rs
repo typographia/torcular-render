@@ -2031,12 +2031,21 @@ fn decode_image_cached(image: &ImageData) -> Option<Arc<Pixmap>> {
 /// drawn page shows white where the image would be.
 pub const IMAGE_DECODE_BUDGET_BYTES: u64 = 256 * 1024 * 1024;
 
+/// Pixel-area cap: 16.7M pixels (8K x 8K).  Bounds the decoder's internal
+/// peak to roughly a third of the byte budget even for 16-bit CMYK.
+pub const IMAGE_DECODE_MAX_PIXELS: u64 = 16_777_216;
+
 fn decode_image(image: &ImageData) -> Option<Pixmap> {
     // The budget check runs before any allocation, from the declared
     // dimensions alone: w*h*4 with u64 math (the corrupt-dims corpus has
     // inputs declaring near-u32 sizes that would overflow u32 math).
+    // Byte budget on DECLARED RGBA size AND a pixel-area cap: decoder
+    // internals allocate 2-3x the RGBA size (16-bit CMYK decodes to 8
+    // bytes/pixel before conversion), so a declared-256MB image can peak
+    // past 500MB inside the decoder.
     let bytes = u64::from(image.width) * u64::from(image.height) * 4;
-    if bytes > IMAGE_DECODE_BUDGET_BYTES {
+    let pixels = u64::from(image.width) * u64::from(image.height);
+    if bytes > IMAGE_DECODE_BUDGET_BYTES || pixels > IMAGE_DECODE_MAX_PIXELS {
         return None;
     }
     let (width, height, mut rgba) = decode_image_rgba(image)?;
@@ -4790,6 +4799,16 @@ mod tests {
         assert!(super::decode_image(&image).is_none());
         // Same via the capped path: the budget dominates the downsample.
         assert!(super::with_image_decode_cap(Some(8), || decode_image(&image)).is_none());
+
+        // Pixel-area cap: 4096x4096 = 16.7M px (67MB RGBA passes the byte
+        // check) must still be rejected before allocation.
+        let image = ImageData {
+            width: 4096,
+            height: 4096,
+            data: Arc::new(vec![0u8; 16]),
+            ..image
+        };
+        assert!(super::decode_image(&image).is_none());
     }
 
 }
