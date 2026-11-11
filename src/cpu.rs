@@ -329,7 +329,13 @@ impl DeviceClip {
 /// Device-space bounds of a display-list bbox, or `None` when the bbox is
 /// empty/degenerate (conservatively treated as visible).
 fn device_bounds(bbox: Rect, transform: Transform) -> Option<(f32, f32, f32, f32)> {
-    if bbox.width() <= 0 || bbox.height() <= 0 {
+    // Adversarial content can push a corner past i64 range
+    // (right - left overflows the subtraction itself, fuzzer
+    // crash-1203c1a3); saturate first, then the f32 conversion bounds
+    // the rest.
+    let width = bbox.right.saturating_sub(bbox.left);
+    let height = bbox.top.saturating_sub(bbox.bottom);
+    if width <= 0 || height <= 0 {
         return None;
     }
     let points = [
