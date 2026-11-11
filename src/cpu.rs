@@ -2789,7 +2789,32 @@ fn mark_corner(point: Point, corners: &[(i64, i64); 4], seen: &mut [bool; 4]) ->
     false
 }
 
+/// The largest coordinate handed to the rasteriser, in points.  A fuzzed
+/// transform can paint a path whose coordinates are astronomically large;
+/// such coordinates saturate the scan converter's fixed-point conversion
+/// (tiny_skia edge builder, `fdot6_safe`) and break its invariants, and
+/// nothing beyond +-1e6 points can land on a tile anyway — the visible
+/// result of dropping the segment is a no-op, matching pdfium's skip of
+/// degenerate geometry.
+const MAX_RASTER_COORD: f32 = 1.0e6;
+
+fn raster_safe(point: Point) -> bool {
+    let (x, y) = points(point);
+    x.is_finite() && y.is_finite() && x.abs() < MAX_RASTER_COORD && y.abs() < MAX_RASTER_COORD
+}
+
 fn build_path(segments: &[PathSegment]) -> Option<tiny_skia::Path> {
+    if !segments.iter().all(|segment| match segment {
+        PathSegment::MoveTo(point) | PathSegment::LineTo(point) => raster_safe(*point),
+        PathSegment::CubicTo {
+            control1,
+            control2,
+            to,
+        } => raster_safe(*control1) && raster_safe(*control2) && raster_safe(*to),
+        PathSegment::Close => true,
+    }) {
+        return None;
+    }
     let mut builder = PathBuilder::new();
     let mut any = false;
     for segment in segments {
