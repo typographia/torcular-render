@@ -2022,7 +2022,23 @@ fn decode_image_cached(image: &ImageData) -> Option<Arc<Pixmap>> {
     Some(pixmap)
 }
 
+/// Hard per-image decode budget in RGBA bytes.  A single embedded image
+/// larger than this is skipped instead of decoded: a 10000x10000 photo
+/// embedded in a letter-size page decodes to a 400 MB transient that
+/// spikes the reader's RSS past any sane bound (the fuzz campaign's
+/// load/render OOM findings, 2026-11-11).  pdfium draws such images when
+/// the host allocator allows; the bounded-memory reader skips them — the
+/// drawn page shows white where the image would be.
+pub const IMAGE_DECODE_BUDGET_BYTES: u64 = 256 * 1024 * 1024;
+
 fn decode_image(image: &ImageData) -> Option<Pixmap> {
+    // The budget check runs before any allocation, from the declared
+    // dimensions alone: w*h*4 with u64 math (the corrupt-dims corpus has
+    // inputs declaring near-u32 sizes that would overflow u32 math).
+    let bytes = u64::from(image.width) * u64::from(image.height) * 4;
+    if bytes > IMAGE_DECODE_BUDGET_BYTES {
+        return None;
+    }
     let (width, height, mut rgba) = decode_image_rgba(image)?;
     if let Some(smask) = &image.smask {
         let (mask_width, mask_height, mask) = decode_image_rgba(smask)?;
@@ -4747,6 +4763,33 @@ mod tests {
         // Direct downsampling keeps the size cap.
         let small = downsample_pixmap(&full, 16).expect("downsample");
         assert_eq!((small.width(), small.height()), (16, 16));
+    }
+
+    #[test]
+    fn decode_budget_rejects_huge_declared_images_before_allocation() {
+        use super::{decode_image, ImageData};
+        // Declared 20000x20000 (1.6 GB RGBA) with a tiny data buffer: the
+        // budget check must reject on dimensions alone, before the decoder
+        // touches the (nonsense) data.
+        let image = ImageData {
+            data: Arc::new(vec![0u8; 16]),
+            width: 20000,
+            height: 20000,
+            filter: crate::ImageFilter::Raw,
+            bits_per_component: 8,
+            color_space: crate::ImageColorSpace::Gray,
+            palette: None,
+            mask_ranges: None,
+            decode: None,
+            smask: None,
+            image_mask: false,
+            matte: None,
+            icc: None,
+            interpolate: false,
+        };
+        assert!(super::decode_image(&image).is_none());
+        // Same via the capped path: the budget dominates the downsample.
+        assert!(super::with_image_decode_cap(Some(8), || decode_image(&image)).is_none());
     }
 
 }
