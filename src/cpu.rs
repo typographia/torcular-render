@@ -1246,8 +1246,10 @@ fn draw_op(
                     &mut row_pixels[row as usize * stride..(row as usize + 1) * stride];
                 for col in 0..width {
                     let px = min_x + col as i32;
-                    // pdfium samples the pixel's corner, not its centre.
-                    let mut point = tiny_skia::Point::from_xy(px as f32, py as f32);
+                    // pdfium samples the pixel's CENTRE: CPDF_DeviceBuffer's
+                    // matrix carries the half-pixel translation, so the
+                    // inverse maps (col+0.5, row+0.5) back to user space.
+                    let mut point = tiny_skia::Point::from_xy(px as f32 + 0.5, py as f32 + 0.5);
                     inverse.map_point(&mut point);
                     let ux = f64::from(point.x);
                     let uy = f64::from(point.y);
@@ -2224,9 +2226,12 @@ fn decode_image_cached(image: &ImageData) -> Option<Arc<Pixmap>> {
 /// drawn page shows white where the image would be.
 pub const IMAGE_DECODE_BUDGET_BYTES: u64 = 256 * 1024 * 1024;
 
-/// Pixel-area cap: 16.7M pixels (8K x 8K).  Bounds the decoder's internal
-/// peak to roughly a third of the byte budget even for 16-bit CMYK.
-pub const IMAGE_DECODE_MAX_PIXELS: u64 = 16_777_216;
+/// Pixel-area cap: 32M pixels (8K x 8K x 4).  jpeg-decoder has no scaled
+/// IDCT, so pdfium-style huge images (bug_1646's 25MP CMYK photo) must be
+/// decoded whole: 32M pixels peaks at the byte budget (128MB RGBA plus the
+/// decoder's own CMYK32 buffer) instead of being dropped.  Larger inputs
+/// still fail into the empty-paint path rather than risk the reader cap.
+pub const IMAGE_DECODE_MAX_PIXELS: u64 = 33_554_432;
 
 fn decode_image(image: &ImageData) -> Option<Pixmap> {
     // The budget check runs before any allocation, from the declared
