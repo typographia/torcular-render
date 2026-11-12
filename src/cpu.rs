@@ -650,6 +650,7 @@ fn draw_op(
             stroke_style,
             even_odd,
             blend,
+            glyph,
             ..
         } => {
             // Glyph-origin snapping is applied by `draw_glyph_run` before a
