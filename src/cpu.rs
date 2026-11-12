@@ -259,6 +259,7 @@ pub fn render_tile(
             width: width as f32,
             height: height as f32,
         }),
+        true,
     )?;
 
     if BLEED == 0 {
@@ -305,7 +306,19 @@ fn draw_ops(
     viewport: &Viewport,
     mask: Option<&Mask>,
 ) -> Result<(), RenderError> {
-    draw_ops_culled(canvas, ops, transform, viewport, mask, None)
+    draw_ops_culled(canvas, ops, transform, viewport, mask, None, true)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_ops_sub_canvas(
+    canvas: &mut tiny_skia::PixmapMut<'_>,
+    ops: &[DrawOp],
+    transform: Transform,
+    viewport: &Viewport,
+    mask: Option<&Mask>,
+    clip: Option<DeviceClip>,
+) -> Result<(), RenderError> {
+    draw_ops_culled(canvas, ops, transform, viewport, mask, clip, false)
 }
 
 /// Device-space rectangle `(x, y, width, height)` used to skip operations
@@ -406,6 +419,12 @@ fn draw_ops_culled(
     viewport: &Viewport,
     mask: Option<&Mask>,
     clip: Option<DeviceClip>,
+    // True for the page's own canvas: pdfium's shading device chain ends in
+    // TWO copies of the device transform there (mtObj2Device and the
+    // CPDF_DeviceBuffer matrix, cpdf_rendershading.cpp:1062), and only the
+    // page render mirrors that.  Sub-canvases (tiling cells, groups, masks)
+    // empirically match pdfium with the single transform.
+    root: bool,
 ) -> Result<(), RenderError> {
     let mut index = 0;
     while index < ops.len() {
@@ -455,7 +474,7 @@ fn draw_ops_culled(
                 None => true,
             };
             if visible {
-                draw_glyph_run(canvas, &ops[index..end], transform, viewport, mask)?;
+                draw_glyph_run(canvas, &ops[index..end], transform, viewport, mask, clip, root)?;
             }
             index = end;
         } else {
@@ -466,7 +485,7 @@ fn draw_ops_culled(
                 None => true,
             };
             if visible {
-                draw_op(canvas, &ops[index], transform, viewport, mask)?;
+                draw_op(canvas, &ops[index], transform, viewport, mask, clip, root)?;
             }
             index += 1;
         }
@@ -551,6 +570,8 @@ fn draw_glyph_run(
     transform: Transform,
     viewport: &Viewport,
     mask: Option<&Mask>,
+    clip: Option<DeviceClip>,
+    root: bool,
 ) -> Result<(), RenderError> {
     // Fill and stroke ops of one glyph share the origin/advance; collect the
     // distinct glyphs in run order for the advance correction.
@@ -574,7 +595,7 @@ fn draw_glyph_run(
             DrawOp::Path { glyph, .. } => glyph.as_ref(),
             _ => None,
         }) else {
-            draw_op(canvas, op, transform, viewport, mask)?;
+            draw_op(canvas, op, transform, viewport, mask, clip, root)?;
             continue;
         };
         let index = glyphs
@@ -585,7 +606,7 @@ fn draw_glyph_run(
             .unwrap_or(0);
         let (device_dx, device_dy) = shifts[index];
         if device_dx.abs() < 1e-4 && device_dy.abs() < 1e-4 {
-            draw_op(canvas, op, transform, viewport, mask)?;
+            draw_op(canvas, op, transform, viewport, mask, clip, root)?;
             continue;
         }
         let (page_dx, page_dy) = page_delta(transform, device_dx, device_dy);
@@ -593,7 +614,7 @@ fn draw_glyph_run(
         if let DrawOp::Path { segments, .. } = &mut shifted {
             translate_segments(segments, page_dx, page_dy);
         }
-        draw_op(canvas, &shifted, transform, viewport, mask)?;
+        draw_op(canvas, &shifted, transform, viewport, mask, clip, root)?;
     }
     Ok(())
 }
@@ -634,12 +655,15 @@ fn translate_segments(segments: &mut [PathSegment], dx: f32, dy: f32) {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn draw_op(
     canvas: &mut tiny_skia::PixmapMut<'_>,
     op: &DrawOp,
     transform: Transform,
     viewport: &Viewport,
     mask: Option<&Mask>,
+    clip: Option<DeviceClip>,
+    root: bool,
 ) -> Result<(), RenderError> {
     match op {
         DrawOp::Path {
@@ -922,11 +946,12 @@ fn draw_op(
                 let cell_transform =
                     Transform::from_translate(-min_x, -min_y).pre_concat(transform);
                 let mut cell_canvas = cell.as_mut();
-                draw_ops(
+                draw_ops_sub_canvas(
                     &mut cell_canvas,
                     pattern.cell.ops.as_slice(),
                     cell_transform,
                     viewport,
+                    None,
                     None,
                 )?;
             }
@@ -1038,6 +1063,7 @@ fn draw_op(
             alpha,
             flip_y,
             blend,
+            via_pattern,
         } => {
             if let ShadingKind::Sampled {
                 clip: _,
@@ -1100,20 +1126,34 @@ fn draw_op(
             // int(s x 255) picks the table colour.  tiny_skia's gradient
             // pipeline quantises through a different transform stage and
             // diverges on pattern/flip matrices (gradient_many_stops).
-            // pdfium composes the pattern matrix into mtObject2Bitmap and
-            // inverts the product, so the per-pixel evaluation lands in
-            // PATTERN space (where the raw /Coords live).
-            // Pattern point -> pattern matrix -> viewport transform ->
-            // device: the inverse walks the same chain backwards.
-            let full = Transform::from_row(
+            //
+            // pdfium's final matrix (cpdf_rendershading.cpp:1062) =
+            // mtMatrix * buffer.GetMatrix() where mtMatrix =
+            // pattern_to_form * mtObj2Device and the buffer matrix carries
+            // the SAME device transform mtObj2Device already contains —
+            // row-vector products, so the inverse chain the pixel walks is
+            // buffer^-1 * device^-1 * ctm^-1 * parent^-1 * Matrix^-1: the
+            // device transform applies TWICE.  The recorded shading matrix
+            // here is Matrix*ctm (pattern -> page); the viewport rides in
+            // `transform`, so on the page canvas the pdfium-faithful
+            // inverse is matrix^-1 * transform^-1 * transform^-1 — the
+            // transform pre-concated twice.  Sub-canvases (tiling cells,
+            // groups) render with their recorded matrix + one transform,
+            // which is what matches pdfium's degenerate tiling-nested
+            // shadings empirically.
+            let shading_matrix = Transform::from_row(
                 shading.matrix[0],
                 shading.matrix[1],
                 shading.matrix[2],
                 shading.matrix[3],
                 shading.matrix[4],
                 shading.matrix[5],
-            )
-            .pre_concat(transform);
+            );
+            let full = if root && *via_pattern {
+                shading_matrix.pre_concat(transform).pre_concat(transform)
+            } else {
+                shading_matrix.pre_concat(transform)
+            };
             let inverse = match full.invert() {
                 Some(inverse) => inverse,
                 None => return Ok(()), // degenerate CTM paints nothing
@@ -1246,10 +1286,10 @@ fn draw_op(
                     &mut row_pixels[row as usize * stride..(row as usize + 1) * stride];
                 for col in 0..width {
                     let px = min_x + col as i32;
-                    // pdfium samples the pixel's CENTRE: CPDF_DeviceBuffer's
-                    // matrix carries the half-pixel translation, so the
-                    // inverse maps (col+0.5, row+0.5) back to user space.
-                    let mut point = tiny_skia::Point::from_xy(px as f32 + 0.5, py as f32 + 0.5);
+                    // DrawAxialShading feeds the integer pixel corner
+                    // (column_counter++, row) through the inverse — no
+                    // half-pixel translation anywhere.
+                    let mut point = tiny_skia::Point::from_xy(px as f32, py as f32);
                     inverse.map_point(&mut point);
                     let ux = f64::from(point.x);
                     let uy = f64::from(point.y);
@@ -1384,11 +1424,12 @@ fn draw_op(
             }
             {
                 let mut mask_canvas = mask_pixmap.as_mut();
-                draw_ops(
+                draw_ops_sub_canvas(
                     &mut mask_canvas,
                     mask_list.ops.as_slice(),
                     transform,
                     viewport,
+                    None,
                     None,
                 )?;
             }
@@ -1433,7 +1474,7 @@ fn draw_op(
                             let mut temp = allocate_temp()?;
                             {
                                 let mut temp_canvas = temp.as_mut();
-                                draw_ops(&mut temp_canvas, &run, transform, viewport, None)?;
+                                draw_ops_sub_canvas(&mut temp_canvas, &run, transform, viewport, None, None)?;
                             }
                             canvas.draw_pixmap(
                                 0,
@@ -1447,7 +1488,7 @@ fn draw_op(
                         SoftMaskPiece::Exempt(op) => {
                             // The parent clip/nested mask still applies; only
                             // the graphics-state mask is discarded.
-                            draw_op(canvas, &op, transform, viewport, mask)?;
+                            draw_op(canvas, &op, transform, viewport, mask, clip, root)?;
                         }
                     }
                 }
@@ -1455,7 +1496,7 @@ fn draw_op(
                 let mut temp = allocate_temp()?;
                 {
                     let mut temp_canvas = temp.as_mut();
-                    draw_ops(&mut temp_canvas, ops, transform, viewport, None)?;
+                    draw_ops_sub_canvas(&mut temp_canvas, ops, transform, viewport, None, None)?;
                 }
                 canvas.draw_pixmap(
                     0,
@@ -1518,16 +1559,17 @@ fn draw_op(
                         // element still knocks out the full shape (pdf.js
                         // #createKnockoutMaskCanvas, canvas.js:1578-1636).
                         let coverage_op = coverage_op(child);
-                        draw_op(&mut marks_canvas, &coverage_op, transform, viewport, None)?;
+                        draw_op(&mut marks_canvas, &coverage_op, transform, viewport, None, None, false)?;
                     }
                     let mut element = backdrop.as_ref().to_owned();
                     {
                         let mut element_canvas = element.as_mut();
-                        draw_ops(
+                        draw_ops_sub_canvas(
                             &mut element_canvas,
                             std::slice::from_ref(child),
                             transform,
                             viewport,
+                            None,
                             None,
                         )?;
                     }
@@ -1544,7 +1586,7 @@ fn draw_op(
                 }
             } else {
                 let mut content_canvas = content.as_mut();
-                draw_ops(&mut content_canvas, ops, transform, viewport, None)?;
+                draw_ops_sub_canvas(&mut content_canvas, ops, transform, viewport, None, None)?;
             }
             canvas.draw_pixmap(
                 0,
@@ -1581,7 +1623,7 @@ fn draw_op(
                 })?;
             {
                 let mut pattern_canvas = pattern.as_mut();
-                draw_ops(&mut pattern_canvas, ops, transform, viewport, None)?;
+                draw_ops_sub_canvas(&mut pattern_canvas, ops, transform, viewport, None, None)?;
             }
             let mut mask_pixmap =
                 Pixmap::new(canvas.width(), canvas.height()).ok_or_else(|| RenderError {
@@ -1698,7 +1740,15 @@ fn draw_op(
                 }
                 None => local,
             };
-            draw_ops(canvas, ops, transform, viewport, Some(&combined))?;
+            draw_ops_culled(
+                canvas,
+                ops,
+                transform,
+                viewport,
+                Some(&combined),
+                clip,
+                root,
+            )?;
         }
     }
     Ok(())
@@ -4231,6 +4281,7 @@ mod tests {
                 flip_y: false,
                 alpha: 1.0,
                 blend: crate::BlendMode::Normal,
+                via_pattern: false,
             }],
         };
         let viewport = Viewport {
@@ -4278,6 +4329,7 @@ mod tests {
                 flip_y: false,
                 alpha: 1.0,
                 blend: crate::BlendMode::Normal,
+                via_pattern: false,
             }],
         };
         // Viewport transform includes the Y-flip: maps µpt to device pixels (Y-down)
@@ -4328,6 +4380,7 @@ mod tests {
                 flip_y: false,
                 alpha: 1.0,
                 blend: crate::BlendMode::Normal,
+                via_pattern: false,
             }],
         };
         let viewport = Viewport {
