@@ -1255,12 +1255,15 @@ fn draw_op(
                     // s out of range without extend leaves the pixel
                     // untouched (transparent over the prior content).
                     let write = |row_pixels: &mut [PremultipliedColorU8], index: usize| {
+                        // pdfium's GetShadingSteps bakes the op alpha into
+                        // each table entry; the same product here.
                         let (r, g, b, a) = steps[index.min(255)];
+                        let a = a * alpha.clamp(0.0, 1.0);
                         row_pixels[col as usize] =
                             PremultipliedColorU8::from_rgba(
-                                (r * 255.0).round() as u8,
-                                (g * 255.0).round() as u8,
-                                (b * 255.0).round() as u8,
+                                ((r * a) * 255.0).round() as u8,
+                                ((g * a) * 255.0).round() as u8,
+                                ((b * a) * 255.0).round() as u8,
                                 (a * 255.0).round() as u8,
                             )
                             .unwrap_or(PremultipliedColorU8::TRANSPARENT);
