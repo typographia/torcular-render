@@ -13,7 +13,8 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use tiny_skia::{
-    Color, FillRule, GradientStop, IntSize, LineCap, LineJoin, LinearGradient, Mask, Paint,
+    PremultipliedColorU8,
+    Color, FillRule, IntSize, LineCap, LineJoin, Mask, Paint,
     PathBuilder, Pixmap, PixmapPaint, PixmapRef, RadialGradient, SpreadMode, Stroke, StrokeDash,
     Transform,
 };
@@ -1089,80 +1090,262 @@ fn draw_op(
                 );
                 return Ok(());
             }
-            let stops = shading
-                .stops
-                .iter()
-                .map(|(position, color)| {
-                    GradientStop::new(
-                        position.clamp(0.0, 1.0),
-                        Color::from_rgba(
-                            color[0],
-                            color[1],
-                            color[2],
-                            (color[3] * alpha).clamp(0.0, 1.0),
-                        )
-                        .unwrap_or(Color::BLACK),
-                    )
-                })
-                .collect::<Vec<_>>();
-
-            let gradient = match &shading.kind {
-                ShadingKind::Axial { start, end } => {
-                    // Gradient coords are in micro-points (display list unit);
-                    // convert to points for tiny_skia (same as rect_path does
-                    // for the fill path via `points()`).
-                    let sx = start[0] / 1_000_000.0;
-                    let sy = start[1] / 1_000_000.0;
-                    let ex = end[0] / 1_000_000.0;
-                    let ey = end[1] / 1_000_000.0;
-                    LinearGradient::new(
-                        tiny_skia::Point::from_xy(sx, sy),
-                        tiny_skia::Point::from_xy(ex, ey),
-                        stops,
-                        SpreadMode::Pad,
-                        Transform::identity(),
-                    )
-                }
-                ShadingKind::Radial {
-                    start,
-                    start_radius,
-                    end,
-                    end_radius,
-                } => {
-                    let sx = start[0] as f32 / 1_000_000.0;
-                    let sy = start[1] as f32 / 1_000_000.0;
-                    let ex = end[0] as f32 / 1_000_000.0;
-                    let ey = end[1] as f32 / 1_000_000.0;
-                    let mut sp = tiny_skia::Point::from_xy(sx, sy);
-                    let mut ep = tiny_skia::Point::from_xy(ex, ey);
-                    transform.map_point(&mut sp);
-                    transform.map_point(&mut ep);
-                    let scale = ((transform.sx * transform.sx + transform.ky * transform.ky)
-                        .sqrt()
-                        + (transform.sy * transform.sy + transform.kx * transform.kx).sqrt())
-                        / 2.0;
-                    RadialGradient::new(
-                        sp,
-                        *start_radius / 1_000_000.0 * scale,
-                        ep,
-                        *end_radius / 1_000_000.0 * scale,
-                        stops,
-                        SpreadMode::Pad,
-                        Transform::identity(),
-                    )
-                }
-                ShadingKind::Sampled { .. } => None,
+            // pdfium evaluates axial/radial shading per bitmap pixel
+            // (cpdf_rendershading.cpp Draw{Axial,Radial}Shading): a
+            // 256-entry colour table sampled at t = i/256, and for every
+            // pixel the INVERSE device transform maps the pixel's corner
+            // to user space, projects onto the raw axis (axial) or solves
+            // the double-radius quadric (radial), and the index
+            // int(s x 255) picks the table colour.  tiny_skia's gradient
+            // pipeline quantises through a different transform stage and
+            // diverges on pattern/flip matrices (gradient_many_stops).
+            // pdfium composes the pattern matrix into mtObject2Bitmap and
+            // inverts the product, so the per-pixel evaluation lands in
+            // PATTERN space (where the raw /Coords live).
+            // Pattern point -> pattern matrix -> viewport transform ->
+            // device: the inverse walks the same chain backwards.
+            let full = Transform::from_row(
+                shading.matrix[0],
+                shading.matrix[1],
+                shading.matrix[2],
+                shading.matrix[3],
+                shading.matrix[4],
+                shading.matrix[5],
+            )
+            .pre_concat(transform);
+            let inverse = match full.invert() {
+                Some(inverse) => inverse,
+                None => return Ok(()), // degenerate CTM paints nothing
             };
-            if let Some(gradient) = gradient {
-                let path = rect_path(*bbox);
-                let paint = Paint {
-                    shader: gradient,
-                    blend_mode: blend_mode(*blend),
-                    anti_alias: true,
-                    ..Paint::default()
-                };
-                canvas.fill_path(&path, &paint, FillRule::Winding, transform, mask);
+            let mut corners = [
+                tiny_skia::Point::from_xy(
+                    bbox.left as f32 / 1_000_000.0,
+                    bbox.bottom as f32 / 1_000_000.0,
+                ),
+                tiny_skia::Point::from_xy(
+                    bbox.right as f32 / 1_000_000.0,
+                    bbox.bottom as f32 / 1_000_000.0,
+                ),
+                tiny_skia::Point::from_xy(
+                    bbox.right as f32 / 1_000_000.0,
+                    bbox.top as f32 / 1_000_000.0,
+                ),
+                tiny_skia::Point::from_xy(
+                    bbox.left as f32 / 1_000_000.0,
+                    bbox.top as f32 / 1_000_000.0,
+                ),
+            ];
+            for point in &mut corners {
+                transform.map_point(point);
             }
+            let min_x = corners
+                .iter()
+                .fold(f32::INFINITY, |m, p| m.min(p.x))
+                .floor()
+                .max(0.0) as i32;
+            let min_y = corners
+                .iter()
+                .fold(f32::INFINITY, |m, p| m.min(p.y))
+                .floor()
+                .max(0.0) as i32;
+            let max_x = corners
+                .iter()
+                .fold(f32::NEG_INFINITY, |m, p| m.max(p.x))
+                .ceil()
+                .min(canvas.width() as f32) as i32;
+            let max_y = corners
+                .iter()
+                .fold(f32::NEG_INFINITY, |m, p| m.max(p.y))
+                .ceil()
+                .min(canvas.height() as f32) as i32;
+            let width = (max_x - min_x).max(0) as u32;
+            let height = (max_y - min_y).max(0) as u32;
+            let Some(mut pixels) = Pixmap::new(width, height) else {
+                return Ok(());
+            };
+
+            // Shading coordinates arrive in micro-points.
+            let to_points = |v: f32| f64::from(v) / 1_000_000.0;
+            let (axis_x0, axis_y0, axis_x1, axis_y1, radius0, radius1) =
+                match &shading.kind {
+                    ShadingKind::Axial { start, end } => (
+                        to_points(start[0]),
+                        to_points(start[1]),
+                        to_points(end[0]),
+                        to_points(end[1]),
+                        0.0,
+                        0.0,
+                    ),
+                    ShadingKind::Radial {
+                        start,
+                        start_radius,
+                        end,
+                        end_radius,
+                    } => (
+                        to_points(start[0]),
+                        to_points(start[1]),
+                        to_points(end[0]),
+                        to_points(end[1]),
+                        f64::from(*start_radius) / 1_000_000.0,
+                        f64::from(*end_radius) / 1_000_000.0,
+                    ),
+                    ShadingKind::Sampled { .. } => return Ok(()),
+                };
+            let dx = axis_x1 - axis_x0;
+            let dy = axis_y1 - axis_y0;
+            let dr = radius1 - radius0;
+            let axis_len_sq = dx * dx + dy * dy;
+            let radial = matches!(&shading.kind, ShadingKind::Radial { .. });
+
+            // The 256-entry colour table: sampled at t = i/256 (pdfium
+            // GetShadingSteps, kShadingSteps = 256), alpha applied once
+            // here instead of per pixel.
+            let stops = &shading.stops;
+            let stop_at = |t: f64| -> Option<(f32, f32, f32, f32)> {
+                let (lo, hi) = (stops.first()?, stops.last()?);
+                let (position, color) = if t <= f64::from(lo.0) {
+                    (lo.0, lo.1)
+                } else if t >= f64::from(hi.0) {
+                    (hi.0, hi.1)
+                } else {
+                    let mut low = 0usize;
+                    let mut high = stops.len() - 1;
+                    while high - low > 1 {
+                        let mid = (low + high) / 2;
+                        if f64::from(stops[mid].0) <= t {
+                            low = mid;
+                        } else {
+                            high = mid;
+                        }
+                    }
+                    let (p0, c0) = stops[low];
+                    let (p1, c1) = stops[high];
+                    let f = ((t - f64::from(p0)) / f64::from(p1 - p0)) as f32;
+                    let mut out = [0.0f32; 4];
+                    for (i, value) in out.iter_mut().enumerate() {
+                        *value = c0[i] + (c1[i] - c0[i]) * f;
+                    }
+                    (t as f32, out)
+                };
+                let _ = position;
+                Some((color[0], color[1], color[2], color[3]))
+            };
+            let mut steps = [(0.0f32, 0.0f32, 0.0f32, 0.0f32); 256];
+            for (index, step) in steps.iter_mut().enumerate() {
+                *step = stop_at(index as f64 / 256.0).unwrap_or((0.0, 0.0, 0.0, 0.0));
+            }
+
+            let mut row_pixels = pixels.pixels_mut();
+            let stride = width as usize;
+            let decreasing = dr < 0.0 && dx.hypot(dy) < -dr;
+            for row in 0..height {
+                let py = min_y + row as i32;
+                // pixels_mut() is the WHOLE pixmap slice; address the row.
+                let row_pixels =
+                    &mut row_pixels[row as usize * stride..(row as usize + 1) * stride];
+                for col in 0..width {
+                    let px = min_x + col as i32;
+                    // pdfium samples the pixel's corner, not its centre.
+                    let mut point = tiny_skia::Point::from_xy(px as f32, py as f32);
+                    inverse.map_point(&mut point);
+                    let ux = f64::from(point.x);
+                    let uy = f64::from(point.y);
+                    let fx = ux - axis_x0;
+                    let fy = uy - axis_y0;
+                    // s out of range without extend leaves the pixel
+                    // untouched (transparent over the prior content).
+                    let write = |row_pixels: &mut [PremultipliedColorU8], index: usize| {
+                        let (r, g, b, a) = steps[index.min(255)];
+                        row_pixels[col as usize] =
+                            PremultipliedColorU8::from_rgba(
+                                (r * 255.0).round() as u8,
+                                (g * 255.0).round() as u8,
+                                (b * 255.0).round() as u8,
+                                (a * 255.0).round() as u8,
+                            )
+                            .unwrap_or(PremultipliedColorU8::TRANSPARENT);
+                    };
+                    if radial {
+                        let b = -2.0 * (fx * dx + fy * dy + radius0 * dr);
+                        let c = fx * fx + fy * fy - radius0 * radius0;
+                        let a = axis_len_sq - dr * dr;
+                        let s = if b.abs() < 1e-12 {
+                            if a.abs() < 1e-12 {
+                                continue;
+                            }
+                            (-c / a).sqrt()
+                        } else if a.abs() < 1e-12 {
+                            -c / b
+                        } else {
+                            let b2_4ac = b * b - 4.0 * a * c;
+                            if b2_4ac < 0.0 {
+                                continue;
+                            }
+                            let root = b2_4ac.sqrt();
+                            let s1 = (-b - root) / (2.0 * a);
+                            let s2 = (-b + root) / (2.0 * a);
+                            let (s1, s2) = if a <= 0.0 { (s2, s1) } else { (s1, s2) };
+                            if decreasing {
+                                if s1 >= 0.0 || shading.extend[0] {
+                                    s1
+                                } else {
+                                    s2
+                                }
+                            } else if s2 <= 1.0 || shading.extend[1] {
+                                s2
+                            } else {
+                                s1
+                            }
+                        };
+                        if radius0 + s * dr < 0.0 {
+                            continue;
+                        }
+                        if s < 0.0 && !shading.extend[0] {
+                            continue;
+                        }
+                        if s > 1.0 && !shading.extend[1] {
+                            continue;
+                        }
+                        let index = (s * 255.0) as usize;
+                        write(row_pixels, index);
+                    } else {
+                        let scale = if axis_len_sq > 0.0 {
+                            (fx * dx + fy * dy) / axis_len_sq
+                        } else {
+                            0.0
+                        };
+                        let index = (scale * 255.0) as i32;
+                        if index < 0 {
+                            if !shading.extend[0] {
+                                continue;
+                            }
+                            write(row_pixels, 0);
+                        } else if index >= 256 {
+                            if !shading.extend[1] {
+                                continue;
+                            }
+                            write(row_pixels, 255);
+                        } else {
+                            write(row_pixels, index as usize);
+                        }
+                    }
+                    let _ = stride;
+                }
+            }
+
+            canvas.draw_pixmap(
+                min_x,
+                min_y,
+                pixels.as_ref(),
+                &PixmapPaint {
+                    opacity: 1.0,
+                    blend_mode: blend_mode(*blend),
+                    quality: tiny_skia::FilterQuality::Nearest,
+                },
+                Transform::identity(),
+                mask,
+            );
+            return Ok(());
         }
         DrawOp::SoftMask {
             mask: mask_list,
@@ -4026,6 +4209,7 @@ mod tests {
             ops: vec![DrawOp::Shading {
                 bbox: Rect::new(0, 0, 500_000_000, 500_000_000),
                 shading: Arc::new(crate::ShadingData {
+                    matrix: [1.0, 0.0, 0.0, 1.0, 0.0, 0.0],
                     kind: crate::ShadingKind::Axial {
                         start: [50_000_000.0, 50_000_000.0],
                         end: [450_000_000.0, 465_000_000.0],
@@ -4072,6 +4256,7 @@ mod tests {
             ops: vec![DrawOp::Shading {
                 bbox: Rect::new(0, 0, 500_000_000, 500_000_000),
                 shading: Arc::new(crate::ShadingData {
+                    matrix: [1.0, 0.0, 0.0, 1.0, 0.0, 0.0],
                     kind: crate::ShadingKind::Axial {
                         start: [50_000_000.0, 50_000_000.0],
                         end: [450_000_000.0, 465_000_000.0],
@@ -4121,6 +4306,7 @@ mod tests {
             ops: vec![DrawOp::Shading {
                 bbox: Rect::new(0, 0, 100_000_000, 100_000_000),
                 shading: Arc::new(crate::ShadingData {
+                    matrix: [1.0, 0.0, 0.0, 1.0, 0.0, 0.0],
                     kind: crate::ShadingKind::Axial {
                         start: [0.0, 50_000_000.0],
                         end: [100_000_000.0, 50_000_000.0],

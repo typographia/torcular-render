@@ -145,6 +145,11 @@ pub enum ShadingKind {
 #[derive(Clone, Debug, PartialEq)]
 pub struct ShadingData {
     pub kind: ShadingKind,
+    /// The shading coordinates (`kind`) live in PATTERN space for a
+    /// `/PatternType 2`; this matrix maps pattern space to user space
+    /// (points) — pdfium composes it into mtObject2Bitmap and inverts the
+    /// product for the per-pixel evaluation.
+    pub matrix: [f32; 6],
     pub stops: Vec<(f32, [f32; 4])>,
     pub extend: [bool; 2],
     /// `/Background` colour painted outside a non-extended axial/radial cone.
