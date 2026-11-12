@@ -829,11 +829,47 @@ fn draw_op(
                 // minifying, and nearest-sampled at the destination pixel
                 // centre when magnifying unless `/Interpolate` selects
                 // bilinear.  Pre-scale here so the 1:1 blit is exact.
-                let interpolate = image.interpolate || image_forces_bilinear(image);
                 let dest_left = x0.floor();
                 let dest_top = y0.floor();
                 let dest_w = (x1.ceil() - dest_left).max(1.0) as u32;
                 let dest_h = (y1.ceil() - dest_top).max(1.0) as u32;
+                // CStretchEngine::Start (cstretchengine.cpp:310) force-enables
+                // bilinear by geometry: dest_height / 8 < src_w * src_h /
+                // dest_width (integer divisions).  It only matters on the
+                // magnify axis — a minify axis keeps the area filter.
+                let interpolate = image.interpolate
+                    || pdfium_forces_bilinear(
+                        dest_w,
+                        dest_h,
+                        image.width,
+                        image.height,
+                    );
+                // pdfium DrawMaskedImage (cpdf_imagerenderer.cpp:379-427):
+                // an /SMask image is drawn by stretching the base image and
+                // the mask to the outer integer device rect INDEPENDENTLY,
+                // unblending /Matte at device resolution against the
+                // stretched mask bytes, setting the alpha from the stretched
+                // mask and blitting 1:1.  Doing this exactly reproduces the
+                // oracle on matte.pdf; compositing the mask at source
+                // resolution first (the generic path below) interpolates a
+                // different pixel.
+                if tint.is_none() && image.smask.is_some() {
+                    if draw_smask_image_exact(
+                        canvas,
+                        image,
+                        dest_left,
+                        dest_top,
+                        dest_w,
+                        dest_h,
+                        interpolate,
+                        alpha.clamp(0.0, 1.0),
+                        *blend,
+                        flip_transform(a < 0.0, d < 0.0, dest_left, dest_top, dest_w, dest_h),
+                        mask,
+                    ) {
+                        return Ok(());
+                    }
+                }
                 let flip_x = a < 0.0;
                 let flip_y = d < 0.0;
                 let (sx, tx) = if flip_x {
@@ -1793,18 +1829,14 @@ const PDFIUM_STRETCH_MAX_PIXELS: u64 = 16 << 20;
 /// pdfium forces bilinear sampling for images whose decoded bitmap exceeds
 /// `kHugeImageSize` (60,000,000 bytes; cpdf_dib.h:39,
 /// cpdf_imagerenderer.cpp:438-446) unless halftoning is requested.
-fn image_forces_bilinear(image: &ImageData) -> bool {
-    let bits_per_pixel = match image.color_space {
-        // Indexed samples are expanded to one palette byte per pixel.
-        ImageColorSpace::Indexed => 8,
-        ImageColorSpace::Gray => 8,
-        ImageColorSpace::Rgb => 24,
-        ImageColorSpace::Cmyk => 32,
-    };
-    let bytes = u64::from(image.width)
-        .saturating_mul(u64::from(image.height))
-        .saturating_mul(bits_per_pixel / 8);
-    bytes > 60_000_000
+/// pdfium's geometric force-bilinear rule (CStretchEngine::
+/// UseInterpolateBilinear, cstretchengine.cpp:127-134): bilinear unless
+/// /Interpolate already set it, evaluated per stretch with the DEST rect
+/// dimensions — `dest_height / 8 < src_width * src_height / dest_width`,
+/// both integer divisions.
+fn pdfium_forces_bilinear(dest_w: u32, dest_h: u32, src_w: u32, src_h: u32) -> bool {
+    dest_w != 0
+        && (dest_h as u64) / 8 < u64::from(src_w) * u64::from(src_h) / u64::from(dest_w)
 }
 
 /// One 16.16 fixed-point source weight: `(source index, weight)`.
@@ -2282,6 +2314,196 @@ pub const IMAGE_DECODE_BUDGET_BYTES: u64 = 256 * 1024 * 1024;
 /// decoder's own CMYK32 buffer) instead of being dropped.  Larger inputs
 /// still fail into the empty-paint path rather than risk the reader cap.
 pub const IMAGE_DECODE_MAX_PIXELS: u64 = 33_554_432;
+
+/// The declared component count of the base image — the /Matte validity
+/// gate compares the matte array length against this (pdfium
+/// CPDF_DIB::StartLoadMask, cpdf_dib.cpp:880: `pMatte->size() == components_`).
+fn image_component_count(image: &ImageData) -> usize {
+    match image.color_space {
+        ImageColorSpace::Gray | ImageColorSpace::Indexed => 1,
+        ImageColorSpace::Rgb => 3,
+        ImageColorSpace::Cmyk => 4,
+    }
+}
+
+/// The base image with no /SMask or /Matte compositing: the pixels the
+/// masked-image renderer stretches independently (pdfium
+/// DrawMaskedImage, cpdf_imagerenderer.cpp:379-427 renders the image and
+/// the mask as two separate stretch passes over the device rect).
+fn decode_image_base(image: &ImageData) -> Option<Pixmap> {
+    let bytes = u64::from(image.width) * u64::from(image.height) * 4;
+    let pixels = u64::from(image.width) * u64::from(image.height);
+    if bytes > IMAGE_DECODE_BUDGET_BYTES || pixels > IMAGE_DECODE_MAX_PIXELS {
+        return None;
+    }
+    let (width, height, mut rgba) = decode_image_rgba(image)?;
+    // Decoders emit straight alpha; fold it like decode_image does (the
+    // base is opaque, so this is a no-op for well-formed images).
+    for pixel in rgba.as_chunks_mut::<4>().0 {
+        let alpha = pixel[3] as u16;
+        if alpha != 255 {
+            for channel in &mut pixel[..3] {
+                *channel = (u16::from(*channel) * alpha / 255) as u8;
+            }
+        }
+    }
+    let size = IntSize::from_wh(width, height)?;
+    let pixmap = Pixmap::from_vec(rgba, size)?;
+    if let Some(cap) = image_decode_cap() {
+        if width.max(height) > cap {
+            return downsample_pixmap(&pixmap, cap);
+        }
+    }
+    Some(pixmap)
+}
+
+/// The /SMask as an opaque gray pixmap (the mask renderer stretches it
+/// like an image and the composite reads its red channel as the alpha).
+fn decode_image_mask_pixels(image: &ImageData) -> Option<Pixmap> {
+    let smask = image.smask.as_ref()?;
+    let bytes = u64::from(smask.width) * u64::from(smask.height) * 4;
+    let pixels = u64::from(smask.width) * u64::from(smask.height);
+    if bytes > IMAGE_DECODE_BUDGET_BYTES || pixels > IMAGE_DECODE_MAX_PIXELS {
+        return None;
+    }
+    let (width, height, mut rgba) = decode_image_rgba(smask)?;
+    for pixel in rgba.as_chunks_mut::<4>().0 {
+        // Gray decoders fill rgb equally; force full opacity so the mask
+        // byte rides unchanged through the stretch.
+        pixel[3] = 255;
+    }
+    let size = IntSize::from_wh(width, height)?;
+    let pixmap = Pixmap::from_vec(rgba, size)?;
+    if let Some(cap) = image_decode_cap() {
+        if width.max(height) > cap {
+            return downsample_pixmap(&pixmap, cap);
+        }
+    }
+    Some(pixmap)
+}
+
+/// Draws an /SMask image the way pdfium's DrawMaskedImage does: stretch
+/// the base image and the mask to the device rect independently, unblend
+/// /Matte per device pixel against the stretched mask byte, then composite
+/// the mask as the alpha channel and blit.  Returns `true` when it painted
+/// and `false` when the caller must fall back to the generic path.
+#[allow(clippy::too_many_arguments)]
+fn draw_smask_image_exact(
+    canvas: &mut tiny_skia::PixmapMut<'_>,
+    image: &ImageData,
+    dest_left: f32,
+    dest_top: f32,
+    dest_w: u32,
+    dest_h: u32,
+    interpolate: bool,
+    alpha: f32,
+    blend: crate::BlendMode,
+    blit_transform: Transform,
+    mask: Option<&Mask>,
+) -> bool {
+    let Some(base) = decode_image_base(image) else {
+        return false;
+    };
+    let Some(mask_pixels) = decode_image_mask_pixels(image) else {
+        return false;
+    };
+    let stretch = |pixmap: &Pixmap| -> Option<Pixmap> {
+        match pdfium_stretch(pixmap.as_ref(), dest_w, dest_h, interpolate) {
+            Some(resampled) => Some(resampled),
+            // The stretch's None is the 1:1 passthrough; the caller's rect
+            // is at least 1x1, so a None with mismatched sizes cannot
+            // happen — clone keeps the exact pixels.
+            None => {
+                if pixmap.width() == dest_w && pixmap.height() == dest_h {
+                    Some(pixmap.clone())
+                } else {
+                    None
+                }
+            }
+        }
+    };
+    let Some(stretched_base) = stretch(&base) else {
+        return false;
+    };
+    let Some(stretched_mask) = stretch(&mask_pixels) else {
+        return false;
+    };
+    let mut out = stretched_base;
+    // /Matte validity (pdfium cpdf_dib.cpp:880): the array must have as
+    // many components as the BASE image's colour space; anything else
+    // disables the matte entirely.
+    let matte = image
+        .matte
+        .as_ref()
+        .filter(|matte| matte.len() == image_component_count(image))
+        .map(|matte| matte_rgb(image, matte).map(|value| value.round().clamp(0.0, 255.0) as i32));
+    let base_data = out.data_mut().as_chunks_mut::<4>().0;
+    let mask_data = stretched_mask.data().as_chunks::<4>().0;
+    let alpha255 = (alpha.clamp(0.0, 1.0) * 255.0).round() as u32;
+    for (pixel, mask_pixel) in base_data.iter_mut().zip(mask_data) {
+        // The mask renders as gray; the red channel is the alpha byte.
+        let mask_ref = i32::from(mask_pixel[0]);
+        if mask_ref != 0 {
+            if let Some([matte_r, matte_g, matte_b]) = matte {
+                // pdfium's integer unblend (cpdf_imagerenderer.cpp:306-311):
+                // orig = (stretched - matte) * 255 / mask_ref + matte,
+                // truncated int division, clamped back to a byte.
+                let orig_b = (i32::from(pixel[2]) - matte_b) * 255 / mask_ref + matte_b;
+                let orig_g = (i32::from(pixel[1]) - matte_g) * 255 / mask_ref + matte_g;
+                let orig_r = (i32::from(pixel[0]) - matte_r) * 255 / mask_ref + matte_r;
+                pixel[2] = orig_b.clamp(0, 255) as u8;
+                pixel[1] = orig_g.clamp(0, 255) as u8;
+                pixel[0] = orig_r.clamp(0, 255) as u8;
+            }
+        }
+        // MultiplyAlphaMask then MultiplyAlpha (cpdf_imagerenderer.cpp:424-425).
+        let straight = (mask_ref as u32 * alpha255) / 255;
+        pixel[3] = straight as u8;
+        // The pixmap is premultiplied: fold the straight colour down.
+        for channel in &mut pixel[..3] {
+            *channel = (u32::from(*channel) * straight / 255) as u8;
+        }
+    }
+    canvas.draw_pixmap(
+        0,
+        0,
+        out.as_ref(),
+        &PixmapPaint {
+            opacity: 1.0,
+            blend_mode: blend_mode(blend),
+            quality: if interpolate {
+                tiny_skia::FilterQuality::Bilinear
+            } else {
+                tiny_skia::FilterQuality::Nearest
+            },
+        },
+        blit_transform,
+        mask,
+    );
+    true
+}
+
+/// The 1:1 blit transform for a rect-sized pixmap with source-axis flips.
+fn flip_transform(
+    flip_x: bool,
+    flip_y: bool,
+    dest_left: f32,
+    dest_top: f32,
+    dest_w: u32,
+    dest_h: u32,
+) -> Transform {
+    let (sx, tx) = if flip_x {
+        (-1.0, dest_left + dest_w as f32)
+    } else {
+        (1.0, dest_left)
+    };
+    let (sy, ty) = if flip_y {
+        (-1.0, dest_top + dest_h as f32)
+    } else {
+        (1.0, dest_top)
+    };
+    Transform::from_row(sx, 0.0, 0.0, sy, tx, ty)
+}
 
 fn decode_image(image: &ImageData) -> Option<Pixmap> {
     // The budget check runs before any allocation, from the declared
@@ -4214,28 +4436,14 @@ mod tests {
     }
 
     #[test]
-    fn a_large_source_image_forces_bilinear_sampling() {
-        let image = ImageData {
-            width: 5000,
-            height: 4000,
-            bits_per_component: 8,
-            color_space: ImageColorSpace::Rgb,
-            filter: ImageFilter::Raw,
-            data: Arc::new(Vec::new()),
-            palette: None,
-            mask_ranges: None,
-            decode: None,
-            image_mask: false,
-            smask: None,
-            matte: None,
-            icc: None,
-            interpolate: false,
-        };
-        // 5000 * 4000 * 3 = 60,000,000, the exact kHugeImageSize boundary.
-        assert!(!image_forces_bilinear(&image));
-        let mut wider = image.clone();
-        wider.width = 5001;
-        assert!(image_forces_bilinear(&wider));
+    fn pdfium_geometric_force_bilinear_rule() {
+        // matte.pdf: 50x50 -> 40x60: dest_h/8 = 7 < 2500/40 = 62 -> bilinear.
+        assert!(pdfium_forces_bilinear(40, 60, 50, 50));
+        // A large magnification keeps nearest: 500/8 = 62 < 2500/500 = 5 is
+        // false.
+        assert!(!pdfium_forces_bilinear(500, 500, 50, 50));
+        // A thumbnail of a huge photo minifies: 64/8 = 8 < 25_000_000/64.
+        assert!(pdfium_forces_bilinear(64, 64, 5000, 5000));
     }
 
     #[test]
