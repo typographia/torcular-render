@@ -2837,7 +2837,14 @@ fn decode_jbig2_image_rgba(
         None => None,
     };
     let page =
-        hayro_jbig2::Page::new_embedded(image.data.as_slice(), globals.as_ref(), &settings).ok()?;
+        hayro_jbig2::Page::new_embedded_with_size(
+        image.data.as_slice(),
+        globals.as_ref(),
+        &settings,
+        Some(image.width),
+        Some(image.height),
+    )
+    .ok()?;
     let width = page.width();
     let height = page.height();
     if width == 0 || height == 0 {
