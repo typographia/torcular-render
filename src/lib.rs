@@ -61,6 +61,11 @@ pub struct ImageData {
     pub image_mask: bool,
     /// Optional `/SMask` grayscale image used as per-pixel alpha.
     pub smask: Option<Arc<ImageData>>,
+    /// `/Mask` stencil stream (an ImageMask or grayscale XObject that clips
+    /// this image's pixels; ISO 32000-1 8.9.6.4).  pdfium renders it like an
+    /// /SMask via DrawMaskedImage — the stencil stretches to the device rect
+    /// independently — with the stencil polarity (a 0 sample paints).
+    pub mask_image: Option<Arc<ImageData>>,
     /// `/Matte` from the `/SMask` dictionary, in the colour space of this
     /// image.  When present the decoded colour samples are preblended with
     /// the mask alpha and must be unmatted before compositing.
@@ -514,6 +519,9 @@ fn image_estimated_bytes(image: &ImageData, seen: &mut std::collections::HashSet
     if let Some(smask) = &image.smask {
         bytes += image_estimated_bytes(smask, seen);
     }
+    if let Some(mask) = &image.mask_image {
+        bytes += image_estimated_bytes(mask, seen);
+    }
     if let Some(matte) = &image.matte {
         bytes += matte.capacity() * std::mem::size_of::<f32>();
     }
@@ -575,6 +583,7 @@ mod tests {
     #[test]
     fn display_bytes_count_a_shared_image_once() {
         let image = Arc::new(ImageData {
+            mask_image: None,
             width: 1000,
             height: 250,
             bits_per_component: 8,

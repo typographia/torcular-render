@@ -853,7 +853,7 @@ fn draw_op(
                 // oracle on matte.pdf; compositing the mask at source
                 // resolution first (the generic path below) interpolates a
                 // different pixel.
-                if tint.is_none() && image.smask.is_some() {
+                if tint.is_none() && (image.smask.is_some() || image.mask_image.is_some()) {
                     if draw_smask_image_exact(
                         canvas,
                         image,
@@ -2042,6 +2042,7 @@ struct ImageCacheKey {
     masks: usize,
     decode: usize,
     smask: usize,
+    mask_image: usize,
     matte: usize,
     icc: usize,
 }
@@ -2194,6 +2195,7 @@ fn image_cache_key(image: &ImageData) -> ImageCacheKey {
             .map_or(0, |value| Arc::as_ptr(value) as *const u8 as usize),
         decode: arc_addr(image.decode.as_ref()),
         smask: arc_addr(image.smask.as_ref()),
+        mask_image: arc_addr(image.mask_image.as_ref()),
         matte: arc_addr(image.matte.as_ref()),
         icc: arc_addr(image.icc.as_ref()),
     }
@@ -2404,7 +2406,27 @@ fn draw_smask_image_exact(
     let Some(base) = decode_image_base(image) else {
         return false;
     };
-    let Some(mask_pixels) = decode_image_mask_pixels(image) else {
+    // The mask source: an /SMask rides as luminosity (gray = alpha); a
+    // /Mask stencil inverts (a 0 sample paints, ISO 32000-1 8.9.6.4).
+    enum MaskSource {
+        Luminosity,
+        Stencil,
+    }
+    let (mask_pixels, mask_source) = if image.smask.is_some() {
+        (
+            decode_image_mask_pixels(image),
+            MaskSource::Luminosity,
+        )
+    } else {
+        (
+            image
+                .mask_image
+                .as_ref()
+                .and_then(|stencil| decode_stencil_pixels(stencil)),
+            MaskSource::Stencil,
+        )
+    };
+    let Some(mask_pixels) = mask_pixels else {
         return false;
     };
     let stretch = |pixmap: &Pixmap| -> Option<Pixmap> {
@@ -2432,17 +2454,28 @@ fn draw_smask_image_exact(
     // /Matte validity (pdfium cpdf_dib.cpp:880): the array must have as
     // many components as the BASE image's colour space; anything else
     // disables the matte entirely.
-    let matte = image
-        .matte
-        .as_ref()
-        .filter(|matte| matte.len() == image_component_count(image))
-        .map(|matte| matte_rgb(image, matte).map(|value| value.round().clamp(0.0, 255.0) as i32));
+    let matte = if matches!(mask_source, MaskSource::Stencil) {
+        None
+    } else {
+        image
+            .matte
+            .as_ref()
+            .filter(|matte| matte.len() == image_component_count(image))
+            .map(|matte| matte_rgb(image, matte).map(|value| value.round().clamp(0.0, 255.0) as i32))
+    };
     let base_data = out.data_mut().as_chunks_mut::<4>().0;
     let mask_data = stretched_mask.data().as_chunks::<4>().0;
     let alpha255 = (alpha.clamp(0.0, 1.0) * 255.0).round() as u32;
     for (pixel, mask_pixel) in base_data.iter_mut().zip(mask_data) {
         // The mask renders as gray; the red channel is the alpha byte.
-        let mask_ref = i32::from(mask_pixel[0]);
+        let mask_ref = match mask_source {
+            MaskSource::Luminosity => i32::from(mask_pixel[0]),
+            // pdfium's stencil-mask DIBs decode a 1 bit to the opaque
+            // byte (the alpha rides the decoded gray directly).
+            // The stencil decode carries the polarity in the alpha channel
+            // (a 0 sample paints -> opaque).
+            MaskSource::Stencil => i32::from(mask_pixel[3]),
+        };
         if mask_ref != 0 {
             if let Some([matte_r, matte_g, matte_b]) = matte {
                 // pdfium's integer unblend (cpdf_imagerenderer.cpp:306-311):
@@ -2505,6 +2538,27 @@ fn flip_transform(
     Transform::from_row(sx, 0.0, 0.0, sy, tx, ty)
 }
 
+/// A /Mask stencil as an opaque gray pixmap; the caller inverts the byte
+/// into the alpha (a 0 sample paints).
+fn decode_stencil_pixels(stencil: &ImageData) -> Option<Pixmap> {
+    let bytes = u64::from(stencil.width) * u64::from(stencil.height) * 4;
+    let pixels = u64::from(stencil.width) * u64::from(stencil.height);
+    if bytes > IMAGE_DECODE_BUDGET_BYTES || pixels > IMAGE_DECODE_MAX_PIXELS {
+        return None;
+    }
+    let (width, height, mut rgba) = decode_image_rgba(stencil)?;
+    // The stencil decode already carries the polarity in the alpha channel
+    // (a 0 sample paints -> alpha 255); the rgb bytes are white filler.
+    let size = IntSize::from_wh(width, height)?;
+    let pixmap = Pixmap::from_vec(rgba, size)?;
+    if let Some(cap) = image_decode_cap() {
+        if width.max(height) > cap {
+            return downsample_pixmap(&pixmap, cap);
+        }
+    }
+    Some(pixmap)
+}
+
 fn decode_image(image: &ImageData) -> Option<Pixmap> {
     // The budget check runs before any allocation, from the declared
     // dimensions alone: w*h*4 with u64 math (the corrupt-dims corpus has
@@ -2527,6 +2581,20 @@ fn decode_image(image: &ImageData) -> Option<Pixmap> {
                 let mx = (x as u64 * mask_width as u64 / width as u64) as u32;
                 let mask_index = (my as usize * mask_width as usize + mx as usize) * 4;
                 let alpha = mask[mask_index] as u32;
+                let index = (y as usize * width as usize + x as usize) * 4;
+                rgba[index + 3] = ((rgba[index + 3] as u32 * alpha) / 255) as u8;
+            }
+        }
+    } else if let Some(stencil) = &image.mask_image {
+        // A /Mask stencil: the decoded alpha already encodes the stencil
+        // polarity (a 0 sample paints).
+        let (mask_width, mask_height, mask) = decode_image_rgba(stencil)?;
+        for y in 0..height {
+            let my = (y as u64 * mask_height as u64 / height as u64) as u32;
+            for x in 0..width {
+                let mx = (x as u64 * mask_width as u64 / width as u64) as u32;
+                let mask_index = (my as usize * mask_width as usize + mx as usize) * 4;
+                let alpha = mask[mask_index + 3] as u32;
                 let index = (y as usize * width as usize + x as usize) * 4;
                 rgba[index + 3] = ((rgba[index + 3] as u32 * alpha) / 255) as u8;
             }
@@ -3424,6 +3492,7 @@ mod tests {
             decode: None,
             image_mask: false,
             smask: None,
+            mask_image: None,
             matte: None,
             icc: None,
             interpolate: false,
@@ -3663,6 +3732,7 @@ mod tests {
             decode: None,
             image_mask: false,
             smask: None,
+            mask_image: None,
             matte: None,
             icc: None,
             interpolate: false,
@@ -3679,6 +3749,7 @@ mod tests {
 
         // A bypass decode of a different image does not insert.
         let other = ImageData {
+                mask_image: None,
             data: Arc::new(vec![0, 0, 255, 0, 0, 255]),
             ..image.clone()
         };
@@ -3689,6 +3760,7 @@ mod tests {
 
         // The next normal decode inserts again.
         let third = ImageData {
+                mask_image: None,
             data: Arc::new(vec![0, 0, 255, 255, 0, 0]),
             ..image.clone()
         };
@@ -3710,6 +3782,7 @@ mod tests {
             decode: None,
             image_mask: false,
             smask: None,
+            mask_image: None,
             matte: None,
             icc: None,
             interpolate: false,
@@ -3739,6 +3812,7 @@ mod tests {
             decode: None,
             image_mask: false,
             smask: None,
+            mask_image: None,
             matte: None,
             icc: None,
             interpolate: false,
@@ -3791,6 +3865,7 @@ mod tests {
             decode: None,
             image_mask: true,
             smask: None,
+            mask_image: None,
             matte: None,
             icc: None,
             interpolate: false,
@@ -3799,6 +3874,7 @@ mod tests {
         assert_eq!(rgba, vec![255, 255, 255, 0, 255, 255, 255, 255]);
 
         let inverted = ImageData {
+                mask_image: None,
             decode: Some(Arc::new(vec![1.0, 0.0])),
             ..image
         };
@@ -3820,6 +3896,7 @@ mod tests {
             decode: None,
             image_mask: true,
             smask: None,
+            mask_image: None,
             matte: None,
             icc: None,
             interpolate: false,
@@ -3866,6 +3943,7 @@ mod tests {
             decode: Some(Arc::new(vec![1.0, 0.0])),
             image_mask: false,
             smask: None,
+            mask_image: None,
             matte: None,
             icc: None,
             interpolate: false,
@@ -3888,6 +3966,7 @@ mod tests {
             decode: None,
             image_mask: false,
             smask: None,
+            mask_image: None,
             matte: None,
             icc: None,
             interpolate: false,
@@ -3910,11 +3989,13 @@ mod tests {
             decode: None,
             image_mask: false,
             smask: None,
+            mask_image: None,
             matte: None,
             icc: None,
             interpolate: false,
         };
         let image = ImageData {
+                mask_image: None,
             width: 1,
             height: 1,
             bits_per_component: 8,
@@ -3948,6 +4029,7 @@ mod tests {
             decode: None,
             image_mask: false,
             smask: None,
+            mask_image: None,
             matte: None,
             icc: None,
             interpolate: false,
@@ -4147,6 +4229,7 @@ mod tests {
     fn image_soft_masks_premultiply_colour_channels() {
         let make = |color_space: ImageColorSpace, data: Vec<u8>, smask: Option<Arc<ImageData>>| {
             ImageData {
+                mask_image: None,
                 width: 1,
                 height: 1,
                 bits_per_component: 8,
@@ -4193,6 +4276,7 @@ mod tests {
             decode: None,
             image_mask: false,
             smask: None,
+            mask_image: None,
             matte: None,
             icc: None,
             interpolate: false,
@@ -4235,11 +4319,13 @@ mod tests {
             decode: None,
             image_mask: false,
             smask: None,
+            mask_image: None,
             matte: None,
             icc: None,
             interpolate: false,
         };
         let red = |smask: Option<Arc<ImageData>>| ImageData {
+                mask_image: None,
             width: 1,
             height: 1,
             bits_per_component: 8,
@@ -4783,6 +4869,7 @@ mod tests {
             decode: None,
             image_mask: false,
             smask: None,
+            mask_image: None,
             matte: None,
             icc: None,
             interpolate: false,
@@ -5185,11 +5272,13 @@ mod tests {
             decode: None,
             image_mask: false,
             smask: None,
+            mask_image: None,
             matte: None,
             icc: None,
             interpolate: false,
         };
         let image = |colour: u8, matte: Option<Arc<Vec<f32>>>| ImageData {
+                mask_image: None,
             width: 1,
             height: 1,
             bits_per_component: 8,
@@ -5238,6 +5327,7 @@ mod tests {
             mask_ranges: None,
             decode: None,
             smask: None,
+            mask_image: None,
             image_mask: false,
             matte: None,
             icc: None,
@@ -5278,6 +5368,7 @@ mod tests {
             mask_ranges: None,
             decode: None,
             smask: None,
+            mask_image: None,
             image_mask: false,
             matte: None,
             icc: None,
@@ -5290,6 +5381,7 @@ mod tests {
         // Pixel-area cap: 4096x4096 = 16.7M px (67MB RGBA passes the byte
         // check) must still be rejected before allocation.
         let image = ImageData {
+                mask_image: None,
             width: 4096,
             height: 4096,
             data: Arc::new(vec![0u8; 16]),
