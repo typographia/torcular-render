@@ -167,6 +167,141 @@ fn parse_curve(tag: &[u8]) -> Option<ToneCurve> {
     }
 }
 
+/// The sRGB chromaticities pdfium's CalRGB conversion normalises against
+/// (cpdf_colorspace.cpp XYZ_to_sRGB_WhitePoint: {Rx,Ry}={0.64,0.33},
+/// {Gx,Gy}={0.30,0.60}, {Bx,By}={0.15,0.06}).
+const SRGB_PRIMARIES_XYZ: [[f32; 3]; 3] = [
+    [0.64, 0.30, 0.15],
+    [0.33, 0.60, 0.06],
+    [0.03, 0.10, 0.79],
+];
+
+fn mat_vec(m: &[[f32; 3]; 3], v: &[f32; 3]) -> [f32; 3] {
+    [
+        m[0][0] * v[0] + m[0][1] * v[1] + m[0][2] * v[2],
+        m[1][0] * v[0] + m[1][1] * v[1] + m[1][2] * v[2],
+        m[2][0] * v[0] + m[2][1] * v[1] + m[2][2] * v[2],
+    ]
+}
+
+fn mat_inverse(m: &[[f32; 3]; 3]) -> Option<[[f32; 3]; 3]> {
+    let det = m[0][0] * (m[1][1] * m[2][2] - m[1][2] * m[2][1])
+        - m[0][1] * (m[1][0] * m[2][2] - m[1][2] * m[2][0])
+        + m[0][2] * (m[1][0] * m[2][1] - m[1][1] * m[2][0]);
+    if det.abs() < f32::EPSILON {
+        return None;
+    }
+    Some([
+        [
+            (m[1][1] * m[2][2] - m[1][2] * m[2][1]) / det,
+            -(m[0][1] * m[2][2] - m[0][2] * m[2][1]) / det,
+            (m[0][1] * m[1][2] - m[0][2] * m[1][1]) / det,
+        ],
+        [
+            -(m[1][0] * m[2][2] - m[1][2] * m[2][0]) / det,
+            (m[0][0] * m[2][2] - m[0][2] * m[2][0]) / det,
+            -(m[0][0] * m[1][2] - m[0][2] * m[1][0]) / det,
+        ],
+        [
+            (m[1][0] * m[2][1] - m[1][1] * m[2][0]) / det,
+            -(m[0][0] * m[2][1] - m[0][1] * m[2][0]) / det,
+            (m[0][0] * m[1][1] - m[0][1] * m[1][0]) / det,
+        ],
+    ])
+}
+
+/// A parametric CalRGB colour space ported from pdfium's native conversion
+/// (CPDF_CalRGB::GetRGB + XYZ_to_sRGB_WhitePoint, cpdf_colorspace.cpp):
+/// input gamma linearisation, XYZ through /Matrix, then the primaries
+/// normalised against the space's white point and the sRGB transfer.  No
+/// Bradford step — pdfium folds the white point into the per-primary
+/// scalars; the encode runs through a 1023-entry sRGB table there and
+/// through the piecewise formula here (within one level).  BlackPoint is
+/// parsed but never applied, matching pdfium.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ParametricRgb {
+    /// rgb_xyz⁻¹ x Diag(rgb_xyz⁻¹ x white_point), the combined XYZ->linear
+    /// sRGB matrix.
+    combined: [[f32; 3]; 3],
+    /// The /Gamma linearisation per channel (identity when absent — pdfium
+    /// reads "Gamma" as an ARRAY only, a scalar gamma stays 1).
+    gamma: [f32; 3],
+}
+
+impl ParametricRgb {
+    /// Builds the transform from the CalRGB dict parameters.  A white point
+    /// failing pdfium's GetWhitePoint check (`Xw > 0 && Yw == 1 && Zw > 0`)
+    /// returns `None` and the caller falls back to plain sRGB.
+    pub fn cal_rgb(
+        white_point: [f64; 3],
+        gamma: [f64; 3],
+        matrix: Option<[[f64; 3]; 3]>,
+    ) -> Option<Self> {
+        let [wx, wy, wz] = white_point;
+        if !(wx > 0.0 && wy == 1.0 && wz > 0.0) {
+            return None;
+        }
+        let gamma = if gamma.iter().any(|value| *value < 0.0) {
+            [1.0; 3]
+        } else {
+            gamma.map(|value| value as f32)
+        };
+        let rgb_xyz_inv = mat_inverse(&SRGB_PRIMARIES_XYZ)?;
+        let scalars = mat_vec(&rgb_xyz_inv, &[wx as f32, wy as f32, wz as f32]);
+        // M = rgb_xyz x Diag(scalars); the /Matrix maps the linearised
+        // components to XYZ first, so combined = M⁻¹ x /Matrix.
+        let mut m = SRGB_PRIMARIES_XYZ;
+        for column in 0..3 {
+            for row in 0..3 {
+                m[row][column] *= scalars[column];
+            }
+        }
+        let m_inv = mat_inverse(&m)?;
+        let combined = match matrix {
+            None => m_inv,
+            Some(matrix) => {
+                let mut product = [[0.0f32; 3]; 3];
+                for (r, out_row) in product.iter_mut().enumerate() {
+                    for (c, value) in out_row.iter_mut().enumerate() {
+                        *value = m_inv[r][0] * (matrix[0][c] as f32)
+                            + m_inv[r][1] * (matrix[1][c] as f32)
+                            + m_inv[r][2] * (matrix[2][c] as f32);
+                    }
+                }
+                product
+            }
+        };
+        Some(Self { combined, gamma })
+    }
+
+    /// Linearised CalRGB components -> encoded sRGB, each in [0, 1].
+    pub fn apply(&self, rgb: [f32; 3]) -> [f32; 3] {
+        let xyz = [
+            rgb[0].clamp(0.0, 1.0).powf(self.gamma[0]),
+            rgb[1].clamp(0.0, 1.0).powf(self.gamma[1]),
+            rgb[2].clamp(0.0, 1.0).powf(self.gamma[2]),
+        ];
+        let linear = mat_vec(&self.combined, &xyz);
+        [
+            encode_srgb_value(linear[0]),
+            encode_srgb_value(linear[1]),
+            encode_srgb_value(linear[2]),
+        ]
+    }
+}
+
+/// The sRGB piecewise transfer, kept in [0, 1] for the colour-space paths
+/// (`to_rgba` works in floats; image bytes round once at the blitter).
+pub fn encode_srgb_value(linear: f32) -> f32 {
+    let value = linear.clamp(0.0, 1.0);
+    let encoded = if value <= 0.003_130_8 {
+        12.92 * value
+    } else {
+        1.055 * value.powf(1.0 / 2.4) - 0.055
+    };
+    encoded.clamp(0.0, 1.0)
+}
+
 fn encode_srgb(linear: f32) -> u8 {
     let value = linear.clamp(0.0, 1.0);
     let encoded = if value <= 0.003_130_8 {
