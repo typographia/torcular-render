@@ -2720,8 +2720,18 @@ fn decode_image_rgba_inner(image: &ImageData) -> Option<(u32, u32, Vec<u8>)> {
     }
 }
 
-fn decode_jpeg(data: &[u8]) -> Option<(Vec<u8>, u16, u16, jpeg_decoder::PixelFormat)> {
+fn decode_jpeg(
+    data: &[u8],
+    cap: Option<u32>,
+) -> Option<(Vec<u8>, u16, u16, jpeg_decoder::PixelFormat)> {
     let mut decoder = jpeg_decoder::Decoder::new(std::io::Cursor::new(data));
+    // Thumbnail paths set a decode cap; request it as the target size so
+    // the decoder picks the coarsest IDCT scale (1/1..1/8, libjpeg-style)
+    // whose output still covers the cap — the 48 MB transient of a
+    // 4000x3000 photograph collapses to the 1/4 or 1/8 coefficient set.
+    if let Some(cap) = cap {
+        let _ = decoder.scale(u16::try_from(cap).unwrap_or(u16::MAX), u16::try_from(cap).unwrap_or(u16::MAX));
+    }
     let pixels = decoder.decode().ok()?;
     let info = decoder.info()?;
     Some((pixels, info.width, info.height, info.pixel_format))
@@ -2771,12 +2781,13 @@ fn patch_jpeg_dimensions(data: &[u8], width: u16, height: u16) -> Option<Vec<u8>
 }
 
 fn decode_dct_image_rgba(image: &ImageData) -> Option<(u32, u32, Vec<u8>)> {
+    let cap = image_decode_cap();
     let (pixels, width, height, pixel_format) =
-        decode_jpeg(image.data.as_slice()).or_else(|| {
+        decode_jpeg(image.data.as_slice(), cap).or_else(|| {
             let width = u16::try_from(image.width).ok()?;
             let height = u16::try_from(image.height).ok()?;
             let patched = patch_jpeg_dimensions(image.data.as_slice(), width, height)?;
-            decode_jpeg(&patched)
+            decode_jpeg(&patched, cap)
         })?;
     let mut rgba = Vec::with_capacity(width as usize * height as usize * 4);
     match pixel_format {
