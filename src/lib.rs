@@ -416,6 +416,65 @@ impl DisplayList {
         self.ops.is_empty()
     }
 
+    /// Removes every text marking from the list, in place.
+    ///
+    /// Text is identified as [`DrawOp::GlyphRun`] markers and `DrawOp::Path`
+    /// ops carrying glyph-snap data (the lowered fill-only glyph outlines);
+    /// both are dropped.  Text painted as plain path outlines (stroke text,
+    /// Type3 and pattern text without snap data) is not distinguishable from
+    /// artwork here and is kept — the same visibility the display list has
+    /// everywhere else.  Groups, soft masks, clips and tiling-pattern cells
+    /// are recursed into; shared `Arc` payloads are cloned only when they
+    /// actually contain text to remove.
+    pub fn strip_text(&mut self) {
+        Self::strip_text_ops(&mut self.ops);
+    }
+
+    fn strip_text_ops(ops: &mut Vec<DrawOp>) {
+        ops.retain(|op| match op {
+            DrawOp::GlyphRun { .. } => false,
+            DrawOp::Path { glyph, .. } => glyph.is_none(),
+            _ => true,
+        });
+        for op in ops.iter_mut() {
+            match op {
+                DrawOp::Group { ops: nested, .. } | DrawOp::StencilMask { ops: nested, .. }
+                | DrawOp::Clip { ops: nested, .. } => Self::strip_text_ops(nested),
+                DrawOp::SoftMask { mask, ops: nested, .. } => {
+                    // A soft mask can be built from text shapes; only take
+                    // the shared-list clone cost when it has text.
+                    if DisplayList::ops_have_text(&mask.ops) {
+                        Arc::make_mut(mask).strip_text();
+                    }
+                    Self::strip_text_ops(nested);
+                }
+                DrawOp::TilingPattern { pattern, .. } => {
+                    // Only take the shared-cell clone cost when the cell
+                    // really has text in it.
+                    if DisplayList::ops_have_text(&pattern.cell.ops) {
+                        let data = Arc::make_mut(pattern);
+                        Arc::make_mut(&mut data.cell).strip_text();
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    fn ops_have_text(ops: &[DrawOp]) -> bool {
+        ops.iter().any(|op| match op {
+            DrawOp::GlyphRun { .. } => true,
+            DrawOp::Path { glyph, .. } => glyph.is_some(),
+            DrawOp::Group { ops, .. } | DrawOp::StencilMask { ops, .. }
+            | DrawOp::Clip { ops, .. } => Self::ops_have_text(ops),
+            DrawOp::SoftMask { mask, ops, .. } => {
+                Self::ops_have_text(&mask.ops) || Self::ops_have_text(ops)
+            }
+            DrawOp::TilingPattern { pattern, .. } => Self::ops_have_text(&pattern.cell.ops),
+            _ => false,
+        })
+    }
+
     /// Approximate heap bytes retained by this list: the op array plus image
     /// samples, palettes, nested pattern/group/mask lists and segment arrays.
     /// Shared images are counted once.  A viewer uses it as a cache budget,
@@ -579,6 +638,187 @@ mod tests {
             blend: BlendMode::Normal,
         });
         assert_eq!(list.ops.len(), 2);
+    }
+
+    #[test]
+    fn strip_text_removes_runs_and_snapped_outlines_but_keeps_artwork() {
+        let mut list = DisplayList::default();
+        list.push(DrawOp::GlyphRun {
+            font: "F1".into(),
+            size: 12.0,
+            origin: Point::new(0, 0),
+            text: "A".into(),
+            bbox: Rect::new(0, 0, 7_000_000, 10_000_000),
+            blend: BlendMode::Normal,
+        });
+        list.push(DrawOp::Path {
+            segments: Vec::new(),
+            bbox: Rect::ZERO,
+            fill: Some([0.0, 0.0, 0.0, 1.0]),
+            stroke: None,
+            width: 0.0,
+            stroke_style: None,
+            even_odd: false,
+            glyph: Some(GlyphSnap {
+                origin: Point::new(0, 0),
+                advance: Point::new(7_000_000, 0),
+                run: 0,
+                size: 12.0,
+            }),
+            blend: BlendMode::Normal,
+        });
+        list.push(DrawOp::Path {
+            segments: Vec::new(),
+            bbox: Rect::new(0, 0, 10_000_000, 10_000_000),
+            fill: Some([1.0, 0.0, 0.0, 1.0]),
+            stroke: None,
+            width: 0.0,
+            stroke_style: None,
+            even_odd: false,
+            glyph: None,
+            blend: BlendMode::Normal,
+        });
+        list.strip_text();
+        assert_eq!(list.ops.len(), 1);
+        assert!(matches!(&list.ops[0], DrawOp::Path { glyph: None, .. }));
+    }
+
+    #[test]
+    fn strip_text_recurses_into_groups_clips_and_masks() {
+        let mut list = DisplayList::default();
+        list.push(DrawOp::Group {
+            alpha: 1.0,
+            blend: BlendMode::Normal,
+            isolated: false,
+            knockout: false,
+            ops: vec![DrawOp::GlyphRun {
+                font: "F1".into(),
+                size: 12.0,
+                origin: Point::new(0, 0),
+                text: "in group".into(),
+                bbox: Rect::ZERO,
+                blend: BlendMode::Normal,
+            }],
+        });
+        list.push(DrawOp::Clip {
+            bbox: Rect::ZERO,
+            segments: Vec::new(),
+            even_odd: false,
+            stroke: None,
+            ops: vec![DrawOp::GlyphRun {
+                font: "F1".into(),
+                size: 12.0,
+                origin: Point::new(0, 0),
+                text: "in clip".into(),
+                bbox: Rect::ZERO,
+                blend: BlendMode::Normal,
+            }],
+        });
+        list.push(DrawOp::SoftMask {
+            mask: Arc::new(DisplayList {
+                ops: vec![DrawOp::GlyphRun {
+                    font: "F1".into(),
+                    size: 12.0,
+                    origin: Point::new(0, 0),
+                    text: "mask text".into(),
+                    bbox: Rect::ZERO,
+                    blend: BlendMode::Normal,
+                }],
+            }),
+            luminance: true,
+            transfer: None,
+            backdrop: None,
+            ops: vec![DrawOp::Path {
+                segments: Vec::new(),
+                bbox: Rect::ZERO,
+                fill: Some([0.0, 0.0, 0.0, 1.0]),
+                stroke: None,
+                width: 0.0,
+                stroke_style: None,
+                even_odd: false,
+                glyph: None,
+                blend: BlendMode::Normal,
+            }],
+        });
+        list.strip_text();
+        assert!(matches!(&list.ops[0], DrawOp::Group { ops, .. } if ops.is_empty()));
+        assert!(matches!(&list.ops[1], DrawOp::Clip { ops, .. } if ops.is_empty()));
+        let mask_text_gone = match &list.ops[2] {
+            DrawOp::SoftMask { mask, ops, .. } => mask.ops.is_empty() && ops.len() == 1,
+            _ => false,
+        };
+        assert!(mask_text_gone);
+    }
+
+    #[test]
+    fn strip_text_leaves_a_shared_pattern_cell_without_text_alone() {
+        let cell = Arc::new(DisplayList {
+            ops: vec![DrawOp::Path {
+                segments: Vec::new(),
+                bbox: Rect::ZERO,
+                fill: Some([0.0, 0.0, 1.0, 1.0]),
+                stroke: None,
+                width: 0.0,
+                stroke_style: None,
+                even_odd: false,
+                glyph: None,
+                blend: BlendMode::Normal,
+            }],
+        });
+        let pattern = Arc::new(TilingPatternData {
+            cell: Arc::clone(&cell),
+            matrix: [1.0, 0.0, 0.0, 1.0, 0.0, 0.0],
+            bbox: [0.0, 0.0, 10.0, 10.0],
+            x_step: 10.0,
+            y_step: 10.0,
+            colored: true,
+        });
+        let mut list = DisplayList::default();
+        list.push(DrawOp::TilingPattern {
+            bbox: Rect::ZERO,
+            pattern: Arc::clone(&pattern),
+            tint: None,
+            alpha: 1.0,
+            blend: BlendMode::Normal,
+        });
+        let mut text_cell = (*cell).clone();
+        text_cell.ops.push(DrawOp::GlyphRun {
+            font: "F1".into(),
+            size: 12.0,
+            origin: Point::new(0, 0),
+            text: "cell text".into(),
+            bbox: Rect::ZERO,
+            blend: BlendMode::Normal,
+        });
+        let mut list2 = DisplayList::default();
+        list2.push(DrawOp::TilingPattern {
+            bbox: Rect::ZERO,
+            pattern: Arc::new(TilingPatternData {
+                cell: Arc::new(text_cell),
+                matrix: [1.0, 0.0, 0.0, 1.0, 0.0, 0.0],
+                bbox: [0.0, 0.0, 10.0, 10.0],
+                x_step: 10.0,
+                y_step: 10.0,
+                colored: true,
+            }),
+            tint: None,
+            alpha: 1.0,
+            blend: BlendMode::Normal,
+        });
+        // The text-free list keeps sharing the original Arc.
+        let before = Arc::strong_count(&pattern);
+        list.strip_text();
+        assert_eq!(Arc::strong_count(&pattern), before);
+        // The list whose cell carries text gets the cell stripped.
+        list2.strip_text();
+        match &list2.ops[0] {
+            DrawOp::TilingPattern { pattern, .. } => {
+                // The text op is gone; the artwork path stays.
+                assert_eq!(pattern.cell.ops.len(), 1);
+                assert!(matches!(&pattern.cell.ops[0], DrawOp::Path { glyph: None, .. }));
+            }
+            other => panic!("unexpected op: {other:?}"),
+        }
     }
 
     #[test]
