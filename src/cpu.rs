@@ -2074,8 +2074,28 @@ fn pdfium_stretch(
     }
     let src = pixmap.data();
     let src_stride = pixmap.width() as usize * 4;
-    // Vertical pass into an intermediate buffer at source width.
     let weights_y = stretch_weights_with(dest_h as usize, src_h, interpolate);
+    let weights_x = stretch_weights_with(dest_w as usize, src_w, interpolate);
+    // Nearest-neighbour magnification has one exact tap per axis; copy the
+    // source pixels directly instead of running two weighted passes.
+    if weights_y.iter().all(|weights| weights.len() == 1 && weights[0].1 == 1 << 16)
+        && weights_x.iter().all(|weights| weights.len() == 1 && weights[0].1 == 1 << 16)
+    {
+        let mut out = Pixmap::new(dest_w, dest_h)?;
+        let out_data = out.data_mut();
+        let out_stride = dest_w as usize * 4;
+        for (dy, weights) in weights_y.iter().enumerate() {
+            let source_row = weights[0].0 * src_stride;
+            let out_row = dy * out_stride;
+            for (dx, weights) in weights_x.iter().enumerate() {
+                let source = source_row + weights[0].0 * 4;
+                out_data[out_row + dx * 4..out_row + dx * 4 + 4]
+                    .copy_from_slice(&src[source..source + 4]);
+            }
+        }
+        return Some(out);
+    }
+    // Vertical pass into an intermediate buffer at source width.
     let mut intermediate = vec![0u8; dest_h as usize * src_w * 4];
     // One accumulator for every destination row: allocating a source-width
     // u32 buffer per row was a measurable part of image scaling.
@@ -2097,7 +2117,6 @@ fn pdfium_stretch(
     let mut out = Pixmap::new(dest_w, dest_h)?;
     let out_data = out.data_mut();
     let out_stride = dest_w as usize * 4;
-    let weights_x = stretch_weights_with(dest_w as usize, src_w, interpolate);
     for dy in 0..dest_h as usize {
         let row = &intermediate[dy * src_w * 4..(dy + 1) * src_w * 4];
         for (dx, weights) in weights_x.iter().enumerate() {
