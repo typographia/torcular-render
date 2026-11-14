@@ -48,19 +48,35 @@ pub struct IccTransform {
 }
 
 /// The sRGB encode table is profile-independent; build it once per process.
-const ENCODE_STEPS: usize = 1 << 20;
-static SRGB_ENCODE_LUT: std::sync::OnceLock<Box<[u8]>> = std::sync::OnceLock::new();
+const ENCODE_STEPS: usize = 1 << 18;
 
-fn srgb_encode_lut() -> &'static [u8] {
-    SRGB_ENCODE_LUT
-        .get_or_init(|| {
-            let mut table = vec![0u8; ENCODE_STEPS + 1];
-            for (index, slot) in table.iter_mut().enumerate() {
-                *slot = encode_srgb(index as f32 / ENCODE_STEPS as f32);
+struct SrgbTables {
+    encode: Box<[u8]>,
+    /// One bit per bucket: set when the neighbouring buckets round to the
+    /// same byte, so the bucket can be answered from `encode` alone.
+    flat: Box<[u8]>,
+}
+
+static SRGB_TABLES: std::sync::OnceLock<SrgbTables> = std::sync::OnceLock::new();
+
+fn srgb_tables() -> &'static SrgbTables {
+    SRGB_TABLES.get_or_init(|| {
+        let mut encode = vec![0u8; ENCODE_STEPS + 1];
+        for (index, slot) in encode.iter_mut().enumerate() {
+            *slot = encode_srgb(index as f32 / ENCODE_STEPS as f32);
+        }
+        let mut flat = vec![0u8; (ENCODE_STEPS + 1).div_ceil(8)];
+        for index in 1..ENCODE_STEPS {
+            let value = encode[index];
+            if encode[index - 1] == value && encode[index + 1] == value {
+                flat[index >> 3] |= 1 << (index & 7);
             }
-            table.into_boxed_slice()
-        })
-        .as_ref()
+        }
+        SrgbTables {
+            encode: encode.into_boxed_slice(),
+            flat: flat.into_boxed_slice(),
+        }
+    })
 }
 
 impl IccTransform {
@@ -151,7 +167,9 @@ impl IccTransform {
                 *slot = curve.linearize(value as u8);
             }
         }
-        let encode = srgb_encode_lut();
+        let tables = srgb_tables();
+        let encode = &tables.encode;
+        let flat = &tables.flat;
         let index_of = |linear_srgb: f32| {
             // Positive values only; truncating after +0.5 avoids a libm
             // `roundf` call in the per-channel inner loop.
@@ -159,15 +177,11 @@ impl IccTransform {
         };
         let encode_exact = |linear_srgb: f32| -> u8 {
             let index = index_of(linear_srgb);
-            // If the neighbouring table buckets round to the same byte, every
-            // value in this bucket maps there too.  Only pixels on a bucket
-            // boundary need the exact formula, which keeps the LUT lossless
-            // while avoiding `powf` for almost every pixel.
-            if (1..ENCODE_STEPS).contains(&index) {
-                let value = encode[index];
-                if encode[index - 1] == value && encode[index + 1] == value {
-                    return value;
-                }
+            // A flat bucket has the same byte at its two neighbours, so every
+            // value in it rounds there too.  Boundary buckets use the exact
+            // formula, which keeps the LUT lossless.
+            if index < ENCODE_STEPS && flat[index >> 3] & (1 << (index & 7)) != 0 {
+                return encode[index];
             }
             encode_srgb(linear_srgb)
         };

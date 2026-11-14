@@ -3227,6 +3227,44 @@ fn decode_raw_image_rgba_8(
     if image.data.len() < row_bytes * height {
         return None;
     }
+    if image.decode.is_none()
+        && !image.image_mask
+        && image.mask_ranges.is_none()
+        && image.smask.is_none()
+    {
+        let samples = &image.data[..row_bytes * height];
+        let mut rgba = Vec::with_capacity(width * height * 4);
+        match image.color_space {
+            ImageColorSpace::Rgb => {
+                for sample in samples.chunks_exact(3) {
+                    rgba.extend_from_slice(&[sample[0], sample[1], sample[2], 255]);
+                }
+            }
+            ImageColorSpace::Gray => {
+                for &value in samples {
+                    rgba.extend_from_slice(&[value, value, value, 255]);
+                }
+            }
+            ImageColorSpace::Cmyk => {
+                for sample in samples.chunks_exact(4) {
+                    let rgb = crate::cmyk::to_rgb(sample[0], sample[1], sample[2], sample[3]);
+                    rgba.extend_from_slice(&[rgb[0], rgb[1], rgb[2], 255]);
+                }
+            }
+            ImageColorSpace::Indexed => {
+                for &sample in samples {
+                    let entry = image
+                        .palette
+                        .as_deref()
+                        .and_then(|palette| palette.get(usize::from(sample)))
+                        .copied()
+                        .unwrap_or([0, 0, 0]);
+                    rgba.extend_from_slice(&[entry[0], entry[1], entry[2], 255]);
+                }
+            }
+        }
+        return Some((width as u32, height as u32, rgba));
+    }
     let has_decode = image.decode.is_some();
     let mut decoded = [[0u8; 256]; 4];
     if has_decode {
