@@ -47,6 +47,22 @@ pub struct IccTransform {
     matrix: [[f32; 3]; 3],
 }
 
+/// The sRGB encode table is profile-independent; build it once per process.
+const ENCODE_STEPS: usize = 1 << 20;
+static SRGB_ENCODE_LUT: std::sync::OnceLock<Box<[u8]>> = std::sync::OnceLock::new();
+
+fn srgb_encode_lut() -> &'static [u8] {
+    SRGB_ENCODE_LUT
+        .get_or_init(|| {
+            let mut table = vec![0u8; ENCODE_STEPS + 1];
+            for (index, slot) in table.iter_mut().enumerate() {
+                *slot = encode_srgb(index as f32 / ENCODE_STEPS as f32);
+            }
+            table.into_boxed_slice()
+        })
+        .as_ref()
+}
+
 impl IccTransform {
     /// Parse a matrix/TRC profile.  Other profile classes return `None` and
     /// the caller keeps its existing colour-space fallback.
@@ -118,6 +134,57 @@ impl IccTransform {
             *value = encode_srgb(linear_srgb);
         }
         out
+    }
+
+    /// Applies the transform to a whole RGBA buffer.
+    ///
+    /// `apply` evaluates six `powf` calls per pixel (three input tone curves
+    /// and three sRGB encodes).  Image decode does not need that: the input
+    /// is 8-bit, so each tone curve becomes a 256-entry table, and the
+    /// channel-independent sRGB encode becomes one 16-bit table.  The
+    /// per-pixel work is then three lookups, a 3x3 matrix and three table
+    /// lookups.
+    pub fn apply_rgba(&self, rgba: &mut [u8]) {
+        let mut linear = [[0.0f32; 256]; 3];
+        for (channel, curve) in self.curves.iter().enumerate() {
+            for (value, slot) in linear[channel].iter_mut().enumerate() {
+                *slot = curve.linearize(value as u8);
+            }
+        }
+        let encode = srgb_encode_lut();
+        let index_of = |linear_srgb: f32| {
+            // Positive values only; truncating after +0.5 avoids a libm
+            // `roundf` call in the per-channel inner loop.
+            (linear_srgb.clamp(0.0, 1.0) * ENCODE_STEPS as f32 + 0.5) as usize
+        };
+        let encode_exact = |linear_srgb: f32| -> u8 {
+            let index = index_of(linear_srgb);
+            // If the neighbouring table buckets round to the same byte, every
+            // value in this bucket maps there too.  Only pixels on a bucket
+            // boundary need the exact formula, which keeps the LUT lossless
+            // while avoiding `powf` for almost every pixel.
+            if (1..ENCODE_STEPS).contains(&index) {
+                let value = encode[index];
+                if encode[index - 1] == value && encode[index + 1] == value {
+                    return value;
+                }
+            }
+            encode_srgb(linear_srgb)
+        };
+        for pixel in rgba.as_chunks_mut::<4>().0 {
+            let r = linear[0][usize::from(pixel[0])];
+            let g = linear[1][usize::from(pixel[1])];
+            let b = linear[2][usize::from(pixel[2])];
+            let x = self.matrix[0][0] * r + self.matrix[0][1] * g + self.matrix[0][2] * b;
+            let y = self.matrix[1][0] * r + self.matrix[1][1] * g + self.matrix[1][2] * b;
+            let z = self.matrix[2][0] * r + self.matrix[2][1] * g + self.matrix[2][2] * b;
+            for channel in 0..3 {
+                let linear_srgb =
+                    D50_TO_SRGB[channel][0] * x + D50_TO_SRGB[channel][1] * y
+                        + D50_TO_SRGB[channel][2] * z;
+                pixel[channel] = encode_exact(linear_srgb);
+            }
+        }
     }
 }
 
@@ -340,5 +407,49 @@ mod tests {
         assert_eq!(transform.apply([122, 32, 32]), [133, 47, 42]);
         assert_eq!(transform.apply([128, 64, 64]), [140, 83, 81]);
         assert_eq!(transform.apply([255, 0, 0]), [240, 37, 0]);
+    }
+
+    #[test]
+    fn rgba_lut_matches_per_pixel_apply() {
+        let transform = IccTransform {
+            curves: [
+                ToneCurve::Gamma(1.796_875),
+                ToneCurve::Table(vec![0.0, 0.2, 0.6, 1.0]),
+                ToneCurve::Gamma(2.2),
+            ],
+            matrix: [
+                [0.436, 0.385, 0.143],
+                [0.222, 0.717, 0.061],
+                [0.014, 0.097, 0.714],
+            ],
+        };
+        let samples = [0u8, 1, 8, 16, 32, 64, 96, 128, 160, 192, 224, 255];
+        let mut rgba = Vec::with_capacity(samples.len().pow(3) * 4);
+        for r in samples {
+            for g in samples {
+                for b in samples {
+                    rgba.extend_from_slice(&[r, g, b, 7]);
+                }
+            }
+        }
+        let expected: Vec<[u8; 4]> = rgba
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|pixel| {
+                let mapped = transform.apply([pixel[0], pixel[1], pixel[2]]);
+                [mapped[0], mapped[1], mapped[2], pixel[3]]
+            })
+            .collect();
+        transform.apply_rgba(&mut rgba);
+        let got: Vec<[u8; 4]> = rgba
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|pixel| [pixel[0], pixel[1], pixel[2], pixel[3]])
+            .collect();
+        for (index, (left, right)) in got.iter().zip(&expected).enumerate() {
+            assert_eq!(left, right, "pixel {index} differs");
+        }
     }
 }

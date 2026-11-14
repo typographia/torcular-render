@@ -2813,11 +2813,7 @@ fn decode_image_rgba(image: &ImageData) -> Option<(u32, u32, Vec<u8>)> {
         }
     }
     if let Some(icc) = &image.icc {
-        let (pixels, _) = rgba.as_chunks_mut::<4>();
-        for pixel in pixels {
-            let mapped = icc.apply([pixel[0], pixel[1], pixel[2]]);
-            pixel[..3].copy_from_slice(&mapped);
-        }
+        icc.apply_rgba(&mut rgba);
     }
     Some((width, height, rgba))
 }
@@ -3112,6 +3108,9 @@ fn decode_raw_image_rgba(image: &ImageData) -> Option<(u32, u32, Vec<u8>)> {
     if image.data.len() < row_bytes * height {
         return None;
     }
+    if bits == 8 {
+        return decode_raw_image_rgba_8(image, width, height, components);
+    }
     let maximum = (1u32 << bits) - 1;
     let mut rgba = Vec::with_capacity(width * height * 4);
     for y in 0..height {
@@ -3206,6 +3205,132 @@ fn decode_raw_image_rgba(image: &ImageData) -> Option<(u32, u32, Vec<u8>)> {
                         });
                     if masked {
                         rgba[alpha_index] = 0;
+                    }
+                }
+            }
+        }
+    }
+    Some((width as u32, height as u32, rgba))
+}
+
+/// 8-bit raw images are the common case (Flate RGB/gray slides, PNG-style
+/// samples).  The generic decoder extracts every sample bit-by-bit and
+/// re-evaluates `/Decode` per pixel; this path reads bytes directly and
+/// precomputes the 256-entry sample and alpha maps.
+fn decode_raw_image_rgba_8(
+    image: &ImageData,
+    width: usize,
+    height: usize,
+    components: usize,
+) -> Option<(u32, u32, Vec<u8>)> {
+    let row_bytes = width * components;
+    if image.data.len() < row_bytes * height {
+        return None;
+    }
+    let has_decode = image.decode.is_some();
+    let mut decoded = [[0u8; 256]; 4];
+    if has_decode {
+        for (component, lut) in decoded.iter_mut().enumerate().take(components) {
+            for (sample, slot) in lut.iter_mut().enumerate() {
+                *slot = (decoded_fraction(image, component, sample as u32, 255) * 255.0)
+                    .round()
+                    .clamp(0.0, 255.0) as u8;
+            }
+        }
+    }
+    let stencil_alpha = if image.image_mask {
+        let mut lut = [0u8; 256];
+        for (sample, slot) in lut.iter_mut().enumerate() {
+            let fraction = decoded_fraction(image, 0, sample as u32, 255);
+            *slot = ((1.0 - fraction).clamp(0.0, 1.0) * 255.0).round() as u8;
+        }
+        Some(lut)
+    } else {
+        None
+    };
+    let palette = if image.color_space == ImageColorSpace::Indexed {
+        let palette_len = image.palette.as_deref().map_or(1, Vec::len);
+        let mut lut = [[0u8; 3]; 256];
+        for (sample, slot) in lut.iter_mut().enumerate() {
+            let index = decoded_index(image, sample as u32, 255, palette_len);
+            *slot = image
+                .palette
+                .as_deref()
+                .and_then(|palette| palette.get(index))
+                .copied()
+                .unwrap_or([0, 0, 0]);
+        }
+        Some(lut)
+    } else {
+        None
+    };
+    let mut rgba = Vec::with_capacity(width * height * 4);
+    for y in 0..height {
+        let row_start = y * row_bytes;
+        let row = &image.data[row_start..row_start + row_bytes];
+        for x in 0..width {
+            let start = x * components;
+            let sample = &row[start..start + components];
+            if let Some(alpha) = &stencil_alpha {
+                rgba.extend_from_slice(&[255, 255, 255, alpha[usize::from(sample[0])]]);
+                continue;
+            }
+            match image.color_space {
+                ImageColorSpace::Indexed => {
+                    let entry = palette
+                        .as_ref()
+                        .and_then(|palette| palette.get(usize::from(sample[0])))
+                        .copied()
+                        .unwrap_or([0, 0, 0]);
+                    rgba.extend_from_slice(&[entry[0], entry[1], entry[2], 255]);
+                }
+                ImageColorSpace::Gray => {
+                    let value = if has_decode {
+                        decoded[0][usize::from(sample[0])]
+                    } else {
+                        sample[0]
+                    };
+                    rgba.extend_from_slice(&[value, value, value, 255]);
+                }
+                ImageColorSpace::Rgb => {
+                    let value = |component: usize| {
+                        if has_decode {
+                            decoded[component][usize::from(sample[component])]
+                        } else {
+                            sample[component]
+                        }
+                    };
+                    rgba.extend_from_slice(&[value(0), value(1), value(2), 255]);
+                }
+                ImageColorSpace::Cmyk => {
+                    let value = |component: usize| {
+                        if has_decode {
+                            decoded[component][usize::from(sample[component])]
+                        } else {
+                            sample[component]
+                        }
+                    };
+                    let rgb = crate::cmyk::to_rgb(value(0), value(1), value(2), value(3));
+                    rgba.extend_from_slice(&[rgb[0], rgb[1], rgb[2], 255]);
+                }
+            }
+            if let Some(ranges) = &image.mask_ranges {
+                if image.smask.is_none() {
+                    let components = match image.color_space {
+                        ImageColorSpace::Indexed | ImageColorSpace::Gray => 1,
+                        ImageColorSpace::Rgb => 3,
+                        ImageColorSpace::Cmyk => 4,
+                    };
+                    let masked = components * 2 <= ranges.len()
+                        && (0..components).all(|component| {
+                            let value = i64::from(sample[component]);
+                            let low = ranges[component * 2].clamp(0, 255);
+                            let high = ranges[component * 2 + 1].clamp(0, 255);
+                            low <= value && value <= high
+                        });
+                    if masked {
+                        let alpha = rgba.len() - 1;
+                        rgba[alpha] = 0;
                     }
                 }
             }
