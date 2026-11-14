@@ -376,7 +376,9 @@ fn encode_srgb(linear: f32) -> u8 {
     } else {
         1.055 * value.powf(1.0 / 2.4) - 0.055
     };
-    (encoded.clamp(0.0, 1.0) * 255.0).round() as u8
+    // Positive values only: truncating after +0.5 avoids `roundf` on the
+    // table build and the per-pixel boundary fallback.
+    (encoded.clamp(0.0, 1.0) * 255.0 + 0.5) as u8
 }
 
 #[cfg(test)]
