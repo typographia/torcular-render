@@ -185,17 +185,22 @@ impl IccTransform {
             }
             encode_srgb(linear_srgb)
         };
+        let mut combined = [[0.0f32; 3]; 3];
+        for (row, out) in combined.iter_mut().enumerate() {
+            for (column, slot) in out.iter_mut().enumerate() {
+                *slot = D50_TO_SRGB[row][0] * self.matrix[0][column]
+                    + D50_TO_SRGB[row][1] * self.matrix[1][column]
+                    + D50_TO_SRGB[row][2] * self.matrix[2][column];
+            }
+        }
         for pixel in rgba.as_chunks_mut::<4>().0 {
             let r = linear[0][usize::from(pixel[0])];
             let g = linear[1][usize::from(pixel[1])];
             let b = linear[2][usize::from(pixel[2])];
-            let x = self.matrix[0][0] * r + self.matrix[0][1] * g + self.matrix[0][2] * b;
-            let y = self.matrix[1][0] * r + self.matrix[1][1] * g + self.matrix[1][2] * b;
-            let z = self.matrix[2][0] * r + self.matrix[2][1] * g + self.matrix[2][2] * b;
             for channel in 0..3 {
-                let linear_srgb =
-                    D50_TO_SRGB[channel][0] * x + D50_TO_SRGB[channel][1] * y
-                        + D50_TO_SRGB[channel][2] * z;
+                let linear_srgb = combined[channel][0] * r
+                    + combined[channel][1] * g
+                    + combined[channel][2] * b;
                 pixel[channel] = encode_exact(linear_srgb);
             }
         }

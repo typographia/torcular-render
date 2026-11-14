@@ -278,6 +278,17 @@ pub fn render_tile(
 }
 
 pub fn write_png(pixmap: &Pixmap, path: &Path) -> Result<(), RenderError> {
+    write_png_with_speed(pixmap, path, false)
+}
+
+/// Writes a PNG with the canonical encoder settings by default.  `fast`
+/// selects the zlib "fast" level: pixels are identical but the compressed
+/// bytes (and file size) differ, so callers opt in explicitly.
+pub fn write_png_with_speed(
+    pixmap: &Pixmap,
+    path: &Path,
+    fast: bool,
+) -> Result<(), RenderError> {
     let file = std::fs::File::create(path).map_err(|error| RenderError {
         message: format!("{}: {error}", path.display()),
     })?;
@@ -285,6 +296,9 @@ pub fn write_png(pixmap: &Pixmap, path: &Path) -> Result<(), RenderError> {
     let mut encoder = png::Encoder::new(writer, pixmap.width(), pixmap.height());
     encoder.set_color(png::ColorType::Rgba);
     encoder.set_depth(png::BitDepth::Eight);
+    if fast {
+        encoder.set_compression(png::Compression::Fast);
+    }
     let mut writer = encoder.write_header().map_err(|error| RenderError {
         message: format!("{}: {error}", path.display()),
     })?;
@@ -2063,9 +2077,12 @@ fn pdfium_stretch(
     // Vertical pass into an intermediate buffer at source width.
     let weights_y = stretch_weights_with(dest_h as usize, src_h, interpolate);
     let mut intermediate = vec![0u8; dest_h as usize * src_w * 4];
+    // One accumulator for every destination row: allocating a source-width
+    // u32 buffer per row was a measurable part of image scaling.
+    let mut acc = vec![0u32; src_w * 4];
     for (dy, weights) in weights_y.iter().enumerate() {
         let out = &mut intermediate[dy * src_w * 4..(dy + 1) * src_w * 4];
-        let mut acc = vec![0u32; src_w * 4];
+        acc.fill(0);
         for &(sy, weight) in weights {
             let row = &src[sy * src_stride..(sy + 1) * src_stride];
             for (x, cell) in acc.iter_mut().enumerate() {
