@@ -412,6 +412,71 @@ fn cull_margin(op: &DrawOp, transform: Transform) -> f32 {
     }
 }
 
+/// Device-space union of a group's child operations, clamped to the canvas.
+///
+/// `None` means "use the whole canvas": at least one child has no usable
+/// bbox, so a sub-region would risk clipping it.  An empty rectangle means
+/// the group paints nothing.
+fn group_device_bounds(
+    ops: &[DrawOp],
+    transform: Transform,
+    width: u32,
+    height: u32,
+) -> Option<(i32, i32, u32, u32)> {
+    if ops.is_empty() {
+        return Some((0, 0, 0, 0));
+    }
+    let mut left = f32::INFINITY;
+    let mut top = f32::INFINITY;
+    let mut right = f32::NEG_INFINITY;
+    let mut bottom = f32::NEG_INFINITY;
+    for op in ops {
+        let bounds = device_bounds(op.bbox(), transform)?;
+        let margin = cull_margin(op, transform);
+        left = left.min(bounds.0 - margin);
+        top = top.min(bounds.1 - margin);
+        right = right.max(bounds.0 + bounds.2 + margin);
+        bottom = bottom.max(bounds.1 + bounds.3 + margin);
+    }
+    let x0 = left.floor().max(0.0) as i64;
+    let y0 = top.floor().max(0.0) as i64;
+    let x1 = right.ceil().min(width as f32).max(0.0) as i64;
+    let y1 = bottom.ceil().min(height as f32).max(0.0) as i64;
+    if x1 <= x0 || y1 <= y0 {
+        return Some((0, 0, 0, 0));
+    }
+    // A large group is cheaper to render in place than to copy out and back.
+    if (x0 == 0 && y0 == 0 && x1 >= i64::from(width) && y1 >= i64::from(height))
+        || (x1 - x0) as f64 * (y1 - y0) as f64 >= f64::from(width) * f64::from(height) * 0.9
+    {
+        return None;
+    }
+    Some((x0 as i32, y0 as i32, (x1 - x0) as u32, (y1 - y0) as u32))
+}
+
+/// Copies a device-space rectangle out of the page canvas.
+fn copy_canvas_region(
+    canvas: &tiny_skia::PixmapMut<'_>,
+    x: i32,
+    y: i32,
+    width: u32,
+    height: u32,
+) -> Option<tiny_skia::Pixmap> {
+    let mut out = tiny_skia::Pixmap::new(width, height)?;
+    {
+        let mut out_canvas = out.as_mut();
+        out_canvas.draw_pixmap(
+            -x,
+            -y,
+            canvas.as_ref(),
+            &tiny_skia::PixmapPaint::default(),
+            Transform::identity(),
+            None,
+        );
+    }
+    Some(out)
+}
+
 fn draw_ops_culled(
     canvas: &mut tiny_skia::PixmapMut<'_>,
     ops: &[DrawOp],
@@ -1551,8 +1616,25 @@ fn draw_op(
             knockout,
             ops,
         } => {
+            // A group's buffer only needs to cover the group's ink.  PGF
+            // output repeats a tiny glyph form with a transparency group
+            // thousands of times, and allocating/compositing a page-sized
+            // pixmap per form made that quadratic; the child bbox keeps the
+            // buffer proportional to what the group can actually paint.
+            let region = group_device_bounds(ops, transform, canvas.width(), canvas.height());
+            let (offset_x, offset_y, group_width, group_height, group_transform) = match region {
+                Some((_, _, 0, 0)) => return Ok(()),
+                Some((x, y, width, height)) => (
+                    x,
+                    y,
+                    width,
+                    height,
+                    transform.post_translate(-x as f32, -y as f32),
+                ),
+                None => (0, 0, canvas.width(), canvas.height(), transform),
+            };
             let allocate = |what: &str| {
-                Pixmap::new(canvas.width(), canvas.height()).ok_or_else(|| RenderError {
+                Pixmap::new(group_width, group_height).ok_or_else(|| RenderError {
                     message: format!("cannot allocate a {what}"),
                 })
             };
@@ -1567,7 +1649,23 @@ fn draw_op(
                 alpha.clamp(0.0, 1.0) >= 0.999 && *blend == crate::BlendMode::Normal;
             let needs_backdrop = !*isolated && (*knockout || opaque_normal);
             let backdrop = if needs_backdrop {
-                Some(canvas.as_ref().to_owned())
+                if offset_x == 0
+                    && offset_y == 0
+                    && group_width == canvas.width()
+                    && group_height == canvas.height()
+                {
+                    Some(canvas.as_ref().to_owned())
+                } else {
+                    Some(copy_canvas_region(
+                        canvas,
+                        offset_x,
+                        offset_y,
+                        group_width,
+                        group_height,
+                    ).ok_or_else(|| RenderError {
+                        message: "cannot copy the group backdrop".to_string(),
+                    })?)
+                }
             } else {
                 None
             };
@@ -1595,7 +1693,15 @@ fn draw_op(
                         // element still knocks out the full shape (pdf.js
                         // #createKnockoutMaskCanvas, canvas.js:1578-1636).
                         let coverage_op = coverage_op(child);
-                        draw_op(&mut marks_canvas, &coverage_op, transform, viewport, None, None, false)?;
+                        draw_op(
+                            &mut marks_canvas,
+                            &coverage_op,
+                            group_transform,
+                            viewport,
+                            None,
+                            None,
+                            false,
+                        )?;
                     }
                     let mut element = backdrop.as_ref().to_owned();
                     {
@@ -1603,7 +1709,7 @@ fn draw_op(
                         draw_ops_sub_canvas(
                             &mut element_canvas,
                             std::slice::from_ref(child),
-                            transform,
+                            group_transform,
                             viewport,
                             None,
                             None,
@@ -1622,11 +1728,18 @@ fn draw_op(
                 }
             } else {
                 let mut content_canvas = content.as_mut();
-                draw_ops_sub_canvas(&mut content_canvas, ops, transform, viewport, None, None)?;
+                draw_ops_sub_canvas(
+                    &mut content_canvas,
+                    ops,
+                    group_transform,
+                    viewport,
+                    None,
+                    None,
+                )?;
             }
             canvas.draw_pixmap(
-                0,
-                0,
+                offset_x,
+                offset_y,
                 content.as_ref(),
                 &PixmapPaint {
                     opacity: alpha.clamp(0.0, 1.0),
@@ -5244,6 +5357,58 @@ mod tests {
             non_isolated[..3].iter().all(|channel| *channel < 16),
             "{non_isolated:?}"
         );
+    }
+
+    #[test]
+    fn a_small_knockout_group_copies_only_its_backdrop_region() {
+        let small_rect = |fill: [f32; 4]| DrawOp::Path {
+            segments: vec![
+                PathSegment::MoveTo(Point::new(40_000_000, 40_000_000)),
+                PathSegment::LineTo(Point::new(60_000_000, 40_000_000)),
+                PathSegment::LineTo(Point::new(60_000_000, 60_000_000)),
+                PathSegment::LineTo(Point::new(40_000_000, 60_000_000)),
+                PathSegment::Close,
+            ],
+            bbox: Rect::new(40_000_000, 40_000_000, 60_000_000, 60_000_000),
+            fill: Some(fill),
+            stroke: None,
+            width: 1.0,
+            stroke_style: None,
+            even_odd: false,
+            glyph: None,
+            blend: crate::BlendMode::Normal,
+        };
+        let list = DisplayList {
+            ops: vec![
+                page_rect([1.0, 0.0, 0.0, 1.0], crate::BlendMode::Normal),
+                DrawOp::Group {
+                    alpha: 1.0,
+                    blend: crate::BlendMode::Normal,
+                    isolated: false,
+                    knockout: true,
+                    ops: vec![small_rect([0.0, 0.0, 1.0, 0.5])],
+                },
+            ],
+        };
+        let viewport = Viewport {
+            x: 0.0,
+            y: 0.0,
+            width: 100.0,
+            height: 100.0,
+            scale: 1.0,
+            rotate: 0,
+        };
+        let pixmap = render(&list, &viewport).unwrap();
+        let pixel = |x: usize, y: usize| {
+            let offset = (y * pixmap.width() as usize + x) * 4;
+            pixmap.data()[offset..offset + 4].to_vec()
+        };
+        // PDF y=50 is device y=50.  Inside the cropped group buffer the
+        // 50% blue mark knocks out against the copied red backdrop.
+        assert_eq!(pixel(50, 50), vec![127, 0, 128, 255]);
+        // Outside the group's ink the page red is untouched.
+        assert_eq!(pixel(10, 10), vec![255, 0, 0, 255]);
+        assert_eq!(pixel(90, 90), vec![255, 0, 0, 255]);
     }
 
     #[test]
