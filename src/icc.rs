@@ -193,15 +193,28 @@ impl IccTransform {
                     + D50_TO_SRGB[row][2] * self.matrix[2][column];
             }
         }
-        for pixel in rgba.as_chunks_mut::<4>().0 {
-            let r = linear[0][usize::from(pixel[0])];
-            let g = linear[1][usize::from(pixel[1])];
-            let b = linear[2][usize::from(pixel[2])];
-            for channel in 0..3 {
-                let linear_srgb = combined[channel][0] * r
-                    + combined[channel][1] * g
-                    + combined[channel][2] * b;
-                pixel[channel] = encode_exact(linear_srgb);
+        // Split the matrix pass from the table pass in small blocks: the
+        // matrix loop has no data-dependent lookups and can be scheduled by
+        // the compiler, while the encode pass keeps the table hot.
+        const CHUNK: usize = 1024;
+        let mut values = [[0.0f32; 3]; CHUNK];
+        for chunk in rgba.chunks_mut(CHUNK * 4) {
+            let pixels = chunk.as_chunks_mut::<4>().0;
+            for (index, pixel) in pixels.iter().enumerate() {
+                let r = linear[0][usize::from(pixel[0])];
+                let g = linear[1][usize::from(pixel[1])];
+                let b = linear[2][usize::from(pixel[2])];
+                values[index][0] =
+                    combined[0][0] * r + combined[0][1] * g + combined[0][2] * b;
+                values[index][1] =
+                    combined[1][0] * r + combined[1][1] * g + combined[1][2] * b;
+                values[index][2] =
+                    combined[2][0] * r + combined[2][1] * g + combined[2][2] * b;
+            }
+            for (index, pixel) in pixels.iter_mut().enumerate() {
+                for channel in 0..3 {
+                    pixel[channel] = encode_exact(values[index][channel]);
+                }
             }
         }
     }
