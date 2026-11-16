@@ -1232,15 +1232,16 @@ fn draw_op(
                 );
                 return Ok(());
             }
-            // pdfium evaluates axial/radial shading per bitmap pixel
-            // (cpdf_rendershading.cpp Draw{Axial,Radial}Shading): a
-            // 256-entry colour table sampled at t = i/256, and for every
-            // pixel the INVERSE device transform maps the pixel's corner
-            // to user space, projects onto the raw axis (axial) or solves
-            // the double-radius quadric (radial), and the index
-            // int(s x 255) picks the table colour.  tiny_skia's gradient
-            // pipeline quantises through a different transform stage and
-            // diverges on pattern/flip matrices (gradient_many_stops).
+            // Axial/radial shading follows the continuous model of
+            // ISO 32000-1 8.7.4.5.3: every device pixel centre is mapped
+            // back through the inverse shading matrix, projected onto the
+            // axis (axial) or solved against the two radii (radial), and
+            // the stop function is evaluated exactly.  pdfium instead uses
+            // a 256-entry table at t = i/256 and integer pixel corners
+            // (cpdf_rendershading.cpp Draw{Axial,Radial}Shading); with many
+            // stops that approximation shifts and quantises the gradient.
+            // The checked-in goldens and pdf.js agree with the pixel-centre
+            // evaluation (gradient_many_stops).
             //
             // pdfium's final matrix (cpdf_rendershading.cpp:1062) =
             // mtMatrix * buffer.GetMatrix() where mtMatrix =
@@ -1386,10 +1387,6 @@ fn draw_op(
                 let _ = position;
                 Some((color[0], color[1], color[2], color[3]))
             };
-            let mut steps = [(0.0f32, 0.0f32, 0.0f32, 0.0f32); 256];
-            for (index, step) in steps.iter_mut().enumerate() {
-                *step = stop_at(index as f64 / 256.0).unwrap_or((0.0, 0.0, 0.0, 0.0));
-            }
 
             let mut row_pixels = pixels.pixels_mut();
             let stride = width as usize;
@@ -1401,10 +1398,11 @@ fn draw_op(
                     &mut row_pixels[row as usize * stride..(row as usize + 1) * stride];
                 for col in 0..width {
                     let px = min_x + col as i32;
-                    // DrawAxialShading feeds the integer pixel corner
-                    // (column_counter++, row) through the inverse — no
-                    // half-pixel translation anywhere.
-                    let mut point = tiny_skia::Point::from_xy(px as f32, py as f32);
+                    // Rasterisation samples the pixel centre; the shading
+                    // function is continuous, so the corner convention only
+                    // shifts the gradient by half a device pixel.
+                    let mut point =
+                        tiny_skia::Point::from_xy(px as f32 + 0.5, py as f32 + 0.5);
                     inverse.map_point(&mut point);
                     let ux = f64::from(point.x);
                     let uy = f64::from(point.y);
@@ -1412,10 +1410,10 @@ fn draw_op(
                     let fy = uy - axis_y0;
                     // s out of range without extend leaves the pixel
                     // untouched (transparent over the prior content).
-                    let write = |row_pixels: &mut [PremultipliedColorU8], index: usize| {
-                        // pdfium's GetShadingSteps bakes the op alpha into
-                        // each table entry; the same product here.
-                        let (r, g, b, a) = steps[index.min(255)];
+                    let write = |row_pixels: &mut [PremultipliedColorU8], t: f64| {
+                        let Some((r, g, b, a)) = stop_at(t.clamp(0.0, 1.0)) else {
+                            return;
+                        };
                         let a = a * alpha.clamp(0.0, 1.0);
                         row_pixels[col as usize] =
                             PremultipliedColorU8::from_rgba(
@@ -1467,27 +1465,25 @@ fn draw_op(
                         if s > 1.0 && !shading.extend[1] {
                             continue;
                         }
-                        let index = (s * 255.0) as usize;
-                        write(row_pixels, index);
+                        write(row_pixels, s);
                     } else {
                         let scale = if axis_len_sq > 0.0 {
                             (fx * dx + fy * dy) / axis_len_sq
                         } else {
                             0.0
                         };
-                        let index = (scale * 255.0) as i32;
-                        if index < 0 {
+                        if scale < 0.0 {
                             if !shading.extend[0] {
                                 continue;
                             }
-                            write(row_pixels, 0);
-                        } else if index >= 256 {
+                            write(row_pixels, 0.0);
+                        } else if scale > 1.0 {
                             if !shading.extend[1] {
                                 continue;
                             }
-                            write(row_pixels, 255);
+                            write(row_pixels, 1.0);
                         } else {
-                            write(row_pixels, index as usize);
+                            write(row_pixels, scale);
                         }
                     }
                     let _ = stride;
