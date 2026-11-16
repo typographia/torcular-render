@@ -89,15 +89,35 @@ impl Viewport {
     }
 
     fn transform(&self) -> Transform {
-        let left = self.x * self.scale;
-        let bottom = self.y * self.scale;
-        let right = (self.x + self.width) * self.scale;
-        let top = (self.y + self.height) * self.scale;
+        // pdfium maps the page onto the *requested bitmap*:
+        // CPDF_Page::GetDisplayMatrixForRect builds
+        // `[size_x / width, 0, 0, -size_y / height, 0, size_y]` for an
+        // unrotated page.  A 595.276 x 841.89 page rendered into 596 x 842
+        // therefore scales by 1.0012 and 1.0013 instead of 1.0, which decides
+        // glyph phases and origin rounding at the fractional edges.
+        if self.rotate == 0 {
+            let sx = self.pixel_width() as f32 / self.width;
+            let sy = self.pixel_height() as f32 / self.height;
+            return Transform::from_row(
+                sx,
+                0.0,
+                0.0,
+                -sy,
+                -self.x * sx,
+                (self.y + self.height) * sy,
+            );
+        }
+        // Rotated pages mix the two page axes, so the uniform dpi scale stays
+        // until the rotation branch is measured against pdfium page by page.
+        let scale = self.scale;
+        let left = self.x * scale;
+        let bottom = self.y * scale;
+        let right = (self.x + self.width) * scale;
+        let top = (self.y + self.height) * scale;
         match self.rotate {
-            90 => Transform::from_row(0.0, self.scale, self.scale, 0.0, -bottom, -left),
-            180 => Transform::from_row(-self.scale, 0.0, 0.0, self.scale, right, -bottom),
-            270 => Transform::from_row(0.0, -self.scale, -self.scale, 0.0, top, right),
-            _ => Transform::from_row(self.scale, 0.0, 0.0, -self.scale, -left, top),
+            90 => Transform::from_row(0.0, scale, scale, 0.0, -bottom, -left),
+            180 => Transform::from_row(-scale, 0.0, 0.0, scale, right, -bottom),
+            _ => Transform::from_row(0.0, -scale, -scale, 0.0, top, right),
         }
     }
 }
@@ -787,22 +807,28 @@ fn draw_op(
                     origin.y as f32 / 1_000_000.0,
                 );
                 transform.map_point(&mut device_origin);
-                // The device canvas is y-down while FreeType's glyph frame
-                // is y-up; rasterise with the positive y scale and blit the
-                // rows top-down (pdfium's device matrix has the same flip).
+                // pdfium floors the LCD glyph origin to the integer pixel
+                // (`CFX_RenderDevice::DrawDeviceText`) and records the
+                // fractional part of the device position as a subpixel
+                // channel phase; FreeType always renders on the integer grid.
                 let floor_x = device_origin.x.floor();
-                let frac = device_origin.x - floor_x;
+                // `static_cast<int>(glyph.device_origin_.x * 3) % 3`.
+                let phase = ((device_origin.x * 3.0) as i32) % 3;
                 let bitmap = torcular_freetype::glyph_bitmap(
                     face.as_slice(),
                     *face_index,
                     *gid,
+                    // FreeType works in a y-up bitmap frame, so the
+                    // em -> device matrix is conjugated with diag(1, -1):
+                    // `kx` and `sy` change sign while `ky` keeps its own.
+                    // This reduces to the |sy| flip for axis-aligned text
+                    // and keeps a rotated glyph's rotation intact.
                     [
                         device.sx as f64,
                         device.ky as f64,
-                        device.kx as f64,
-                        device.sy.abs() as f64,
+                        -(device.kx as f64),
+                        -(device.sy as f64),
                     ],
-                    [frac as f64, 0.0],
                     *hinted,
                     true,
                 );
@@ -814,20 +840,62 @@ fn draw_op(
                     let h = bitmap.rows;
                     if w > 0 && h > 0 {
                         if let Some(size) = tiny_skia::IntSize::from_wh(w, h) {
+                            let dx = floor_x as i32 + bitmap.left;
+                            // Column where bitmap column 0 lands in device
+                            // space.  pdfium's `start_col = max(point.x, 0)`
+                            // makes the first visible column special when the
+                            // glyph is clipped against the left edge.
+                            let clipped = dx < 0;
+                            let first = if clipped { (-dx) as u32 } else { 0 };
+                            let average = |offset: usize| -> u8 {
+                                let sum = u16::from(bitmap.data[offset])
+                                    + u16::from(bitmap.data[offset + 1])
+                                    + u16::from(bitmap.data[offset + 2]);
+                                (sum / 3) as u8
+                            };
                             let mut data = vec![0u8; w as usize * h as usize * 4];
-                            let fill_alpha = fill[3].clamp(0.0, 1.0);
+                            let fill_alpha = (fill[3].clamp(0.0, 1.0) * 255.0).round() as u16;
                             for row in 0..h as usize {
-                                for col in 0..w as usize {
-                                    let base =
-                                        row * bitmap.pitch as usize + col * 3;
-                                    let coverage = (u16::from(bitmap.data[base])
-                                        + u16::from(bitmap.data[base + 1])
-                                        + u16::from(bitmap.data[base + 2]))
-                                        / 3;
-                                    let alpha =
-                                        (TEXT_GAMMA[coverage as usize] as f32 / 255.0)
-                                            * fill_alpha;
-                                    let index = (row * w as usize + col) * 4;
+                                let row_base = row * bitmap.pitch as usize;
+                                // Columns left of `start_col` are clipped; the
+                                // compositor only walks the visible span.
+                                for col in first..w {
+                                    let offset = row_base + col as usize * 3;
+                                    // CFX_RenderDevice::DrawNormalTextHelper:
+                                    // the phase decides which neighbouring
+                                    // subpixels feed the first pixel column and
+                                    // the rest of the run.
+                                    let coverage = if phase == 0 {
+                                        average(offset)
+                                    } else if phase == 1 {
+                                        if col == first {
+                                            if clipped {
+                                                average(offset - 1)
+                                            } else {
+                                                ((u16::from(bitmap.data[offset])
+                                                    + u16::from(bitmap.data[offset + 1]))
+                                                    / 3)
+                                                    as u8
+                                            }
+                                        } else {
+                                            average(offset - 1)
+                                        }
+                                    } else if col == first {
+                                        if clipped {
+                                            average(offset - 2)
+                                        } else {
+                                            bitmap.data[offset] / 3
+                                        }
+                                    } else {
+                                        average(offset - 2)
+                                    };
+                                    // CalcAlpha(TextGammaAdjust(coverage),
+                                    // fill_alpha) truncates like pdfium.
+                                    let alpha = (u16::from(TEXT_GAMMA[coverage as usize])
+                                        * fill_alpha
+                                        / 255) as f32;
+                                    let alpha = alpha / 255.0;
+                                    let index = (row * w as usize + col as usize) * 4;
                                     data[index] = (fill[0] * alpha * 255.0).round() as u8;
                                     data[index + 1] =
                                         (fill[1] * alpha * 255.0).round() as u8;
@@ -837,7 +905,6 @@ fn draw_op(
                                 }
                             }
                             if let Some(pixmap) = tiny_skia::Pixmap::from_vec(data, size) {
-                                let dx = floor_x as i32 + bitmap.left;
                                 let dy = device_origin.y.round() as i32 - bitmap.top;
                                 canvas.draw_pixmap(
                                     dx,
@@ -3946,6 +4013,31 @@ mod tests {
         let viewport = Viewport::from_page_box(&page, 72.0);
         assert_eq!(viewport.pixel_width(), 792);
         assert_eq!(viewport.pixel_height(), 612);
+    }
+
+    #[test]
+    fn viewport_transform_fills_the_requested_bitmap() {
+        // A fractional page box is mapped onto the *integer* bitmap the
+        // caller asked for (pdfium's GetDisplayMatrixForRect): the scale is
+        // 596/595.276 by 842/841.89, not 1.0.
+        let crop = crate::Rect::new(0, 0, 595_276_000, 841_890_000);
+        let page = PageBox {
+            media: crop,
+            crop,
+            rotate: 0,
+            user_unit_micro: 1_000_000,
+        };
+        let viewport = Viewport::from_page_box(&page, 72.0);
+        assert_eq!((viewport.pixel_width(), viewport.pixel_height()), (596, 842));
+        let t = viewport.transform();
+        let mut bottom_left = tiny_skia::Point::from_xy(0.0, 0.0);
+        t.map_point(&mut bottom_left);
+        assert!((bottom_left.x - 0.0).abs() < 1e-3, "{bottom_left:?}");
+        assert!((bottom_left.y - 842.0).abs() < 1e-3, "{bottom_left:?}");
+        let mut top_right = tiny_skia::Point::from_xy(595.276, 841.89);
+        t.map_point(&mut top_right);
+        assert!((top_right.x - 596.0).abs() < 1e-3, "{top_right:?}");
+        assert!((top_right.y - 0.0).abs() < 1e-3, "{top_right:?}");
     }
 
     #[test]
