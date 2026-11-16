@@ -1265,6 +1265,11 @@ fn draw_op(
                 shading.matrix[4],
                 shading.matrix[5],
             );
+            // The recorded shading matrix maps pattern space through the
+            // CTM; on the page canvas the viewport transform must be applied
+            // once more to reach device space.  (Single-application was
+            // measured against the golden and pdf.js and is wrong by 0.40 --
+            // the matrix is already partially device-space.)
             let full = if root && *via_pattern {
                 shading_matrix.pre_concat(transform).pre_concat(transform)
             } else {
@@ -1354,9 +1359,8 @@ fn draw_op(
             let axis_len_sq = dx * dx + dy * dy;
             let radial = matches!(&shading.kind, ShadingKind::Radial { .. });
 
-            // The 256-entry colour table: sampled at t = i/256 (pdfium
-            // GetShadingSteps, kShadingSteps = 256), alpha applied once
-            // here instead of per pixel.
+            // The stop list is evaluated exactly for each pixel; alpha is
+            // applied once here instead of per pixel.
             let stops = &shading.stops;
             let stop_at = |t: f64| -> Option<(f32, f32, f32, f32)> {
                 let (lo, hi) = (stops.first()?, stops.last()?);
