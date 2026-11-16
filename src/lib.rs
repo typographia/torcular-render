@@ -44,6 +44,8 @@ pub enum ImageFilter {
 /// An image XObject ready for the renderer.
 #[derive(Clone, Debug, PartialEq)]
 pub struct ImageData {
+    /// Samples are CIE Lab (L 0..100, a/b -128..127) rather than RGB.
+    pub lab: bool,
     pub width: u32,
     pub height: u32,
     pub bits_per_component: u8,
@@ -583,7 +585,7 @@ mod tests {
 
     #[test]
     fn display_bytes_count_a_shared_image_once() {
-        let image = Arc::new(ImageData {
+        let image = Arc::new(ImageData { lab: false,
             mask_image: None,
             width: 1000,
             height: 250,

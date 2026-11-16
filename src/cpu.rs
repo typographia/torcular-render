@@ -2848,6 +2848,19 @@ fn decode_image_rgba(image: &ImageData) -> Option<(u32, u32, Vec<u8>)> {
             }
         }
     }
+    if image.lab {
+        // 8-bit Lab samples use the default Decode ranges (L 0..100,
+        // a*/b* -128..127), ISO 32000-1 Table 89.
+        for pixel in rgba.as_chunks_mut::<4>().0 {
+            let lightness = f32::from(pixel[0]) / 255.0 * 100.0;
+            let astar = f32::from(pixel[1]) / 255.0 * 255.0 - 128.0;
+            let bstar = f32::from(pixel[2]) / 255.0 * 255.0 - 128.0;
+            let rgb = crate::icc::lab_to_srgb(lightness, astar, bstar);
+            pixel[0] = (rgb[0] * 255.0).round().clamp(0.0, 255.0) as u8;
+            pixel[1] = (rgb[1] * 255.0).round().clamp(0.0, 255.0) as u8;
+            pixel[2] = (rgb[2] * 255.0).round().clamp(0.0, 255.0) as u8;
+        }
+    }
     if let Some(icc) = &image.icc {
         icc.apply_rgba(&mut rgba);
     }
@@ -3810,7 +3823,7 @@ mod tests {
 
     #[test]
     fn an_undecodable_image_paints_nothing() {
-        let image = ImageData {
+        let image = ImageData { lab: false,
             width: 1,
             height: 1,
             bits_per_component: 8,
@@ -4050,7 +4063,7 @@ mod tests {
 
     #[test]
     fn image_cache_bypass_skips_insert_but_keeps_read() {
-        let image = ImageData {
+        let image = ImageData { lab: false,
             width: 2,
             height: 1,
             bits_per_component: 8,
@@ -4078,7 +4091,7 @@ mod tests {
         assert_eq!(image_cache_bytes(), before, "bypass read grew the cache");
 
         // A bypass decode of a different image does not insert.
-        let other = ImageData {
+        let other = ImageData { lab: false,
                 mask_image: None,
             data: Arc::new(vec![0, 0, 255, 0, 0, 255]),
             ..image.clone()
@@ -4089,7 +4102,7 @@ mod tests {
         assert_eq!(image_cache_bytes(), before, "bypass insert grew the cache");
 
         // The next normal decode inserts again.
-        let third = ImageData {
+        let third = ImageData { lab: false,
                 mask_image: None,
             data: Arc::new(vec![0, 0, 255, 255, 0, 0]),
             ..image.clone()
@@ -4100,7 +4113,7 @@ mod tests {
 
     #[test]
     fn decoded_images_are_cached_between_draws() {
-        let image = ImageData {
+        let image = ImageData { lab: false,
             width: 2,
             height: 1,
             bits_per_component: 8,
@@ -4130,7 +4143,7 @@ mod tests {
 
     #[test]
     fn image_matrix_mirrors_the_picture() {
-        let image = ImageData {
+        let image = ImageData { lab: false,
             width: 2,
             height: 1,
             bits_per_component: 8,
@@ -4183,7 +4196,7 @@ mod tests {
 
     #[test]
     fn image_mask_paints_sample_zero_and_inverts_with_decode() {
-        let image = ImageData {
+        let image = ImageData { lab: false,
             width: 2,
             height: 1,
             bits_per_component: 1,
@@ -4203,7 +4216,7 @@ mod tests {
         let (_, _, rgba) = decode_image_rgba(&image).expect("decodes");
         assert_eq!(rgba, vec![255, 255, 255, 0, 255, 255, 255, 255]);
 
-        let inverted = ImageData {
+        let inverted = ImageData { lab: false,
                 mask_image: None,
             decode: Some(Arc::new(vec![1.0, 0.0])),
             ..image
@@ -4214,7 +4227,7 @@ mod tests {
 
     #[test]
     fn image_mask_uses_the_fill_colour_tint() {
-        let image = ImageData {
+        let image = ImageData { lab: false,
             width: 2,
             height: 1,
             bits_per_component: 1,
@@ -4261,7 +4274,7 @@ mod tests {
 
     #[test]
     fn grayscale_decode_array_inverts() {
-        let image = ImageData {
+        let image = ImageData { lab: false,
             width: 2,
             height: 1,
             bits_per_component: 1,
@@ -4284,7 +4297,7 @@ mod tests {
 
     #[test]
     fn indexed_colour_key_uses_the_raw_index() {
-        let image = ImageData {
+        let image = ImageData { lab: false,
             width: 2,
             height: 1,
             bits_per_component: 8,
@@ -4307,7 +4320,7 @@ mod tests {
 
     #[test]
     fn image_smask_suppresses_the_colour_key_mask() {
-        let mask = ImageData {
+        let mask = ImageData { lab: false,
             width: 1,
             height: 1,
             bits_per_component: 8,
@@ -4324,7 +4337,7 @@ mod tests {
             icc: None,
             interpolate: false,
         };
-        let image = ImageData {
+        let image = ImageData { lab: false,
                 mask_image: None,
             width: 1,
             height: 1,
@@ -4347,7 +4360,7 @@ mod tests {
 
     #[test]
     fn indexed_image_uses_palette_and_colour_key_mask() {
-        let image = ImageData {
+        let image = ImageData { lab: false,
             width: 2,
             height: 1,
             bits_per_component: 8,
@@ -4558,7 +4571,7 @@ mod tests {
     #[test]
     fn image_soft_masks_premultiply_colour_channels() {
         let make = |color_space: ImageColorSpace, data: Vec<u8>, smask: Option<Arc<ImageData>>| {
-            ImageData {
+            ImageData { lab: false,
                 mask_image: None,
                 width: 1,
                 height: 1,
@@ -4594,7 +4607,7 @@ mod tests {
 
     #[test]
     fn cmyk_images_composite_with_darken() {
-        let image = |color_space: ImageColorSpace, data: Vec<u8>| ImageData {
+        let image = |color_space: ImageColorSpace, data: Vec<u8>| ImageData { lab: false,
             width: 1,
             height: 1,
             bits_per_component: 8,
@@ -4637,7 +4650,7 @@ mod tests {
 
     #[test]
     fn image_own_smask_suppresses_the_graphics_state_soft_mask() {
-        let grayscale = |value: u8| ImageData {
+        let grayscale = |value: u8| ImageData { lab: false,
             width: 1,
             height: 1,
             bits_per_component: 8,
@@ -4654,7 +4667,7 @@ mod tests {
             icc: None,
             interpolate: false,
         };
-        let red = |smask: Option<Arc<ImageData>>| ImageData {
+        let red = |smask: Option<Arc<ImageData>>| ImageData { lab: false,
                 mask_image: None,
             width: 1,
             height: 1,
@@ -5187,7 +5200,7 @@ mod tests {
 
     #[test]
     fn an_image_cell_tiling_pattern_paints_its_image() {
-        let image = crate::ImageData {
+        let image = crate::ImageData { lab: false,
             width: 2,
             height: 2,
             bits_per_component: 8,
@@ -5642,7 +5655,7 @@ mod tests {
 
     #[test]
     fn matte_unpremultiplies_the_soft_mask_colour() {
-        let mask = |value: u8| ImageData {
+        let mask = |value: u8| ImageData { lab: false,
             width: 1,
             height: 1,
             bits_per_component: 8,
@@ -5659,7 +5672,7 @@ mod tests {
             icc: None,
             interpolate: false,
         };
-        let image = |colour: u8, matte: Option<Arc<Vec<f32>>>| ImageData {
+        let image = |colour: u8, matte: Option<Arc<Vec<f32>>>| ImageData { lab: false,
                 mask_image: None,
             width: 1,
             height: 1,
@@ -5698,7 +5711,7 @@ mod tests {
                 *byte = ((block_y * 8 + block_x / 8) * 7 % 255) as u8;
             }
         }
-        let image = ImageData {
+        let image = ImageData { lab: false,
             data: Arc::new(data),
             width: 64,
             height: 64,
@@ -5739,7 +5752,7 @@ mod tests {
         // Declared 20000x20000 (1.6 GB RGBA) with a tiny data buffer: the
         // budget check must reject on dimensions alone, before the decoder
         // touches the (nonsense) data.
-        let image = ImageData {
+        let image = ImageData { lab: false,
             data: Arc::new(vec![0u8; 16]),
             width: 20000,
             height: 20000,
@@ -5762,7 +5775,7 @@ mod tests {
 
         // Pixel-area cap: 4096x4096 = 16.7M px (67MB RGBA passes the byte
         // check) must still be rejected before allocation.
-        let image = ImageData {
+        let image = ImageData { lab: false,
                 mask_image: None,
             width: 4096,
             height: 4096,

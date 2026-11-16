@@ -389,6 +389,40 @@ impl ParametricRgb {
     }
 }
 
+
+/// CIE Lab (L 0..100, a*/b* -128..127) -> encoded sRGB, the same D65
+/// approximation pdfium's `CPDF_LabCS::GetRGB` uses (cpdf_colorspace.cpp:
+/// the hardcoded 0.957/1.0889 axis factors, plain sRGB matrix and encode).
+pub fn lab_to_srgb(lightness: f32, astar: f32, bstar: f32) -> [f32; 3] {
+    let m = (lightness + 16.0) / 116.0;
+    let l = m + astar / 500.0;
+    let n = m - bstar / 200.0;
+    let x = if l < 0.2069 {
+        0.957 * 0.12842 * (l - 0.1379)
+    } else {
+        0.957 * l * l * l
+    };
+    let y = if m < 0.2069 {
+        0.12842 * (m - 0.1379)
+    } else {
+        m * m * m
+    };
+    let z = if n < 0.2069 {
+        1.0889 * 0.12842 * (n - 0.1379)
+    } else {
+        1.0889 * n * n * n
+    };
+    let linear = [
+        3.2410 * x - 1.5374 * y - 0.4986 * z,
+        -0.9692 * x + 1.8760 * y + 0.0416 * z,
+        0.0556 * x - 0.2040 * y + 1.0570 * z,
+    ];
+    [
+        encode_srgb_value(linear[0]),
+        encode_srgb_value(linear[1]),
+        encode_srgb_value(linear[2]),
+    ]
+}
 /// The sRGB piecewise transfer, kept in [0, 1] for the colour-space paths
 /// (`to_rgba` works in floats; image bytes round once at the blitter).
 pub fn encode_srgb_value(linear: f32) -> f32 {
