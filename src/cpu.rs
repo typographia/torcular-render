@@ -804,18 +804,26 @@ fn draw_op(
                     ],
                     [frac as f64, 0.0],
                     *hinted,
-                    false,
+                    true,
                 );
                 if let Some(bitmap) = bitmap {
-                    let (w, h) = (bitmap.width, bitmap.rows);
+                    // pdfium renders the glyph as an LCD bitmap and, when
+                    // `normalize` is set (its display default), averages the
+                    // three subpixel channels before the gamma blend.
+                    let w = bitmap.width / 3;
+                    let h = bitmap.rows;
                     if w > 0 && h > 0 {
                         if let Some(size) = tiny_skia::IntSize::from_wh(w, h) {
                             let mut data = vec![0u8; w as usize * h as usize * 4];
                             let fill_alpha = fill[3].clamp(0.0, 1.0);
                             for row in 0..h as usize {
                                 for col in 0..w as usize {
-                                    let coverage =
-                                        bitmap.data[row * bitmap.pitch as usize + col];
+                                    let base =
+                                        row * bitmap.pitch as usize + col * 3;
+                                    let coverage = (u16::from(bitmap.data[base])
+                                        + u16::from(bitmap.data[base + 1])
+                                        + u16::from(bitmap.data[base + 2]))
+                                        / 3;
                                     let alpha =
                                         (TEXT_GAMMA[coverage as usize] as f32 / 255.0)
                                             * fill_alpha;
