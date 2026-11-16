@@ -286,6 +286,7 @@ pub enum DrawOp {
     /// blits the LCD bitmap with pdfium's gamma-adjusted blend.
     Glyph {
         face: Arc<Vec<u8>>,
+        face_index: u32,
         gid: u32,
         hinted: bool,
         linear: [f32; 4],

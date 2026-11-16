@@ -766,6 +766,7 @@ fn draw_op(
     match op {
         DrawOp::Glyph {
             face,
+            face_index,
             gid,
             hinted,
             linear,
@@ -789,8 +790,11 @@ fn draw_op(
                 // The device canvas is y-down while FreeType's glyph frame
                 // is y-up; rasterise with the positive y scale and blit the
                 // rows top-down (pdfium's device matrix has the same flip).
+                let floor_x = device_origin.x.floor();
+                let frac = device_origin.x - floor_x;
                 let bitmap = torcular_freetype::glyph_bitmap(
                     face.as_slice(),
+                    *face_index,
                     *gid,
                     [
                         device.sx as f64,
@@ -798,6 +802,7 @@ fn draw_op(
                         device.kx as f64,
                         device.sy.abs() as f64,
                     ],
+                    [frac as f64, 0.0],
                     *hinted,
                     false,
                 );
@@ -824,7 +829,7 @@ fn draw_op(
                                 }
                             }
                             if let Some(pixmap) = tiny_skia::Pixmap::from_vec(data, size) {
-                                let dx = device_origin.x.round() as i32 + bitmap.left;
+                                let dx = floor_x as i32 + bitmap.left;
                                 let dy = device_origin.y.round() as i32 - bitmap.top;
                                 canvas.draw_pixmap(
                                     dx,
