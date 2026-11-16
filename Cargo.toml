@@ -6,8 +6,14 @@ license.workspace = true
 repository.workspace = true
 rust-version.workspace = true
 
+[features]
+# Rasterise fill-only text from FreeType LCD bitmaps (pdfium's glyph
+# pipeline) instead of Torcular's outline coverage.
+freetype-text = ["dep:torcular-freetype"]
+
 [dependencies]
 torcular-layout = { path = "../torcular-layout" }
+torcular-freetype = { path = "../torcular-freetype", optional = true }
 tiny-skia = "0.12"
 png = "0.18"
 jpeg-decoder = "0.3"

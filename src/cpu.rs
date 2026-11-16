@@ -734,6 +734,25 @@ fn translate_segments(segments: &mut [PathSegment], dx: f32, dy: f32) {
     }
 }
 
+/// pdfium's text coverage gamma table (cfx_renderdevice.cpp:94-113), used
+/// when blending FreeType glyph coverage.
+const TEXT_GAMMA: [u8; 256] = [
+    0, 2, 3, 4, 6, 7, 8, 10, 11, 12, 13, 15, 16, 17, 18, 19, 21, 22, 23, 24, 25, 26, 27, 29,
+    30, 31, 32, 33, 34, 35, 36, 38, 39, 40, 41, 42, 43, 44, 45, 46, 47, 48, 49, 51, 52, 53,
+    54, 55, 56, 57, 58, 59, 60, 61, 62, 63, 64, 65, 66, 67, 68, 69, 71, 72, 73, 74, 75, 76,
+    77, 78, 79, 80, 81, 82, 83, 84, 85, 86, 87, 88, 89, 90, 91, 92, 93, 94, 95, 96, 97, 98,
+    99, 100, 101, 102, 103, 104, 105, 106, 107, 108, 109, 110, 111, 112, 113, 114, 115, 116,
+    117, 118, 119, 120, 121, 122, 123, 124, 125, 126, 127, 128, 129, 129, 130, 131, 132, 133,
+    134, 135, 136, 137, 138, 139, 140, 141, 142, 143, 144, 145, 146, 147, 148, 149, 150, 151,
+    152, 153, 154, 155, 156, 156, 157, 158, 159, 160, 161, 162, 163, 164, 165, 166, 167, 168,
+    169, 170, 171, 172, 173, 174, 174, 175, 176, 177, 178, 179, 180, 181, 182, 183, 184, 185,
+    186, 187, 188, 189, 190, 190, 191, 192, 193, 194, 195, 196, 197, 198, 199, 200, 201, 202,
+    203, 204, 204, 205, 206, 207, 208, 209, 210, 211, 212, 213, 214, 215, 216, 217, 217, 218,
+    219, 220, 221, 222, 223, 224, 225, 226, 227, 228, 228, 229, 230, 231, 232, 233, 234, 235,
+    236, 237, 238, 239, 239, 240, 241, 242, 243, 244, 245, 246, 247, 248, 249, 250, 250, 251,
+    252, 253, 254, 255,
+];
+
 #[allow(clippy::too_many_arguments)]
 fn draw_op(
     canvas: &mut tiny_skia::PixmapMut<'_>,
@@ -745,6 +764,86 @@ fn draw_op(
     root: bool,
 ) -> Result<(), RenderError> {
     match op {
+        DrawOp::Glyph {
+            face,
+            gid,
+            hinted,
+            linear,
+            origin,
+            fill,
+            blend,
+            ..
+        } => {
+            #[cfg(feature = "freetype-text")]
+            {
+                let page_linear =
+                    Transform::from_row(linear[0], linear[1], linear[2], linear[3], 0.0, 0.0);
+                let device = page_linear.pre_concat(transform);
+                // Op geometry is stored in micro-points; the transform maps
+                // page points to device pixels.
+                let mut device_origin = tiny_skia::Point::from_xy(
+                    origin.x as f32 / 1_000_000.0,
+                    origin.y as f32 / 1_000_000.0,
+                );
+                transform.map_point(&mut device_origin);
+                // The device canvas is y-down while FreeType's glyph frame
+                // is y-up; rasterise with the positive y scale and blit the
+                // rows top-down (pdfium's device matrix has the same flip).
+                let bitmap = torcular_freetype::glyph_bitmap(
+                    face.as_slice(),
+                    *gid,
+                    [
+                        device.sx as f64,
+                        device.ky as f64,
+                        device.kx as f64,
+                        device.sy.abs() as f64,
+                    ],
+                    *hinted,
+                    false,
+                );
+                if let Some(bitmap) = bitmap {
+                    let (w, h) = (bitmap.width, bitmap.rows);
+                    if w > 0 && h > 0 {
+                        if let Some(size) = tiny_skia::IntSize::from_wh(w, h) {
+                            let mut data = vec![0u8; w as usize * h as usize * 4];
+                            let fill_alpha = fill[3].clamp(0.0, 1.0);
+                            for row in 0..h as usize {
+                                for col in 0..w as usize {
+                                    let coverage =
+                                        bitmap.data[row * bitmap.pitch as usize + col];
+                                    let alpha =
+                                        (TEXT_GAMMA[coverage as usize] as f32 / 255.0)
+                                            * fill_alpha;
+                                    let index = (row * w as usize + col) * 4;
+                                    data[index] = (fill[0] * alpha * 255.0).round() as u8;
+                                    data[index + 1] =
+                                        (fill[1] * alpha * 255.0).round() as u8;
+                                    data[index + 2] =
+                                        (fill[2] * alpha * 255.0).round() as u8;
+                                    data[index + 3] = (alpha * 255.0).round() as u8;
+                                }
+                            }
+                            if let Some(pixmap) = tiny_skia::Pixmap::from_vec(data, size) {
+                                let dx = device_origin.x.round() as i32 + bitmap.left;
+                                let dy = device_origin.y.round() as i32 - bitmap.top;
+                                canvas.draw_pixmap(
+                                    dx,
+                                    dy,
+                                    pixmap.as_ref(),
+                                    &tiny_skia::PixmapPaint {
+                                        opacity: 1.0,
+                                        blend_mode: blend_mode(*blend),
+                                        quality: tiny_skia::FilterQuality::Nearest,
+                                    },
+                                    Transform::identity(),
+                                    mask,
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+        }
         DrawOp::Path {
             segments,
             fill,
@@ -3550,6 +3649,12 @@ fn coverage_op(op: &DrawOp) -> DrawOp {
         DrawOp::Group { alpha, blend, .. } => {
             if *alpha > 0.0 {
                 *alpha = 1.0;
+            }
+            *blend = crate::BlendMode::Normal;
+        }
+        DrawOp::Glyph { fill, blend, .. } => {
+            if fill[3] > 0.0 {
+                fill[3] = 1.0;
             }
             *blend = crate::BlendMode::Normal;
         }

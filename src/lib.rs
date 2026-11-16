@@ -280,6 +280,20 @@ pub enum DrawOp {
         /// enclosing group buffer — not against a fresh isolated group.
         blend: BlendMode,
     },
+    /// A fill-only glyph rasterised by FreeType at device resolution.
+    /// `linear` maps em units to page space and `origin` is the glyph's
+    /// baseline origin; the renderer concatenates its viewport transform and
+    /// blits the LCD bitmap with pdfium's gamma-adjusted blend.
+    Glyph {
+        face: Arc<Vec<u8>>,
+        gid: u32,
+        hinted: bool,
+        linear: [f32; 4],
+        origin: Point,
+        fill: [f32; 4],
+        bbox: Rect,
+        blend: BlendMode,
+    },
     /// A run of glyphs with resolved positions and a font reference.
     GlyphRun {
         font: String,
@@ -397,7 +411,7 @@ impl DrawOp {
             | Self::TilingPattern { bbox, .. }
             | Self::StencilMask { bbox, .. }
             | Self::Clip { bbox, .. } => *bbox,
-            Self::GlyphRun { bbox, .. } => *bbox,
+            Self::GlyphRun { bbox, .. } | Self::Glyph { bbox, .. } => *bbox,
             Self::Group { .. } | Self::SoftMask { .. } => Rect::ZERO,
         }
     }
@@ -452,6 +466,9 @@ impl DisplayList {
                 }
                 DrawOp::GlyphRun { font, text, .. } => {
                     bytes += font.capacity() + text.capacity();
+                }
+                DrawOp::Glyph { face, .. } => {
+                    bytes += face.capacity() * std::mem::size_of::<u8>();
                 }
                 DrawOp::Image { image, .. } => {
                     bytes += image_estimated_bytes(image, seen);
