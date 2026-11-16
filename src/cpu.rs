@@ -2881,8 +2881,17 @@ fn decode_image_rgba_inner(image: &ImageData) -> Option<(u32, u32, Vec<u8>)> {
 fn decode_jpeg(
     data: &[u8],
     cap: Option<u32>,
+    raw_components: bool,
 ) -> Option<(Vec<u8>, u16, u16, jpeg_decoder::PixelFormat)> {
     let mut decoder = jpeg_decoder::Decoder::new(std::io::Cursor::new(data));
+    if raw_components {
+        // A Lab image stores L/a/b in the three JPEG components; converting
+        // them as YCbCr would corrupt the samples before the Lab transform.
+        // pdfium keeps the raw components for a non-RGB colour space.
+        // RGB is the decoder's raw-component copy path; None panics for a
+        // three-component JPEG in jpeg-decoder 0.3.
+        decoder.set_color_transform(jpeg_decoder::ColorTransform::RGB);
+    }
     // Thumbnail paths set a decode cap; request it as the target size so
     // the decoder picks the coarsest IDCT scale (1/1..1/8, libjpeg-style)
     // whose output still covers the cap — the 48 MB transient of a
@@ -2941,11 +2950,11 @@ fn patch_jpeg_dimensions(data: &[u8], width: u16, height: u16) -> Option<Vec<u8>
 fn decode_dct_image_rgba(image: &ImageData) -> Option<(u32, u32, Vec<u8>)> {
     let cap = image_decode_cap();
     let (pixels, width, height, pixel_format) =
-        decode_jpeg(image.data.as_slice(), cap).or_else(|| {
+        decode_jpeg(image.data.as_slice(), cap, image.lab).or_else(|| {
             let width = u16::try_from(image.width).ok()?;
             let height = u16::try_from(image.height).ok()?;
             let patched = patch_jpeg_dimensions(image.data.as_slice(), width, height)?;
-            decode_jpeg(&patched, cap)
+            decode_jpeg(&patched, cap, image.lab)
         })?;
     let mut rgba = Vec::with_capacity(width as usize * height as usize * 4);
     match pixel_format {
