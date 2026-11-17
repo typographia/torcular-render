@@ -788,6 +788,8 @@ fn draw_op(
             face_index,
             gid,
             hinted,
+            mm_weight,
+            mm_width,
             linear,
             origin,
             fill,
@@ -813,7 +815,8 @@ fn draw_op(
                 let floor_x = device_origin.x.floor();
                 // `static_cast<int>(glyph.device_origin_.x * 3) % 3`.
                 let phase = ((device_origin.x * 3.0) as i32) % 3;
-                let bitmap = torcular_freetype::glyph_bitmap(
+                let mm = (*mm_weight > 0).then_some((*mm_weight, *mm_width));
+                let bitmap = torcular_freetype::glyph_bitmap_mm(
                     face.as_slice(),
                     *face_index,
                     *gid,
@@ -830,6 +833,7 @@ fn draw_op(
                     ],
                     *hinted,
                     true,
+                    mm,
                 );
                 if let Some(bitmap) = bitmap {
                     // pdfium renders the glyph as an LCD bitmap and, when

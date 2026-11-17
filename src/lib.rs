@@ -300,6 +300,13 @@ pub enum DrawOp {
         face_index: u32,
         gid: u32,
         hinted: bool,
+        /// Multiple-master weight for a generic substitute face, in the
+        /// thousands pdfium uses (AdjustVariationParams); 0 leaves the axis
+        /// at its default.  Ignored by faces without variation axes.
+        mm_weight: i32,
+        /// Multiple-master width: the glyph's advance in thousandths of an em,
+        /// which the design solver matches (AdjustVariationParams).
+        mm_width: f64,
         linear: [f32; 4],
         origin: Point,
         fill: [f32; 4],
