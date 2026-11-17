@@ -2638,12 +2638,14 @@ fn decode_image_cached(image: &ImageData) -> Option<Arc<Pixmap>> {
 /// drawn page shows white where the image would be.
 pub const IMAGE_DECODE_BUDGET_BYTES: u64 = 256 * 1024 * 1024;
 
-/// Pixel-area cap: 32M pixels (8K x 8K x 4).  jpeg-decoder has no scaled
-/// IDCT, so pdfium-style huge images (bug_1646's 25MP CMYK photo) must be
-/// decoded whole: 32M pixels peaks at the byte budget (128MB RGBA plus the
-/// decoder's own CMYK32 buffer) instead of being dropped.  Larger inputs
-/// still fail into the empty-paint path rather than risk the reader cap.
-pub const IMAGE_DECODE_MAX_PIXELS: u64 = 33_554_432;
+/// Pixel-area cap: 64M pixels, i.e. exactly the RGBA size of
+/// [`IMAGE_DECODE_BUDGET_BYTES`].  jpeg-decoder has no scaled IDCT, so a
+/// hi-res scan (bug_898443's 5100x6600 RGB page image) has to be decoded
+/// whole; capping at 32M dropped that page to white even though pdfium and
+/// the checked-in golden draw it.  The byte budget remains the primary
+/// guard; this cap only bounds decoder transients for wide component
+/// formats (CMYK32 doubles the transient).
+pub const IMAGE_DECODE_MAX_PIXELS: u64 = 64 << 20;
 
 /// The declared component count of the base image — the /Matte validity
 /// gate compares the matte array length against this (pdfium
