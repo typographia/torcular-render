@@ -3128,6 +3128,37 @@ fn patch_jpeg_dimensions(data: &[u8], width: u16, height: u16) -> Option<Vec<u8>
     None
 }
 
+/// True when the JPEG carries an Adobe APP14 segment.  Such files store
+/// CMYK samples inverted (Adobe technical note 5116, "CMYK and YCCK").
+fn jpeg_has_adobe_marker(data: &[u8]) -> bool {
+    let mut offset = 2usize;
+    while offset + 4 <= data.len() {
+        if data[offset] != 0xFF {
+            return false;
+        }
+        let marker = data[offset + 1];
+        if marker == 0xD8 || marker == 0x01 || (0xD0..=0xD7).contains(&marker) {
+            offset += 2;
+            continue;
+        }
+        if marker == 0xD9 || marker == 0xDA {
+            return false;
+        }
+        let length = u16::from_be_bytes([data[offset + 2], data[offset + 3]]) as usize;
+        if length < 2 || offset + 2 + length > data.len() {
+            return false;
+        }
+        if marker == 0xEE {
+            let segment = &data[offset + 4..offset + 2 + length];
+            if segment.starts_with(b"Adobe") {
+                return true;
+            }
+        }
+        offset += 2 + length;
+    }
+    false
+}
+
 fn decode_dct_image_rgba(image: &ImageData) -> Option<(u32, u32, Vec<u8>)> {
     let cap = image_decode_cap();
     let (pixels, width, height, pixel_format) =
@@ -3151,9 +3182,25 @@ fn decode_dct_image_rgba(image: &ImageData) -> Option<(u32, u32, Vec<u8>)> {
             }
         }
         jpeg_decoder::PixelFormat::CMYK32 => {
+            // Adobe CMYK JPEGs store the samples inverted (libjpeg flips them
+            // when it writes JCS_CMYK; pdfium's scanline decoder relies on
+            // that, libjpeg_scanline_decoder.cpp:119).  jpeg-decoder returns
+            // the raw bytes on the ColorTransform::RGB path we use, so undo
+            // the inversion here before the CMYK -> RGB conversion.
+            let adobe = jpeg_has_adobe_marker(image.data.as_slice());
             let (pixels, _) = pixels.as_chunks::<4>();
             for pixel in pixels {
-                let rgb = crate::cmyk::to_rgb(pixel[0], pixel[1], pixel[2], pixel[3]);
+                let (c, m, y, k) = if adobe {
+                    (
+                        255 - pixel[0],
+                        255 - pixel[1],
+                        255 - pixel[2],
+                        255 - pixel[3],
+                    )
+                } else {
+                    (pixel[0], pixel[1], pixel[2], pixel[3])
+                };
+                let rgb = crate::cmyk::to_rgb(c, m, y, k);
                 rgba.extend_from_slice(&[rgb[0], rgb[1], rgb[2], 255]);
             }
         }
