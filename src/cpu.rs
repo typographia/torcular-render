@@ -1729,10 +1729,15 @@ fn draw_op(
         DrawOp::SoftMask {
             mask: mask_list,
             luminance,
+            blend,
             transfer,
             backdrop,
             ops,
         } => {
+            let paint = PixmapPaint {
+                blend_mode: blend_mode(*blend),
+                ..PixmapPaint::default()
+            };
             let mut mask_pixmap =
                 Pixmap::new(canvas.width(), canvas.height()).ok_or_else(|| RenderError {
                     message: "cannot allocate a soft mask".to_string(),
@@ -1813,7 +1818,7 @@ fn draw_op(
                                 0,
                                 0,
                                 temp.as_ref(),
-                                &PixmapPaint::default(),
+                                &paint,
                                 Transform::identity(),
                                 Some(&local),
                             );
@@ -1835,7 +1840,7 @@ fn draw_op(
                     0,
                     0,
                     temp.as_ref(),
-                    &PixmapPaint::default(),
+                    &paint,
                     Transform::identity(),
                     Some(&local),
                 );
@@ -4838,6 +4843,7 @@ mod tests {
         };
         let list = DisplayList {
             ops: vec![DrawOp::SoftMask {
+ blend: crate::BlendMode::Normal,
                 mask: Arc::new(DisplayList {
                     ops: vec![rect([0.5, 0.5, 0.5, 1.0])],
                 }),
@@ -5031,6 +5037,7 @@ mod tests {
             blend: crate::BlendMode::Normal,
         };
         let masked_image = |image: ImageData| DrawOp::SoftMask {
+ blend: crate::BlendMode::Normal,
             mask: Arc::new(mask.clone()),
             luminance: true,
             transfer: None,
@@ -5066,6 +5073,7 @@ mod tests {
         };
         let list = DisplayList {
             ops: vec![DrawOp::SoftMask {
+ blend: crate::BlendMode::Normal,
                 mask: Arc::new(mask),
                 luminance: true,
                 transfer: None,
@@ -5098,6 +5106,7 @@ mod tests {
             ops: vec![page_rect([1.0, 0.0, 0.0, 1.0], crate::BlendMode::Normal)],
         };
         let masked = |transfer: Option<Arc<[u8; 256]>>| DrawOp::SoftMask {
+ blend: crate::BlendMode::Normal,
             mask: Arc::new(mask.clone()),
             luminance: true,
             transfer,
@@ -5125,6 +5134,7 @@ mod tests {
         // hides the mark, while a 50% grey /BC leaves half coverage.
         let empty = DisplayList::default();
         let masked = |backdrop: Option<[f32; 4]>| DrawOp::SoftMask {
+ blend: crate::BlendMode::Normal,
             mask: Arc::new(empty.clone()),
             luminance: true,
             transfer: None,

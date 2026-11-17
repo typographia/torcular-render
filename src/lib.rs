@@ -378,6 +378,10 @@ pub enum DrawOp {
     SoftMask {
         mask: Arc<DisplayList>,
         luminance: bool,
+        /// pdfium masks one page object at a time and then composites the
+        /// masked result with that object's blend mode
+        /// (cpdf_renderstatus.cpp:773-804).
+        blend: BlendMode,
         /// Optional transfer function LUT applied to the mask values.
         transfer: Option<Arc<[u8; 256]>>,
         /// `/SMask /BC` (already converted to RGB) for a luminosity mask.
