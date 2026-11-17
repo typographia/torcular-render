@@ -145,6 +145,10 @@ pub enum ShadingKind {
         background: Option<[f32; 4]>,
         width: u32,
         height: u32,
+        /// Row 0 is the domain's y minimum (a type 1 function shading samples
+        /// the domain bottom-up); a mesh rasterises with row 0 at the top of
+        /// its bounds instead.
+        bottom_up: bool,
         pixels: Arc<Vec<u8>>,
     },
 }

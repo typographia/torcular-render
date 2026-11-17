@@ -1244,8 +1244,10 @@ fn draw_op(
                 max_x = max_x.max(point.x);
                 max_y = max_y.max(point.y);
             }
-            let cell_w = (max_x - min_x).ceil().max(1.0) as u32;
-            let cell_h = (max_y - min_y).ceil().max(1.0) as u32;
+            let cell_width = max_x - min_x;
+            let cell_height = max_y - min_y;
+            let cell_w = cell_width.ceil().max(1.0) as u32;
+            let cell_h = cell_height.ceil().max(1.0) as u32;
             if u64::from(cell_w) * u64::from(cell_h) > PDFIUM_STRETCH_MAX_PIXELS {
                 return Ok(());
             }
@@ -1255,9 +1257,23 @@ fn draw_op(
             {
                 // The cell marks are page-space operations for tile (0, 0);
                 // shift them so the cell bitmap's top-left is its device
-                // bbox's top-left.
-                let cell_transform =
-                    Transform::from_translate(-min_x, -min_y).pre_concat(transform);
+                // bbox's top-left, and stretch the cell into the whole-pixel
+                // bitmap exactly as pdfium's MatchRect does
+                // (cpdf_rendertiling.cpp:59-66): a 20.6 px cell becomes 21 px
+                // of content, not 20.6 px of content plus a blank edge.
+                let scale_x = if cell_width > 0.0 {
+                    cell_w as f32 / cell_width
+                } else {
+                    1.0
+                };
+                let scale_y = if cell_height > 0.0 {
+                    cell_h as f32 / cell_height
+                } else {
+                    1.0
+                };
+                let cell_transform = Transform::from_row(scale_x, 0.0, 0.0, scale_y, 0.0, 0.0)
+                    .pre_concat(Transform::from_translate(-min_x, -min_y))
+                    .pre_concat(transform);
                 let mut cell_canvas = cell.as_mut();
                 draw_ops_sub_canvas(
                     &mut cell_canvas,
