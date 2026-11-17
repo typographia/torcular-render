@@ -14,9 +14,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use tiny_skia::{
     PremultipliedColorU8,
-    Color, FillRule, IntSize, LineCap, LineJoin, Mask, Paint,
-    PathBuilder, Pixmap, PixmapPaint, PixmapRef, RadialGradient, SpreadMode, Stroke, StrokeDash,
-    Transform,
+    Color, FillRule, IntSize, LineCap, LineJoin, Mask, Paint, PathBuilder, PathStroker, Pixmap,
+    PixmapPaint, PixmapRef, RadialGradient, SpreadMode, Stroke, StrokeDash, Transform,
 };
 use torcular_layout::{PageBox, Point, Rect};
 
@@ -962,7 +961,27 @@ fn draw_op(
                 paint.blend_mode = blend_mode(*blend);
                 paint.anti_alias = true;
                 let spec = stroke_spec(*width, stroke_style.as_deref(), viewport);
-                canvas.stroke_path(&path, &paint, &spec, transform, mask);
+                // A non-uniform CTM gives the pen an elliptical shape: pdfium
+                // strokes in the isotropic space and distorts the outline
+                // with the residual matrix (`cfx_agg_devicedriver.cpp:1656-1676`).
+                // Build that outline here; dashes keep the circular pen.
+                let residual = stroke_style.as_ref().and_then(|style| style.residual);
+                let dashed = stroke_style
+                    .as_ref()
+                    .is_some_and(|style| !style.dash.is_empty());
+                match residual.filter(|_| !dashed) {
+                    Some(residual) => match anisotropic_outline(&path, residual, &spec) {
+                        Some(outline) => canvas.fill_path(
+                            &outline,
+                            &paint,
+                            FillRule::Winding,
+                            transform,
+                            mask,
+                        ),
+                        None => canvas.stroke_path(&path, &paint, &spec, transform, mask),
+                    },
+                    None => canvas.stroke_path(&path, &paint, &spec, transform, mask),
+                };
             }
         }
         DrawOp::GlyphRun { bbox, .. } => {
@@ -2097,6 +2116,33 @@ fn draw_op(
 }
 
 /// The tiny-skia stroke parameters for a PDF stroke width and style.
+/// The stroke outline of `path` drawn in the isotropic space and put back
+/// through the residual shape matrix, so a non-uniform CTM gets the elliptical
+/// pen PDF asks for (`cfx_agg_devicedriver.cpp:1656-1676`).
+fn anisotropic_outline(
+    path: &tiny_skia::Path,
+    residual: [f32; 6],
+    spec: &Stroke,
+) -> Option<tiny_skia::Path> {
+    let [a, b, c, d, e, f] = residual;
+    let determinant = a * d - b * c;
+    if determinant.abs() < 1e-6 {
+        return None;
+    }
+    let inverse = Transform::from_row(
+        d / determinant,
+        -b / determinant,
+        -c / determinant,
+        a / determinant,
+        (c * f - d * e) / determinant,
+        (b * e - a * f) / determinant,
+    );
+    let forward = Transform::from_row(a, b, c, d, e, f);
+    let local = path.clone().transform(inverse)?;
+    let outline = PathStroker::new().stroke(&local, spec, 1.0)?;
+    outline.transform(forward)
+}
+
 fn stroke_spec(width: f32, style: Option<&crate::StrokeStyle>, viewport: &Viewport) -> Stroke {
     let mut spec = Stroke {
         // pdfium floors the effective width at one device pixel; a zero PDF

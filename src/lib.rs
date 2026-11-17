@@ -245,6 +245,12 @@ pub struct StrokeStyle {
     /// Dash lengths in user space; empty means a solid line.
     pub dash: Vec<f32>,
     pub dash_offset: f32,
+    /// pdfium splits object->device into an isotropic scale S and a residual
+    /// shape, strokes in the isotropic space and then distorts the pen with
+    /// the residual (`cfx_agg_devicedriver.cpp:1656-1676`).  The residual is in
+    /// page space and only set when the scale is non-uniform; the width is
+    /// then in the isotropic space (page / S).
+    pub residual: Option<[f32; 6]>,
 }
 
 impl Default for StrokeStyle {
@@ -254,6 +260,7 @@ impl Default for StrokeStyle {
             join: StrokeJoin::Miter,
             miter_limit: 10.0,
             dash: Vec::new(),
+            residual: None,
             dash_offset: 0.0,
         }
     }
