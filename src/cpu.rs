@@ -5915,6 +5915,36 @@ mod tests {
     }
 
     #[test]
+    fn a_fractional_rectangle_snaps_each_edge_to_the_nearest_pixel() {
+        // The rule that moved 76 corpus pages: each edge rounds to the nearest
+        // whole pixel while the size stays ceil(w) x ceil(h), so 0.375 covers
+        // pixel 0 (FRC_10_8.2.4) and 9.154 starts at pixel 9.  The whole-pixel
+        // square in the glyph test never exercises the give-back branch.
+        let rect = |l: f32, b: f32, r: f32, t: f32| {
+            let p = |x: f32, y: f32| Point { x: (x * 1_000_000.0) as i64, y: (y * 1_000_000.0) as i64 };
+            vec![
+                PathSegment::MoveTo(p(l, b)),
+                PathSegment::LineTo(p(r, b)),
+                PathSegment::LineTo(p(r, t)),
+                PathSegment::LineTo(p(l, t)),
+                PathSegment::Close,
+            ]
+        };
+        let snapped = |l: f32, b: f32, r: f32, t: f32| {
+            let rect = snapped_fill_rect(&rect(l, b, r, t), Transform::identity()).unwrap();
+            (rect.left(), rect.top(), rect.right(), rect.bottom())
+        };
+
+        // 0.375 -> 0 and 503.25 -> 504, then the larger slack (0.75 of a pixel
+        // at the right) gives the pixel back: 0..503.
+        assert_eq!(snapped(0.375, 0.375, 503.25, 359.25), (0.0, 0.0, 503.0, 359.0));
+        // 9.154 -> 9: the left edge moves up to the next whole pixel.
+        assert_eq!(snapped(9.154, 9.0, 495.154, 351.0), (9.0, 9.0, 495.0, 351.0));
+        // A rectangle thinner than a pixel still covers one.
+        assert_eq!(snapped(10.4, 10.4, 10.5, 10.5), (10.0, 10.0, 11.0, 11.0));
+    }
+
+    #[test]
     fn a_glyph_is_painted_at_its_snapped_device_origin() {
         // A 1x1 square at page x=2.3 would leave a 70% coverage edge at
         // device pixel 2; snapping moves it to 2.0 so the pixel is solid.
