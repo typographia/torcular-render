@@ -936,6 +936,7 @@ fn draw_op(
             even_odd,
             blend,
             glyph,
+            rect_aa,
             ..
         } => {
             // Glyph-origin snapping is applied by `draw_glyph_run` before a
@@ -957,7 +958,25 @@ fn draw_op(
                 } else {
                     FillRule::Winding
                 };
-                canvas.fill_path(&path, &paint, rule, transform, mask);
+                // A filled, unstroked rectangle is not antialiased by pdfium:
+                // it snaps its edges to whole pixels (snapped_fill_rect).
+                // Glyph outlines are exempt because pdfium rasterises text
+                // from glyph bitmaps, and a Type3 CharProc is exempt because
+                // pdfium renders that form with rect_aa set
+                // (cpdf_renderstatus.cpp:1043), so a CharProc filling a
+                // rectangle stays antialiased.
+                let snapped = if stroke.is_none() && glyph.is_none() && !*rect_aa {
+                    snapped_fill_rect(segments, transform)
+                } else {
+                    None
+                };
+                match snapped {
+                    Some(rect) => {
+                        paint.anti_alias = false;
+                        canvas.fill_rect(rect, &paint, Transform::identity(), mask);
+                    }
+                    None => canvas.fill_path(&path, &paint, rule, transform, mask),
+                }
             }
             if let Some(color) = stroke {
                 let mut paint = Paint::default();
@@ -3931,6 +3950,108 @@ fn clip_device_rect(
     tiny_skia::Rect::from_ltrb(left, top, right, bottom)
 }
 
+/// pdfium fills a path that is a rectangle in device space by snapping it to
+/// whole pixels instead of antialiasing its edges, whenever the path is
+/// filled and not stroked: CFX_RenderDevice::DrawPath takes the branch at
+/// cfx_renderdevice.cpp:656-716 when the render option rect_aa is false,
+/// which is the default.  Each edge moves to the nearest integer while the
+/// rect keeps ceil(width) x ceil(height) pixels, so an edge at x.375 covers
+/// the whole of pixel x and an edge at x.625 does not.
+fn snapped_fill_rect(segments: &[PathSegment], transform: Transform) -> Option<tiny_skia::Rect> {
+    let device = |point: Point| {
+        let mut mapped = tiny_skia::Point::from_xy(points(point).0, points(point).1);
+        transform.map_point(&mut mapped);
+        (mapped.x, mapped.y)
+    };
+    let mut corners: Vec<(f32, f32)> = Vec::with_capacity(5);
+    let mut closed = false;
+    for segment in segments {
+        match segment {
+            PathSegment::MoveTo(point) => {
+                if !corners.is_empty() || closed {
+                    return None;
+                }
+                corners.push(device(*point));
+            }
+            PathSegment::LineTo(point) => {
+                if corners.is_empty() || closed {
+                    return None;
+                }
+                corners.push(device(*point));
+            }
+            PathSegment::CubicTo { .. } => return None,
+            PathSegment::Close => {
+                if closed || corners.is_empty() {
+                    return None;
+                }
+                closed = true;
+            }
+        }
+    }
+    // An explicit closing line adds a fifth corner equal to the first.
+    if corners.len() == 5 && corners[4] == corners[0] {
+        corners.pop();
+    }
+    if corners.len() != 4 {
+        return None;
+    }
+    for index in 0..4 {
+        let (ax, ay) = corners[index];
+        let (bx, by) = corners[(index + 1) % 4];
+        if ax != bx && ay != by {
+            return None;
+        }
+    }
+    if corners[0] == corners[2] || corners[1] == corners[3] {
+        return None;
+    }
+    let x0 = corners[0].0.min(corners[2].0);
+    let x1 = corners[0].0.max(corners[2].0);
+    let y0 = corners[0].1.min(corners[2].1);
+    let y1 = corners[0].1.max(corners[2].1);
+    if !(x0.is_finite() && x1.is_finite() && y0.is_finite() && y1.is_finite()) {
+        return None;
+    }
+    let mut left = x0.floor();
+    let mut right = x1.ceil();
+    let mut top = y0.floor();
+    let mut bottom = y1.ceil();
+    // A rect thinner than a pixel keeps one whole pixel (pdfium widens the
+    // outer rect when ceil() left it empty).
+    let width = (x1 - x0).ceil().max(1.0);
+    let height = (y1 - y0).ceil().max(1.0);
+    if right - left < width {
+        right = left + width;
+    }
+    if bottom - top < height {
+        bottom = top + height;
+    }
+    // The outer rect is one pixel larger than the float size unless both
+    // edges land on integers; drop the pixel from whichever edge has the
+    // larger slack, i.e. round each edge to the nearest integer.
+    if right - left >= width + 1.0 {
+        if x0 - left > right - x1 {
+            left += 1.0;
+        } else {
+            right -= 1.0;
+        }
+    }
+    if bottom - top >= height + 1.0 {
+        if y0 - top > bottom - y1 {
+            top += 1.0;
+        } else {
+            bottom -= 1.0;
+        }
+    }
+    if [left, top, right, bottom]
+        .iter()
+        .any(|value| !value.is_finite() || value.abs() > MAX_RASTER_COORD)
+    {
+        return None;
+    }
+    tiny_skia::Rect::from_ltrb(left, top, right, bottom)
+}
+
 /// Whether the path is a simple axis-aligned rectangle matching `bbox`.
 fn is_axis_aligned_rectangle(segments: &[PathSegment], bbox: Rect) -> bool {
     let corners = [
@@ -4098,6 +4219,7 @@ mod tests {
                 fill: Some([0.0, 0.0, 0.0, 1.0]),
                 stroke: None,
                 glyph: None,
+                rect_aa: false,
                 stroke_style: None,
                 blend: crate::BlendMode::Normal,
                 even_odd: false,
@@ -4221,6 +4343,7 @@ mod tests {
                 stroke_style: None,
                 even_odd: false,
                 glyph: None,
+                rect_aa: false,
                 blend: crate::BlendMode::Normal,
             }],
         };
@@ -4262,6 +4385,7 @@ mod tests {
             })),
             even_odd: false,
             glyph: None,
+            rect_aa: false,
             blend: crate::BlendMode::Normal,
         };
         let viewport = Viewport {
@@ -4322,6 +4446,7 @@ mod tests {
                     stroke_style: None,
                     even_odd: false,
                     glyph: None,
+                    rect_aa: false,
                     blend: crate::BlendMode::Normal,
                 },
                 DrawOp::Path {
@@ -4341,6 +4466,7 @@ mod tests {
                     stroke_style: None,
                     even_odd: false,
                     glyph: None,
+                    rect_aa: false,
                     blend: crate::BlendMode::Normal,
                 },
             ],
@@ -4739,6 +4865,7 @@ mod tests {
             }),
             even_odd: false,
             glyph: None,
+            rect_aa: false,
             blend: crate::BlendMode::Normal,
         };
         let viewport = Viewport {
@@ -4791,6 +4918,7 @@ mod tests {
             stroke_style: None,
             even_odd: false,
             glyph: None,
+            rect_aa: false,
             blend: crate::BlendMode::Normal,
         };
         let viewport = Viewport {
@@ -4839,6 +4967,7 @@ mod tests {
             stroke_style: None,
             even_odd: false,
             glyph: None,
+            rect_aa: false,
             blend: crate::BlendMode::Normal,
         };
         let list = DisplayList {
@@ -4890,6 +5019,7 @@ mod tests {
                     stroke_style: None,
                     even_odd: false,
                     glyph: None,
+                    rect_aa: false,
                     blend: crate::BlendMode::Normal,
                 }],
             }],
@@ -5402,6 +5532,7 @@ mod tests {
                     stroke_style: None,
                     even_odd: false,
                     glyph: None,
+                    rect_aa: false,
                     blend: crate::BlendMode::Normal,
                 }],
             }],
@@ -5456,6 +5587,7 @@ mod tests {
                     stroke_style: None,
                     even_odd: false,
                     glyph: None,
+                    rect_aa: false,
                     blend: crate::BlendMode::Normal,
                 }],
             }],
@@ -5497,6 +5629,7 @@ mod tests {
                 stroke_style: None,
                 even_odd: false,
                 glyph: None,
+                rect_aa: false,
                 blend: crate::BlendMode::Normal,
             }],
         }
@@ -5688,7 +5821,7 @@ mod tests {
     fn a_glyph_is_painted_at_its_snapped_device_origin() {
         // A 1x1 square at page x=2.3 would leave a 70% coverage edge at
         // device pixel 2; snapping moves it to 2.0 so the pixel is solid.
-        let square = |glyph: Option<crate::GlyphSnap>| DrawOp::Path {
+        let square = |glyph: Option<crate::GlyphSnap>, rect_aa: bool| DrawOp::Path {
             segments: vec![
                 PathSegment::MoveTo(Point::new(2_300_000, 5_000_000)),
                 PathSegment::LineTo(Point::new(3_300_000, 5_000_000)),
@@ -5703,6 +5836,7 @@ mod tests {
             stroke_style: None,
             even_odd: false,
             glyph,
+            rect_aa,
             blend: crate::BlendMode::Normal,
         };
         let snapped = crate::GlyphSnap {
@@ -5719,21 +5853,30 @@ mod tests {
             scale: 1.0,
             rotate: 0,
         };
-        let render_one = |glyph| {
+        let render_one = |glyph, rect_aa| {
             let list = DisplayList {
-                ops: vec![square(glyph)],
+                ops: vec![square(glyph, rect_aa)],
             };
             render(&list, &viewport).unwrap()
         };
-        let snapped_pixmap = render_one(Some(snapped));
+        let snapped_pixmap = render_one(Some(snapped), false);
         let offset = (14 * snapped_pixmap.width() as usize + 2) * 4;
         assert_eq!(
             &snapped_pixmap.data()[offset..offset + 4],
             &[255, 0, 0, 255]
         );
-        let unsnapped_pixmap = render_one(None);
+        // Without a glyph snap the same square still lands on whole pixels:
+        // it is an axis-aligned, unstroked fill, which pdfium hands to
+        // snapped_fill_rect instead of the antialiasing scan converter.
+        let unsnapped_pixmap = render_one(None, false);
         let unsnapped = &unsnapped_pixmap.data()[offset..offset + 4];
-        assert!(unsnapped[1] > 40, "{unsnapped:?}");
+        assert_eq!(unsnapped, &[255, 0, 0, 255]);
+        // rect_aa is how pdfium paints a Type3 CharProc
+        // (cpdf_renderstatus.cpp:1043): the same fill keeps its coverage
+        // and the 70% edge pixel is a blend of red and white.
+        let aa_pixmap = render_one(None, true);
+        let aa = &aa_pixmap.data()[offset..offset + 4];
+        assert!(aa[1] > 40, "{aa:?}");
     }
 
     #[test]
@@ -5804,6 +5947,7 @@ mod tests {
                 stroke_style: None,
                 even_odd: false,
                 glyph: None,
+                rect_aa: false,
                 blend: crate::BlendMode::Normal,
             }],
         };
@@ -5836,6 +5980,7 @@ mod tests {
             stroke_style: None,
             even_odd: false,
             glyph: None,
+            rect_aa: false,
             blend,
         }
     }
@@ -5932,6 +6077,7 @@ mod tests {
             stroke_style: None,
             even_odd: false,
             glyph: None,
+            rect_aa: false,
             blend: crate::BlendMode::Normal,
         };
         let list = DisplayList {

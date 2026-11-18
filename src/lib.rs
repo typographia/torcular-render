@@ -286,6 +286,11 @@ pub enum DrawOp {
         even_odd: bool,
         /// Bitmap-glyph snapping data (fill-only text below 50 device px).
         glyph: Option<GlyphSnap>,
+        /// pdfium's fill_options.rect_aa for this path.  A Type3 CharProc is
+        /// rendered with it set (cpdf_renderstatus.cpp:1043), which keeps a
+        /// filled rectangle antialiased instead of snapping its edges to
+        /// whole pixels; every other fill leaves it clear.
+        rect_aa: bool,
         /// The graphics-state blend mode.  Per ISO 32000 the marking
         /// operation blends against the current backdrop directly — the
         /// enclosing group buffer — not against a fresh isolated group.
