@@ -5914,6 +5914,135 @@ mod tests {
         assert_eq!(map(0.0, 1.0), (0.0, 1.0));
     }
 
+    /// An image carrying its own /SMask inside a soft-masked span is painted
+    /// without the graphics-state mask (pdfium drops the mask dictionary for
+    /// that object, cpdf_renderstatus.cpp:681-688).  The mask here is black, so
+    /// everything it covers disappears: the blue path must vanish and the red
+    /// image must survive, and neither survives when the image has no /SMask.
+    #[test]
+    fn an_image_with_its_own_smask_escapes_the_graphics_state_mask() {
+        let solid = |rgb: [u8; 3], smask: bool| {
+            let alpha = if smask {
+                Some(std::sync::Arc::new(crate::ImageData {
+                    lab: false,
+                    width: 1,
+                    height: 1,
+                    bits_per_component: 8,
+                    color_space: crate::ImageColorSpace::Gray,
+                    filter: crate::ImageFilter::Raw,
+                    data: std::sync::Arc::new(vec![255]),
+                    palette: None,
+                    mask_ranges: None,
+                    decode: None,
+                    image_mask: false,
+                    smask: None,
+                    mask_image: None,
+                    matte: None,
+                    icc: None,
+                    interpolate: false,
+                }))
+            } else {
+                None
+            };
+            crate::ImageData {
+                lab: false,
+                width: 1,
+                height: 1,
+                bits_per_component: 8,
+                color_space: crate::ImageColorSpace::Rgb,
+                filter: crate::ImageFilter::Raw,
+                data: std::sync::Arc::new(rgb.to_vec()),
+                palette: None,
+                mask_ranges: None,
+                decode: None,
+                image_mask: false,
+                smask: alpha,
+                mask_image: None,
+                matte: None,
+                icc: None,
+                interpolate: false,
+            }
+        };
+        let rect = |left: f32, bottom: f32, right: f32, top: f32| Rect {
+            left: (left * 1_000_000.0) as i64,
+            bottom: (bottom * 1_000_000.0) as i64,
+            right: (right * 1_000_000.0) as i64,
+            top: (top * 1_000_000.0) as i64,
+        };
+        let path = |left: f32, right: f32, fill: [f32; 4]| {
+            let p = |x: f32, y: f32| Point {
+                x: (x * 1_000_000.0) as i64,
+                y: (y * 1_000_000.0) as i64,
+            };
+            let bbox = Rect {
+                left: (left * 1_000_000.0) as i64,
+                bottom: 0,
+                right: (right * 1_000_000.0) as i64,
+                top: 20_000_000,
+            };
+            DrawOp::Path {
+                segments: vec![
+                    PathSegment::MoveTo(p(left, 0.0)),
+                    PathSegment::LineTo(p(right, 0.0)),
+                    PathSegment::LineTo(p(right, 20.0)),
+                    PathSegment::LineTo(p(left, 20.0)),
+                    PathSegment::Close,
+                ],
+                bbox,
+                fill: Some(fill),
+                stroke: None,
+                width: 0.0,
+                stroke_style: None,
+                even_odd: false,
+                glyph: None,
+                rect_aa: false,
+                blend: crate::BlendMode::Normal,
+            }
+        };
+
+        let build = |image_smask: bool| DisplayList {
+            ops: vec![DrawOp::SoftMask {
+                mask: std::sync::Arc::new(DisplayList {
+                    ops: vec![path(0.0, 20.0, [0.0, 0.0, 0.0, 1.0])],
+                }),
+                luminance: true,
+                blend: crate::BlendMode::Normal,
+                transfer: None,
+                backdrop: None,
+                ops: vec![
+                    DrawOp::Image {
+                        bbox: rect(0.0, 0.0, 10.0, 20.0),
+                        image: std::sync::Arc::new(solid([255, 0, 0], image_smask)),
+                        matrix: [10.0, 0.0, 0.0, 20.0, 0.0, 0.0],
+                        tint: None,
+                        alpha: 1.0,
+                        blend: crate::BlendMode::Normal,
+                    },
+                    path(10.0, 20.0, [0.0, 0.0, 1.0, 1.0]),
+                ],
+            }],
+        };
+        let viewport = Viewport {
+            x: 0.0,
+            y: 0.0,
+            width: 20.0,
+            height: 20.0,
+            scale: 1.0,
+            rotate: 0,
+        };
+
+        let exempt = render(&build(true), &viewport).unwrap();
+        assert_eq!(exempt.pixel(5, 10).unwrap().red(), 255, "the image must survive the mask");
+        assert_eq!(exempt.pixel(5, 10).unwrap().green(), 0);
+        assert_eq!(exempt.pixel(15, 10).unwrap(), tiny_skia::PremultipliedColorU8::from_rgba(255, 255, 255, 255).unwrap(), "the path must be masked away");
+
+        // Without the /SMask nothing escapes: both halves stay white.
+        let masked = render(&build(false), &viewport).unwrap();
+        assert_eq!(masked.pixel(5, 10).unwrap().red(), 255);
+        assert_eq!(masked.pixel(5, 10).unwrap().green(), 255);
+        assert_eq!(masked.pixel(15, 10).unwrap().green(), 255);
+    }
+
     #[test]
     fn a_fractional_rectangle_snaps_each_edge_to_the_nearest_pixel() {
         // The rule that moved 76 corpus pages: each edge rounds to the nearest
