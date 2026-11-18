@@ -662,6 +662,36 @@ fn glyph_run_shifts(
     shifts
 }
 
+/// The em -> FreeType matrix for a glyph bitmap.
+///
+/// FreeType renders a y-up outline into a y-down bitmap, so the y row is
+/// negated.  The off-diagonal terms are transposed, because FT_Matrix applies
+/// `x' = xx*x + xy*y`, `y' = yx*x + yy*y` while tiny-skia's Transform is
+/// `(sx, ky, kx, sy)` for `x' = sx*x + kx*y`, `y' = ky*x + sy*y`, and
+/// `glyph_bitmap_mm` takes the array as `[xx, xy, yx, yy]`.
+///
+/// A /Rotate 90 or 270 page is displayed through a *transposed* page->device
+/// matrix (pdfium's display matrix has a negative determinant for those), so
+/// the same transposition maps the glyph the wrong way round and the text
+/// comes out mirrored.  pdfium never folds the page rotation into the glyph
+/// matrix: it rasterises the glyph in the page's own frame and lets the
+/// rotated device place it.  Undo the page's transpose here, which is exactly
+/// what swapping the two off-diagonal terms does; /Rotate 0 and 180 are
+/// unaffected because their display matrix is diagonal.
+fn glyph_bitmap_matrix(device: Transform, rotated_page: bool) -> [f64; 4] {
+    let (xy_term, yx_term) = if rotated_page {
+        (-(device.kx as f64), device.ky as f64)
+    } else {
+        (device.ky as f64, -(device.kx as f64))
+    };
+    [
+        device.sx as f64,
+        xy_term,
+        yx_term,
+        -(device.sy as f64),
+    ]
+}
+
 fn draw_glyph_run(
     canvas: &mut tiny_skia::PixmapMut<'_>,
     ops: &[DrawOp],
@@ -820,17 +850,7 @@ fn draw_op(
                     face.as_slice(),
                     *face_index,
                     *gid,
-                    // FreeType works in a y-up bitmap frame, so the
-                    // em -> device matrix is conjugated with diag(1, -1):
-                    // `kx` and `sy` change sign while `ky` keeps its own.
-                    // This reduces to the |sy| flip for axis-aligned text
-                    // and keeps a rotated glyph's rotation intact.
-                    [
-                        device.sx as f64,
-                        device.ky as f64,
-                        -(device.kx as f64),
-                        -(device.sy as f64),
-                    ],
+                    glyph_bitmap_matrix(device, viewport.rotate % 180 == 90),
                     *hinted,
                     true,
                     mm,
@@ -5815,6 +5835,30 @@ mod tests {
             glyph_run_shifts(&[large], transform, &viewport),
             vec![(0.0, 0.0)]
         );
+    }
+
+    #[test]
+    fn a_rotated_page_rasterises_glyphs_upright() {
+        // /Rotate 90 maps page (x, y) to device (y, x): the display matrix is
+        // a transpose, so a glyph matrix built straight from it would come out
+        // mirrored.  With the page's transpose undone, em +x still runs down
+        // the bitmap (device +y) and em +y runs along it (device -x), i.e. the
+        // mapping is a rotation of the em frame, not a reflection.
+        let rotated = Transform::from_row(0.0, 1.0, 1.0, 0.0, 0.0, 0.0);
+        let m = glyph_bitmap_matrix(rotated, true);
+        let map = |x: f64, y: f64| (m[0] * x + m[1] * y, m[2] * x + m[3] * y);
+        assert_eq!(map(1.0, 0.0), (0.0, 1.0));
+        assert_eq!(map(0.0, 1.0), (-1.0, 0.0));
+        // The determinant stays positive: a rotation, not a flip.
+        assert!(m[0] * m[3] - m[1] * m[2] > 0.0);
+
+        // An unrotated page keeps the old matrix: the device y flip lands on
+        // the y row and the em x axis is untouched.
+        let upright = Transform::from_row(1.0, 0.0, 0.0, -1.0, 0.0, 100.0);
+        let m = glyph_bitmap_matrix(upright, false);
+        let map = |x: f64, y: f64| (m[0] * x + m[1] * y, m[2] * x + m[3] * y);
+        assert_eq!(map(1.0, 0.0), (1.0, 0.0));
+        assert_eq!(map(0.0, 1.0), (0.0, 1.0));
     }
 
     #[test]
