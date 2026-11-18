@@ -359,12 +359,6 @@ pub enum DrawOp {
         /// reverses the page y axis.
         flip_y: bool,
         blend: BlendMode,
-        /// True when the shading was selected as a `/PatternType 2` colour
-        /// (`scn`); false for a direct `sh`.  pdfium composes the two paths
-        /// differently and the oracle build's shading output differs
-        /// accordingly (the pattern path needs the page device transform
-        /// applied twice in the per-pixel inverse; see the renderer).
-        via_pattern: bool,
     },
     /// A transparency group with a constant alpha and blend mode.
     Group {

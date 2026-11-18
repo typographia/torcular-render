@@ -1435,7 +1435,6 @@ fn draw_op(
             alpha,
             flip_y,
             blend,
-            via_pattern,
         } => {
             if let ShadingKind::Sampled {
                 clip: _,
@@ -1522,16 +1521,21 @@ fn draw_op(
                 shading.matrix[4],
                 shading.matrix[5],
             );
-            // The recorded shading matrix maps pattern space through the
-            // CTM; on the page canvas the viewport transform must be applied
-            // once more to reach device space.  (Single-application was
-            // measured against the golden and pdf.js and is wrong by 0.40 --
-            // the matrix is already partially device-space.)
-            let full = if root && *via_pattern {
-                shading_matrix.pre_concat(transform).pre_concat(transform)
-            } else {
-                shading_matrix.pre_concat(transform)
-            };
+            // The recorded shading matrix maps shading space to page space;
+            // the page -> device transform has to be applied on top of it.
+            // Order matters: this tiny-skia's Transform::pre_concat applies
+            // its argument *first* (path/src/transform.rs:231-240:
+            // pre_concat(other) = concat(self, other), and concat(a, b) maps
+            // through b before a), so pre_concat composed the viewport
+            // *before* the shading matrix.  That is invisible while the
+            // gradient runs along x, because the error lands in the y
+            // translation, but it collapses any gradient with a vertical
+            // component: pdfium's final matrix is
+            // mtMatrix * buffer.GetMatrix() with mtMatrix =
+            // pattern_to_form * mtObj2Device and a translation-only buffer
+            // matrix (cpdf_rendershading.cpp:1062, cpdf_devicebuffer.cpp:26),
+            // i.e. the viewport rides once and on the right.
+            let full = shading_matrix.post_concat(transform);
             let inverse = match full.invert() {
                 Some(inverse) => inverse,
                 None => return Ok(()), // degenerate CTM paints nothing
@@ -5412,7 +5416,6 @@ mod tests {
                 flip_y: false,
                 alpha: 1.0,
                 blend: crate::BlendMode::Normal,
-                via_pattern: false,
             }],
         };
         let viewport = Viewport {
@@ -5460,7 +5463,6 @@ mod tests {
                 flip_y: false,
                 alpha: 1.0,
                 blend: crate::BlendMode::Normal,
-                via_pattern: false,
             }],
         };
         // Viewport transform includes the Y-flip: maps µpt to device pixels (Y-down)
@@ -5493,6 +5495,58 @@ mod tests {
     }
 
     #[test]
+    fn a_vertical_shading_matrix_composes_after_the_viewport() {
+        // The shading matrix maps shading space to page space and the
+        // viewport maps page space to device space, so the two compose as
+        // shading *then* viewport.  Composing them the other way round (which
+        // is what Transform::pre_concat does here: it applies its argument
+        // first) turns the viewport's y translation into a shading-space
+        // offset and pushes the whole gradient off the page, so every pixel
+        // picks up the same end stop.  A gradient along x hides the mistake
+        // because the offset lands in y; a vertical one does not, and that is
+        // the soft mask of tcpdf/example_058.
+        let list = DisplayList {
+            ops: vec![DrawOp::Shading {
+                bbox: Rect::new(0, 0, 100_000_000, 100_000_000),
+                shading: Arc::new(crate::ShadingData {
+                    // Shading space -> page space: a 2x scale plus a
+                    // translation, so the two composition orders differ.
+                    matrix: [2.0, 0.0, 0.0, 2.0, 10.0, 10.0],
+                    kind: crate::ShadingKind::Axial {
+                        start: [0.0, 0.0],
+                        end: [0.0, 40_000_000.0],
+                    },
+                    stops: vec![(0.0, [1.0, 0.0, 0.0, 1.0]), (1.0, [0.0, 0.0, 1.0, 1.0])],
+                    extend: [true, true],
+                    background: None,
+                    bbox: None,
+                }),
+                flip_y: false,
+                alpha: 1.0,
+                blend: crate::BlendMode::Normal,
+            }],
+        };
+        let viewport = Viewport {
+            x: 0.0,
+            y: 0.0,
+            width: 100.0,
+            height: 100.0,
+            scale: 1.0,
+            rotate: 0,
+        };
+        let pixmap = render(&list, &viewport).unwrap();
+        let at = |row: usize, col: usize| {
+            let offset = (row * pixmap.width() as usize + col) * 4;
+            (pixmap.data()[offset], pixmap.data()[offset + 2])
+        };
+        // The ramp covers page y 10..90, i.e. device rows 90..10.
+        let (r_top, b_top) = at(25, 50);
+        let (r_bottom, b_bottom) = at(75, 50);
+        assert!(b_top > r_top, "top should be blue, got {r_top}/{b_top}");
+        assert!(r_bottom > b_bottom, "bottom should be red, got {r_bottom}/{b_bottom}");
+    }
+
+    #[test]
     fn an_axial_shading_interpolates_across_the_page() {
         let list = DisplayList {
             ops: vec![DrawOp::Shading {
@@ -5511,7 +5565,6 @@ mod tests {
                 flip_y: false,
                 alpha: 1.0,
                 blend: crate::BlendMode::Normal,
-                via_pattern: false,
             }],
         };
         let viewport = Viewport {
