@@ -3141,8 +3141,12 @@ fn decode_image_rgba(image: &ImageData) -> Option<(u32, u32, Vec<u8>)> {
     // Image codecs return 8-bit samples; apply /Decode to Gray/RGB results
     // after the codec so inverting arrays work for DCT/JPX too.  CMYK was
     // already converted; Indexed does not use a codec.
-    if !matches!(image.filter, ImageFilter::Raw)
-        && image.decode.is_some()
+    // Raw and Ccitt already sample through `decoded_fraction`, so applying
+    // /Decode here would invert them a second time.
+    if !matches!(
+        image.filter,
+        ImageFilter::Raw | ImageFilter::Ccitt { .. }
+    ) && image.decode.is_some()
         && matches!(
             image.color_space,
             ImageColorSpace::Gray | ImageColorSpace::Rgb
@@ -3159,6 +3163,13 @@ fn decode_image_rgba(image: &ImageData) -> Option<(u32, u32, Vec<u8>)> {
                 let raw = f32::from(*channel) / 255.0;
                 *channel = ((minimum + raw * (maximum_value - minimum)).clamp(0.0, 1.0) * 255.0)
                     .round() as u8;
+            }
+            // A gray sample fills all three channels; the decode above only
+            // walked the first one, so copy it across or the pixel turns cyan
+            // (r decoded, g/b still the pre-decode luminance).
+            if components == 1 {
+                pixel[1] = pixel[0];
+                pixel[2] = pixel[0];
             }
         }
     }
@@ -4858,6 +4869,48 @@ mod tests {
         };
         let (_, _, rgba) = decode_image_rgba(&inverted).expect("decodes");
         assert_eq!(rgba, vec![255, 255, 255, 255, 255, 255, 255, 0]);
+    }
+
+    /// A `/Decode [1 0]` on a gray image must be applied once, and to every
+    /// channel.  The post-codec /Decode step walked only component 0 of the
+    /// already-replicated RGBA buffer, so a CCITT strip (white 255 -> red 0)
+    /// came out cyan (0,255,255); `s026153_ISO_IEC_14977_1996(E).pdf` is 135
+    /// such strips and rendered as a solid cyan page.
+    #[test]
+    fn a_gray_ccitt_image_applies_decode_once_and_stays_gray() {
+        let image = ImageData {
+            lab: false,
+            width: 4958,
+            height: 52,
+            bits_per_component: 1,
+            color_space: ImageColorSpace::Gray,
+            filter: ImageFilter::Ccitt {
+                k: -1,
+                columns: 4958,
+                black_is_1: false,
+            },
+            data: Arc::new(vec![38, 160, 62, 3, 128, 209, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 248, 0, 128, 8]),
+            palette: None,
+            mask_ranges: None,
+            decode: Some(Arc::new(vec![1.0, 0.0])),
+            image_mask: false,
+            smask: None,
+            mask_image: None,
+            matte: None,
+            icc: None,
+            interpolate: false,
+        };
+        let (width, height, rgba) = decode_image_rgba(&image).expect("decodes");
+        assert_eq!((width, height), (4958, 52));
+        // The strip starts with eight clear bits, which /Decode [1 0] turns
+        // white; a second application would make it black.
+        assert_eq!(&rgba[..4], &[255, 255, 255, 255]);
+        assert!(
+            rgba
+                .chunks_exact(4)
+                .all(|pixel| pixel[0] == pixel[1] && pixel[1] == pixel[2]),
+            "a gray image must not develop a hue"
+        );
     }
 
     /// Group 3 (`/K` >= 0) has no decoder here: an image must draw nothing
