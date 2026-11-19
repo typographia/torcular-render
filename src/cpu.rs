@@ -4860,6 +4860,35 @@ mod tests {
         assert_eq!(rgba, vec![255, 255, 255, 255, 255, 255, 255, 0]);
     }
 
+    /// Group 3 (`/K` >= 0) has no decoder here: an image must draw nothing
+    /// rather than paint a bitmap decoded from its still-compressed bytes.
+    #[test]
+    fn an_undecoded_fax_group_draws_nothing() {
+        let image = ImageData {
+            lab: false,
+            width: 8,
+            height: 8,
+            bits_per_component: 1,
+            color_space: ImageColorSpace::Gray,
+            filter: ImageFilter::Ccitt {
+                k: 0,
+                columns: 8,
+                black_is_1: false,
+            },
+            data: Arc::new(vec![38, 174, 221, 132, 8, 42, 77, 82]),
+            palette: None,
+            mask_ranges: None,
+            decode: None,
+            image_mask: true,
+            smask: None,
+            mask_image: None,
+            matte: None,
+            icc: None,
+            interpolate: false,
+        };
+        assert!(decode_image_rgba(&image).is_none());
+    }
+
     /// The 8x8 stencil of the tiling pattern in the corpus page
     /// `fx/other/3bigpreview.pdf` (object 212): `/Filter [/ASCII85Decode
     /// /CCITTFaxDecode]`, `/K -1`, `/Columns 8`.  The bytes below are what
