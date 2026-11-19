@@ -510,6 +510,38 @@ fn copy_canvas_region(
     Some(out)
 }
 
+/// Device position of one tile of a tiling pattern.
+///
+/// Every cell is placed at its own pattern-space origin `(col * XStep,
+/// row * YStep)`, transformed to the device and rounded to the pixel — the
+/// rule pdfium's EmbedPDF branch landed in cpdf_rendertiling.cpp:187-235
+/// ("every cell is placed at its own position, rounded to the pixel").
+///
+/// pdfium's 8125 release and the corpus goldens instead step each aligned
+/// cell by the cell's width rounded up, so a 7.68 px step lands at
+/// 0, 8, 16, 24 while the spec's multiples of /XStep land at 0, 8, 15, 23.
+/// That rule drifts a fraction of a pixel further from the pattern origin
+/// with every cell, which upstream itself fixed as a bug; ISO 32000-1
+/// 8.7.3.1 asks for replication at multiples of XStep/YStep, so the exact
+/// position is what we keep (docs/notes/raster-parity.md).
+#[allow(clippy::too_many_arguments)]
+fn tile_origin(
+    pattern_to_device: Transform,
+    left_offset: f32,
+    top_offset: f32,
+    col: i64,
+    row: i64,
+    x_step: f32,
+    y_step: f32,
+) -> (i32, i32) {
+    let mut point = tiny_skia::Point::from_xy(col as f32 * x_step, row as f32 * y_step);
+    pattern_to_device.map_point(&mut point);
+    (
+        (point.x + left_offset).round() as i32,
+        (point.y + top_offset).round() as i32,
+    )
+}
+
 fn draw_ops_culled(
     canvas: &mut tiny_skia::PixmapMut<'_>,
     ops: &[DrawOp],
@@ -1395,13 +1427,15 @@ fn draw_op(
                 let mut screen_canvas = screen.as_mut();
                 for tile_y in first_y..=last_y {
                     for tile_x in first_x..=last_x {
-                        let mut point = tiny_skia::Point::from_xy(
-                            tile_x as f32 * pattern.x_step,
-                            tile_y as f32 * pattern.y_step,
+                        let (start_x, start_y) = tile_origin(
+                            pattern_to_device,
+                            left_offset,
+                            top_offset,
+                            tile_x,
+                            tile_y,
+                            pattern.x_step,
+                            pattern.y_step,
                         );
-                        pattern_to_device.map_point(&mut point);
-                        let start_x = (point.x + left_offset).round() as i32;
-                        let start_y = (point.y + top_offset).round() as i32;
                         screen_canvas.draw_pixmap(
                             start_x,
                             start_y,
@@ -5887,6 +5921,30 @@ mod tests {
                 blend: crate::BlendMode::Normal,
             }],
         }
+    }
+
+    /// A fractional step must place each cell at its own origin.  pdfium's
+    /// 8125 release (and the corpus goldens) step by the rounded-up cell
+    /// width instead, which lands tile 3 at 24 rather than 23 and keeps
+    /// drifting from there; ISO 32000-1 8.7.3.1 asks for multiples of
+    /// /XStep, so this is a reference gap we do not copy.
+    #[test]
+    fn a_fractional_step_places_every_tile_at_its_own_origin() {
+        let origins: Vec<i32> = (0..4)
+            .map(|col| {
+                tile_origin(
+                    Transform::identity(),
+                    0.0,
+                    0.0,
+                    col,
+                    0,
+                    7.68,
+                    7.68,
+                )
+                .0
+            })
+            .collect();
+        assert_eq!(origins, vec![0, 8, 15, 23]);
     }
 
     #[test]
