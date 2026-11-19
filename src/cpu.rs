@@ -1140,9 +1140,45 @@ fn draw_op(
                         0.0,
                         1.0,
                     );
-                    let image_transform = transform
+                    let mut image_transform = transform
                         .pre_concat(page_from_unit)
                         .pre_concat(unit_from_pixel);
+                    // Bilinear sampling reads pixel centres, so a quad
+                    // thinner than one device pixel falls between them and
+                    // paints nothing at all (a 1x1 stencil stretched to a
+                    // 0.48 px rule - bjorner-vdm-ipsj-20oct06 draws three of
+                    // them).  Both references snap such a rect out to its
+                    // whole-pixel bounds instead: widen the quad about its
+                    // centre so it covers the same rows/columns the axis-
+                    // aligned path's floor/ceil would.
+                    let mut corners = [
+                        tiny_skia::Point::from_xy(0.0, 0.0),
+                        tiny_skia::Point::from_xy(1.0, 0.0),
+                        tiny_skia::Point::from_xy(1.0, 1.0),
+                        tiny_skia::Point::from_xy(0.0, 1.0),
+                    ];
+                    for corner in &mut corners {
+                        image_transform.map_point(corner);
+                    }
+                    let min_x = corners.iter().map(|p| p.x).fold(f32::INFINITY, f32::min);
+                    let max_x = corners.iter().map(|p| p.x).fold(f32::NEG_INFINITY, f32::max);
+                    let min_y = corners.iter().map(|p| p.y).fold(f32::INFINITY, f32::min);
+                    let max_y = corners.iter().map(|p| p.y).fold(f32::NEG_INFINITY, f32::max);
+                    let (span_x, span_y) = (max_x - min_x, max_y - min_y);
+                    let want_x = (max_x.ceil() - min_x.floor()).max(span_x);
+                    let want_y = (max_y.ceil() - min_y.floor()).max(span_y);
+                    let degenerate = span_x < 1.0 || span_y < 1.0;
+                    if degenerate && span_x > 0.0 && span_y > 0.0 {
+                        let want_x = want_x.max(span_x);
+                        let want_y = want_y.max(span_y);
+                        let (centre_x, centre_y) = ((min_x + max_x) / 2.0, (min_y + max_y) / 2.0);
+                        let scale_x = want_x / span_x;
+                        let scale_y = want_y / span_y;
+                        image_transform = image_transform
+                            .post_concat(Transform::from_translate(-centre_x, -centre_y))
+                            .post_concat(Transform::from_scale(scale_x, scale_y))
+                            .post_concat(Transform::from_translate(centre_x, centre_y));
+                    }
                     canvas.draw_pixmap(
                         0,
                         0,
@@ -4869,6 +4905,62 @@ mod tests {
         };
         let (_, _, rgba) = decode_image_rgba(&inverted).expect("decodes");
         assert_eq!(rgba, vec![255, 255, 255, 255, 255, 255, 255, 0]);
+    }
+
+    /// Bilinear sampling reads pixel centres, so a quad thinner than one
+    /// device pixel falls between them and used to paint nothing at all.
+    /// bjorner-vdm-ipsj-20oct06 draws three such rules: a 1x1 stencil
+    /// stretched to 280 x 0.48 px under a rotated matrix.
+    #[test]
+    fn a_sub_pixel_rotated_image_snaps_out_to_whole_pixels() {
+        let image = ImageData {
+            lab: false,
+            width: 1,
+            height: 1,
+            bits_per_component: 1,
+            color_space: ImageColorSpace::Gray,
+            filter: ImageFilter::Raw,
+            data: Arc::new(vec![0]),
+            palette: None,
+            mask_ranges: None,
+            decode: None,
+            image_mask: true,
+            smask: None,
+            mask_image: None,
+            matte: None,
+            icc: None,
+            interpolate: false,
+        };
+        let list = DisplayList {
+            ops: vec![DrawOp::Image {
+                bbox: Rect::new(0, 0, 100_000_000, 200_000_000),
+                image: Arc::new(image),
+                // A 100 px tall, 0.5 px wide bar: x 49.5..50, y 50..150.
+                matrix: [0.0, -100.0, -0.5, 0.0, 50.0, 150.0],
+                tint: Some([0.0, 0.0, 0.0, 1.0]),
+                alpha: 1.0,
+                blend: crate::BlendMode::Normal,
+            }],
+        };
+        let viewport = Viewport {
+            x: 0.0,
+            y: 0.0,
+            width: 300.0,
+            height: 200.0,
+            scale: 1.0,
+            rotate: 0,
+        };
+        let pixmap = render(&list, &viewport).unwrap();
+        let pixel = |x: usize, y: usize| {
+            let offset = (y * pixmap.width() as usize + x) * 4;
+            pixmap.data()[offset]
+        };
+        let painted: usize = (50..150).filter(|y| pixel(49, *y) < 128).count();
+        assert!(
+            painted > 95,
+            "the 0.5 px bar must survive: {painted}/100 rows inked"
+        );
+        assert_eq!(pixel(60, 100), 255, "nothing outside the bar");
     }
 
     /// A `/Decode [1 0]` on a gray image must be applied once, and to every
