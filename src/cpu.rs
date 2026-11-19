@@ -2478,6 +2478,9 @@ struct ImageCacheKey {
     height: u32,
     filter: u8,
     globals: usize,
+    /// CCITT `/K`, `/Columns` and `/BlackIs1`, packed; zero for every other
+    /// filter, so the existing keys keep their meaning.
+    ccitt: u32,
     bits: u8,
     color_space: u8,
     palette: usize,
@@ -2617,6 +2620,17 @@ fn image_cache_key(image: &ImageData) -> ImageCacheKey {
                 .map_or(0, |value| Arc::as_ptr(value) as *const u8 as usize),
         ),
         ImageFilter::Jpx => (3, 0),
+        ImageFilter::Ccitt { .. } => (4, 0),
+    };
+    let ccitt = match image.filter {
+        ImageFilter::Ccitt {
+            k,
+            columns,
+            black_is_1,
+        } => (u32::from(k as u16) << 17)
+            | (u32::from(columns) << 1)
+            | u32::from(black_is_1),
+        _ => 0,
     };
     ImageCacheKey {
         data: Arc::as_ptr(&image.data) as *const u8 as usize,
@@ -2625,6 +2639,7 @@ fn image_cache_key(image: &ImageData) -> ImageCacheKey {
         height: image.height,
         filter,
         globals,
+        ccitt,
         bits: image.bits_per_component,
         color_space: image.color_space as u8,
         palette: image
@@ -3169,7 +3184,104 @@ fn decode_image_rgba_inner(image: &ImageData) -> Option<(u32, u32, Vec<u8>)> {
             decode_jbig2_image_rgba(image, globals.as_ref().map(|data| data.as_slice()))
         }
         ImageFilter::Jpx => decode_jpx_image_rgba(image),
+        ImageFilter::Ccitt {
+            k,
+            columns,
+            black_is_1,
+        } => decode_ccitt_image_rgba(image, k, columns, black_is_1),
         ImageFilter::Raw => decode_raw_image_rgba(image),
+    }
+}
+
+/// Decodes CCITT Group 4 fax data and hands the unpacked 1-bit rows to the
+/// raw decoder, so `/Decode`, `/ImageMask` and the colour-space rules apply
+/// exactly as they do for an uncompressed bilevel image.
+///
+/// Only Group 4 (`/K` < 0) is decoded.  PDF also allows one- and
+/// two-dimensional Group 3, which pdfium decodes in the same module; until
+/// that lands a Group 3 image draws nothing rather than a bitmap built from
+/// its still-compressed bytes.
+fn decode_ccitt_image_rgba(
+    image: &ImageData,
+    k: i16,
+    columns: u16,
+    black_is_1: bool,
+) -> Option<(u32, u32, Vec<u8>)> {
+    let bits = decode_ccitt_bits(image, k, columns, black_is_1)?;
+    let mut raw = image.clone();
+    raw.data = Arc::new(bits);
+    raw.filter = ImageFilter::Raw;
+    decode_raw_image_rgba(&raw)
+}
+
+/// Runs the Group 4 decoder and packs the transition lists into 1-bit rows,
+/// black = 0 (the PDF convention) unless `/BlackIs1` inverts them.
+fn decode_ccitt_bits(
+    image: &ImageData,
+    k: i16,
+    columns: u16,
+    black_is_1: bool,
+) -> Option<Vec<u8>> {
+    if k >= 0 {
+        return None;
+    }
+    let width = if columns != 0 {
+        usize::from(columns)
+    } else {
+        usize::try_from(image.width).ok()?
+    };
+    let height = usize::try_from(image.height).ok()?;
+    if width == 0 || height == 0 || width > 65535 || height > 65535 {
+        return None;
+    }
+    let row_bytes = width.div_ceil(8);
+    if (row_bytes * height) as u64 > IMAGE_DECODE_BUDGET_BYTES {
+        return None;
+    }
+    // White rows are the rest state: a stream that ends early leaves the
+    // remaining rows blank, as pdfium's decoder does.
+    let mut out = vec![0xffu8; row_bytes * height];
+    let mut row_index = 0usize;
+    let mut line = |transitions: &[u16]| {
+        if row_index >= height {
+            return;
+        }
+        let row = &mut out[row_index * row_bytes..(row_index + 1) * row_bytes];
+        let mut black = false;
+        let mut start = 0usize;
+        for &position in transitions {
+            let position = usize::from(position).min(width);
+            if black {
+                clear_row_bits(row, start, position);
+            }
+            black = !black;
+            start = position;
+        }
+        if black {
+            clear_row_bits(row, start, width);
+        }
+        row_index += 1;
+    };
+    fax::decoder::decode_g4(
+        image.data.iter().copied(),
+        width as u16,
+        Some(height as u16),
+        &mut line,
+    )?;
+    if black_is_1 {
+        for byte in &mut out {
+            *byte = !*byte;
+        }
+    }
+    Some(out)
+}
+
+/// Clears (paints) the bits in `start..end` of one 1-bit row.
+fn clear_row_bits(row: &mut [u8], start: usize, end: usize) {
+    for x in start..end {
+        if let Some(byte) = row.get_mut(x / 8) {
+            *byte &= !(0x80 >> (x % 8));
+        }
     }
 }
 
@@ -4712,6 +4824,75 @@ mod tests {
         };
         let (_, _, rgba) = decode_image_rgba(&inverted).expect("decodes");
         assert_eq!(rgba, vec![255, 255, 255, 255, 255, 255, 255, 0]);
+    }
+
+    /// The 8x8 stencil of the tiling pattern in the corpus page
+    /// `fx/other/3bigpreview.pdf` (object 212): `/Filter [/ASCII85Decode
+    /// /CCITTFaxDecode]`, `/K -1`, `/Columns 8`.  The bytes below are what
+    /// ASCII85 leaves, and the rows are what pdfium's fax module and libtiff
+    /// both decode from them; sample 0 (black) paints the image mask.
+    #[test]
+    fn ccitt_group4_rows_decode_to_the_pdf_sample_order() {
+        let image = ImageData {
+            lab: false,
+            width: 8,
+            height: 8,
+            bits_per_component: 1,
+            color_space: ImageColorSpace::Gray,
+            filter: ImageFilter::Ccitt {
+                k: -1,
+                columns: 8,
+                black_is_1: false,
+            },
+            data: Arc::new(vec![38, 174, 221, 132, 8, 42, 77, 82, 76, 116, 8, 37, 73, 192, 4, 0, 64]),
+            palette: None,
+            mask_ranges: None,
+            decode: None,
+            image_mask: true,
+            smask: None,
+            mask_image: None,
+            matte: None,
+            icc: None,
+            interpolate: false,
+        };
+        let painted = |image: &ImageData| -> Vec<String> {
+            let (width, height, rgba) = decode_image_rgba(image).expect("decodes");
+            assert_eq!((width, height), (8, 8));
+            rgba.as_chunks::<4>()
+                .0
+                .chunks(width as usize)
+                .map(|row| {
+                    row.iter()
+                        .map(|pixel| if pixel[3] == 255 { '#' } else { '.' })
+                        .collect()
+                })
+                .collect()
+        };
+        assert_eq!(
+            painted(&image),
+            vec![
+                "####....",
+                ".####...",
+                "..#..#..",
+                ".#....#.",
+                "#....###",
+                ".....###",
+                "....#.#.",
+                "...#...#",
+            ]
+        );
+        // `/BlackIs1` flips the buffer before the mask reads it, so the
+        // painted pixels become the white ones.
+        let inverted = ImageData {
+            filter: ImageFilter::Ccitt {
+                k: -1,
+                columns: 8,
+                black_is_1: true,
+            },
+            ..image
+        };
+        let flipped = painted(&inverted);
+        assert_eq!(flipped[0], "....####");
     }
 
     #[test]

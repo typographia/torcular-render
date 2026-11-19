@@ -39,6 +39,18 @@ pub enum ImageFilter {
         globals: Option<Arc<Vec<u8>>>,
     },
     Jpx,
+    /// CCITT Group 3/4 fax data (ISO 32000-1 7.4.6).  `columns` is
+    /// `/DecodeParms /Columns` (0 when the entry is absent, in which case the
+    /// image width stands in for it, as in pdfium's
+    /// `FaxModule::CreateDecoder`, faxmodule.cpp:712).
+    Ccitt {
+        /// `/K`: negative is Group 4, 0 is one-dimensional Group 3.
+        k: i16,
+        columns: u16,
+        /// `/BlackIs1`: the fax bits are inverted before the image mask
+        /// reads them; false keeps the PDF convention of 0 = black.
+        black_is_1: bool,
+    },
 }
 
 /// An image XObject ready for the renderer.
