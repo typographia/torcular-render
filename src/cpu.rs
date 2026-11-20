@@ -1151,11 +1151,19 @@ fn draw_op(
                     // whole-pixel bounds instead: widen the quad about its
                     // centre so it covers the same rows/columns the axis-
                     // aligned path's floor/ceil would.
+                    // image_transform maps source PIXELS to device space, so
+                    // the quad to measure is the pixel rectangle.  Measuring
+                    // the unit square made every image larger than one device
+                    // pixel look sub-pixel and inflated it by 1 / (its own
+                    // device size per pixel): a 67x67 icon drawn 12.65 px
+                    // wide came out 67 px wide.
+                    let image_width = pixmap.width() as f32;
+                    let image_height = pixmap.height() as f32;
                     let mut corners = [
                         tiny_skia::Point::from_xy(0.0, 0.0),
-                        tiny_skia::Point::from_xy(1.0, 0.0),
-                        tiny_skia::Point::from_xy(1.0, 1.0),
-                        tiny_skia::Point::from_xy(0.0, 1.0),
+                        tiny_skia::Point::from_xy(image_width, 0.0),
+                        tiny_skia::Point::from_xy(image_width, image_height),
+                        tiny_skia::Point::from_xy(0.0, image_height),
                     ];
                     for corner in &mut corners {
                         image_transform.map_point(corner);
@@ -7181,6 +7189,75 @@ mod tests {
         assert_eq!(alpha.pixels()[0].alpha(), 0);
         assert_eq!(alpha.pixels()[1].alpha(), 200);
         assert_eq!(alpha.pixels()[1].red(), 0);
+    }
+
+    /// A rotated image is placed by the matrix alone.  The sub-pixel snap
+    /// must measure the whole image: measuring the unit square made a
+    /// 100x100 image drawn 40 px wide look 0.4 px wide, and the snap then
+    /// inflated it by 2.5x (a Type3 CharProc icon drawn 12.65 px came out
+    /// 67 px, covering the plot bar behind it).
+    #[test]
+    fn a_rotated_image_keeps_its_device_size() {
+        let image = ImageData {
+            lab: false,
+            width: 100,
+            height: 100,
+            bits_per_component: 8,
+            color_space: ImageColorSpace::Rgb,
+            filter: ImageFilter::Raw,
+            data: Arc::new(vec![0; 100 * 100 * 3]),
+            palette: None,
+            mask_ranges: None,
+            decode: None,
+            image_mask: false,
+            smask: None,
+            mask_image: None,
+            matte: None,
+            icc: None,
+            interpolate: false,
+        };
+        let list = DisplayList {
+            ops: vec![DrawOp::Image {
+                bbox: Rect::new(0, 0, 200_000_000, 200_000_000),
+                image: Arc::new(image),
+                // Unit square -> device (60..100, 100..140): 40x40, rotated.
+                matrix: [0.0, -40.0, 40.0, 0.0, 60.0, 140.0],
+                tint: None,
+                alpha: 1.0,
+                blend: crate::BlendMode::Normal,
+            }],
+        };
+        let viewport = Viewport {
+            x: 0.0,
+            y: 0.0,
+            width: 200.0,
+            height: 200.0,
+            scale: 1.0,
+            rotate: 0,
+        };
+        let pixmap = render(&list, &viewport).unwrap();
+        let inked = |x: usize, y: usize| {
+            let offset = (y * pixmap.width() as usize + x) * 4;
+            pixmap.data()[offset] < 128
+        };
+        let mut min_x = usize::MAX;
+        let mut max_x = 0;
+        let mut min_y = usize::MAX;
+        let mut max_y = 0;
+        for y in 0..pixmap.height() as usize {
+            for x in 0..pixmap.width() as usize {
+                if inked(x, y) {
+                    min_x = min_x.min(x);
+                    max_x = max_x.max(x);
+                    min_y = min_y.min(y);
+                    max_y = max_y.max(y);
+                }
+            }
+        }
+        assert!((60..=61).contains(&min_x), "{min_x}..{max_x} x {min_y}..{max_y}");
+        assert!((38..=41).contains(&(max_x - min_x)), "{min_x}..{max_x} x {min_y}..{max_y}");
+        assert!((60..=61).contains(&min_y), "{min_x}..{max_x} x {min_y}..{max_y}");
+        assert!((38..=41).contains(&(max_y - min_y)), "{min_x}..{max_x} x {min_y}..{max_y}");
     }
 
 }
