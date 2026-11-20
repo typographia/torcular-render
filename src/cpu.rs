@@ -1179,10 +1179,23 @@ fn draw_op(
                             .post_concat(Transform::from_scale(scale_x, scale_y))
                             .post_concat(Transform::from_translate(centre_x, centre_y));
                     }
+                    // The stretch-based exact path only represents an
+                    // axis-aligned destination, so apply the /SMask here at
+                    // source resolution.  Dropping it paints the base image
+                    // opaque: a Type3 CharProc glyph is a black image plus a
+                    // text-shaped mask, and it came out as a black rectangle.
+                    let masked_source;
+                    let pixmap = match apply_source_smask(pixmap, image) {
+                        Some(masked) => {
+                            masked_source = masked;
+                            masked_source.as_ref()
+                        }
+                        None => pixmap.as_ref(),
+                    };
                     canvas.draw_pixmap(
                         0,
                         0,
-                        pixmap.as_ref(),
+                        pixmap,
                         &PixmapPaint {
                             opacity,
                             blend_mode: blend_mode(effective_blend),
@@ -1270,9 +1283,17 @@ fn draw_op(
                 } else {
                     (1.0, dest_top)
                 };
+                let masked_source;
+                let pixmap = match apply_source_smask(pixmap, image) {
+                    Some(masked) => {
+                        masked_source = masked;
+                        masked_source.as_ref()
+                    }
+                    None => pixmap.as_ref(),
+                };
                 let stretched;
                 let (pixmap, image_transform) =
-                    match pdfium_stretch(pixmap.as_ref(), dest_w, dest_h, interpolate) {
+                    match pdfium_stretch(pixmap, dest_w, dest_h, interpolate) {
                         Some(resampled) => {
                             stretched = resampled;
                             (
@@ -1281,7 +1302,7 @@ fn draw_op(
                             )
                         }
                         None => (
-                            pixmap.as_ref(),
+                            pixmap,
                             Transform::from_row(
                                 (x1 - x0) / pixmap.width() as f32 * sx,
                                 0.0,
@@ -2911,6 +2932,32 @@ fn decode_image_mask_pixels(image: &ImageData) -> Option<Pixmap> {
         }
     }
     Some(pixmap)
+}
+
+/// Multiplies a premultiplied RGBA pixmap by its /SMask at source
+/// resolution.  The mask sample is the gray the decoder wrote into rgb
+/// (decode_image_mask_pixels forces alpha to 255).  Returns None when there
+/// is no mask or the mask grid differs, where the caller keeps the unmasked
+/// pixels.
+fn apply_source_smask(base: &Pixmap, image: &ImageData) -> Option<Pixmap> {
+    let mask = decode_image_mask_pixels(image)?;
+    if mask.width() != base.width() || mask.height() != base.height() {
+        return None;
+    }
+    let mut out = base.clone();
+    for (dst, src) in out
+        .data_mut()
+        .as_chunks_mut::<4>()
+        .0
+        .iter_mut()
+        .zip(mask.data().as_chunks::<4>().0)
+    {
+        let factor = f32::from(src[0]) / 255.0;
+        for channel in dst.iter_mut() {
+            *channel = (f32::from(*channel) * factor).round() as u8;
+        }
+    }
+    Some(out)
 }
 
 /// Draws an /SMask image the way pdfium's DrawMaskedImage does: stretch
@@ -6942,6 +6989,57 @@ mod tests {
             ..image
         };
         assert!(super::decode_image(&image).is_none());
+    }
+
+    #[test]
+    fn a_source_smask_scales_premultiplied_alpha() {
+        let base = tiny_skia::Pixmap::from_vec(
+            vec![255, 0, 0, 255, 0, 0, 128, 128],
+            tiny_skia::IntSize::from_wh(2, 1).expect("size"),
+        )
+        .expect("pixmap");
+        let mask = ImageData {
+            lab: false,
+            width: 2,
+            height: 1,
+            bits_per_component: 8,
+            color_space: ImageColorSpace::Gray,
+            filter: ImageFilter::Raw,
+            data: Arc::new(vec![0, 255]),
+            palette: None,
+            mask_ranges: None,
+            decode: None,
+            image_mask: false,
+            smask: None,
+            mask_image: None,
+            matte: None,
+            icc: None,
+            interpolate: false,
+        };
+        let image = ImageData {
+            lab: false,
+            width: 2,
+            height: 1,
+            bits_per_component: 8,
+            color_space: ImageColorSpace::Rgb,
+            filter: ImageFilter::Raw,
+            data: Arc::new(vec![255, 0, 0, 0, 0, 255]),
+            palette: None,
+            mask_ranges: None,
+            decode: None,
+            image_mask: false,
+            smask: Some(Arc::new(mask)),
+            mask_image: None,
+            matte: None,
+            icc: None,
+            interpolate: false,
+        };
+        let masked = apply_source_smask(&base, &image).expect("mask applies");
+        // Mask 0 clears the pixel, mask 255 keeps it (premultiplied).
+        assert_eq!(masked.pixels()[0].alpha(), 0);
+        assert_eq!(masked.pixels()[0].red(), 0);
+        assert_eq!(masked.pixels()[1].alpha(), 128);
+        assert_eq!(masked.pixels()[1].blue(), 128);
     }
 
 }
