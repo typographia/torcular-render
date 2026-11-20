@@ -1179,28 +1179,35 @@ fn draw_op(
                             .post_concat(Transform::from_scale(scale_x, scale_y))
                             .post_concat(Transform::from_translate(centre_x, centre_y));
                     }
-                    // The stretch-based exact path only represents an
-                    // axis-aligned destination, so apply the /SMask here at
-                    // source resolution.  Dropping it paints the base image
-                    // opaque: a Type3 CharProc glyph is a black image plus a
-                    // text-shaped mask, and it came out as a black rectangle.
-                    let masked_source;
-                    let pixmap = match apply_source_smask(pixmap, image) {
-                        Some(masked) => {
-                            masked_source = masked;
-                            masked_source.as_ref()
-                        }
-                        None => pixmap.as_ref(),
-                    };
+                    // A masked image is composited in a layer of its own:
+                    // draw the image, knock the /SMask (or /Mask) into its
+                    // alpha with DestinationIn at the same device resolution,
+                    // then put the layer on the page.  pdf.js does the same
+                    // with destination-in on an offscreen canvas; masking at
+                    // source resolution first resamples the mask and a
+                    // sheared Type3 glyph came out as a dark slab.
+                    if let Some(layer) = masked_layer(canvas, pixmap.as_ref(), image, image_transform) {
+                        canvas.draw_pixmap(
+                            layer.0,
+                            layer.1,
+                            layer.2.as_ref(),
+                            &PixmapPaint {
+                                opacity,
+                                blend_mode: blend_mode(effective_blend),
+                                quality: tiny_skia::FilterQuality::Bilinear,
+                            },
+                            Transform::identity(),
+                            mask,
+                        );
+                        return Ok(());
+                    }
                     canvas.draw_pixmap(
                         0,
                         0,
-                        pixmap,
+                        pixmap.as_ref(),
                         &PixmapPaint {
                             opacity,
                             blend_mode: blend_mode(effective_blend),
-                            // pdfium uses the bilinear transformer for
-                            // arbitrary image matrices.
                             quality: tiny_skia::FilterQuality::Bilinear,
                         },
                         image_transform,
@@ -2930,6 +2937,94 @@ fn decode_image_mask_pixels(image: &ImageData) -> Option<Pixmap> {
         if width.max(height) > cap {
             return downsample_pixmap(&pixmap, cap);
         }
+    }
+    Some(pixmap)
+}
+
+/// Renders a masked image into a device-space layer of its own and knocks
+/// the mask into the alpha with DestinationIn.  Returns the layer and its
+/// top-left corner, or None when the image has no mask or the quad misses
+/// the canvas.  Destination-resolution masking is what pdf.js does with
+/// destination-in on an offscreen canvas.
+fn masked_layer(
+    canvas: &tiny_skia::PixmapMut<'_>,
+    base: tiny_skia::PixmapRef<'_>,
+    image: &ImageData,
+    image_transform: Transform,
+) -> Option<(i32, i32, Pixmap)> {
+    if image.smask.is_none() && image.mask_image.is_none() {
+        return None;
+    }
+    let mask = mask_alpha_pixmap(image)?;
+    // image_transform maps the source pixel grid, so the quad is the pixel
+    // rectangle - not the unit square, which would be one pixel.
+    let width = base.width() as f32;
+    let height = base.height() as f32;
+    let mut corners = [
+        tiny_skia::Point::from_xy(0.0, 0.0),
+        tiny_skia::Point::from_xy(width, 0.0),
+        tiny_skia::Point::from_xy(width, height),
+        tiny_skia::Point::from_xy(0.0, height),
+    ];
+    for corner in &mut corners {
+        image_transform.map_point(corner);
+    }
+    let min_x = corners.iter().map(|p| p.x).fold(f32::INFINITY, f32::min);
+    let max_x = corners.iter().map(|p| p.x).fold(f32::NEG_INFINITY, f32::max);
+    let min_y = corners.iter().map(|p| p.y).fold(f32::INFINITY, f32::min);
+    let max_y = corners.iter().map(|p| p.y).fold(f32::NEG_INFINITY, f32::max);
+    let left = min_x.floor().max(0.0);
+    let top = min_y.floor().max(0.0);
+    let right = max_x.ceil().min(canvas.width() as f32);
+    let bottom = max_y.ceil().min(canvas.height() as f32);
+    if right <= left || bottom <= top {
+        return None;
+    }
+    let width = (right - left) as u32;
+    let height = (bottom - top) as u32;
+    let mut layer = Pixmap::new(width, height)?;
+    let shifted = image_transform.post_concat(Transform::from_translate(-left, -top));
+    layer.draw_pixmap(
+        0,
+        0,
+        base,
+        &PixmapPaint {
+            opacity: 1.0,
+            blend_mode: tiny_skia::BlendMode::SourceOver,
+            quality: tiny_skia::FilterQuality::Bilinear,
+        },
+        shifted,
+        None,
+    );
+    layer.draw_pixmap(
+        0,
+        0,
+        mask.as_ref(),
+        &PixmapPaint {
+            opacity: 1.0,
+            blend_mode: tiny_skia::BlendMode::DestinationIn,
+            quality: tiny_skia::FilterQuality::Bilinear,
+        },
+        shifted,
+        None,
+    );
+    Some((left as i32, top as i32, layer))
+}
+
+/// The image's mask as an alpha-only pixmap: DestinationIn reads the source
+/// alpha, so an /SMask's gray and a /Mask's polarity both ride there.
+fn mask_alpha_pixmap(image: &ImageData) -> Option<Pixmap> {
+    let mut pixmap = if image.smask.is_some() {
+        decode_image_mask_pixels(image)?
+    } else {
+        decode_stencil_pixels(image.mask_image.as_ref()?)?
+    };
+    for pixel in pixmap.data_mut().as_chunks_mut::<4>().0 {
+        let alpha = if image.smask.is_some() { pixel[0] } else { pixel[3] };
+        pixel[0] = 0;
+        pixel[1] = 0;
+        pixel[2] = 0;
+        pixel[3] = alpha;
     }
     Some(pixmap)
 }
@@ -7040,6 +7135,52 @@ mod tests {
         assert_eq!(masked.pixels()[0].red(), 0);
         assert_eq!(masked.pixels()[1].alpha(), 128);
         assert_eq!(masked.pixels()[1].blue(), 128);
+    }
+
+    #[test]
+    fn a_mask_alpha_pixmap_puts_the_gray_in_alpha() {
+        let mask = ImageData {
+            lab: false,
+            width: 2,
+            height: 1,
+            bits_per_component: 8,
+            color_space: ImageColorSpace::Gray,
+            filter: ImageFilter::Raw,
+            data: Arc::new(vec![0, 200]),
+            palette: None,
+            mask_ranges: None,
+            decode: None,
+            image_mask: false,
+            smask: None,
+            mask_image: None,
+            matte: None,
+            icc: None,
+            interpolate: false,
+        };
+        let image = ImageData {
+            lab: false,
+            width: 2,
+            height: 1,
+            bits_per_component: 8,
+            color_space: ImageColorSpace::Rgb,
+            filter: ImageFilter::Raw,
+            data: Arc::new(vec![0, 0, 0, 0, 0, 0]),
+            palette: None,
+            mask_ranges: None,
+            decode: None,
+            image_mask: false,
+            smask: Some(Arc::new(mask)),
+            mask_image: None,
+            matte: None,
+            icc: None,
+            interpolate: false,
+        };
+        let alpha = mask_alpha_pixmap(&image).expect("mask");
+        // DestinationIn reads the alpha, so the gray moves there and the
+        // colour is cleared.
+        assert_eq!(alpha.pixels()[0].alpha(), 0);
+        assert_eq!(alpha.pixels()[1].alpha(), 200);
+        assert_eq!(alpha.pixels()[1].red(), 0);
     }
 
 }
