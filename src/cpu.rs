@@ -536,6 +536,51 @@ fn copy_canvas_region(
     Some(out)
 }
 
+/// Combines a CMYK group's two ink passes into colour.
+///
+/// A pass paints the complement of its inks as colour, so a premultiplied
+/// channel un-premultiplied and complemented is the tint that pass carries.
+/// The four tints are converted with the same CMYK conversion the content
+/// layer uses, then premultiplied again by the coverage, which both passes
+/// agree on because they paint the same shapes at the same alphas.
+fn combine_cmyk(cmy: &Pixmap, k: &Pixmap, out: &mut Pixmap) {
+    for ((pixel, cmy_pixel), k_pixel) in out
+        .data_mut()
+        .as_chunks_mut::<4>()
+        .0
+        .iter_mut()
+        .zip(cmy.data().as_chunks::<4>().0)
+        .zip(k.data().as_chunks::<4>().0)
+    {
+        let alpha = cmy_pixel[3];
+        if alpha == 0 {
+            *pixel = [0, 0, 0, 0];
+            continue;
+        }
+        // The tint the pass painted: un-premultiply, then complement back.
+        let tint = |value: u8| {
+            let straight =
+                (u32::from(value) * 255 + u32::from(alpha) / 2) / u32::from(alpha);
+            255 - straight.min(255) as u8
+        };
+        let rgb = crate::cmyk::to_rgb(
+            tint(cmy_pixel[0]),
+            tint(cmy_pixel[1]),
+            tint(cmy_pixel[2]),
+            tint(k_pixel[0]),
+        );
+        let premultiply = |value: u8| {
+            ((u32::from(value) * u32::from(alpha) + 127) / 255) as u8
+        };
+        *pixel = [
+            premultiply(rgb[0]),
+            premultiply(rgb[1]),
+            premultiply(rgb[2]),
+            alpha,
+        ];
+    }
+}
+
 /// Converts a premultiplied buffer to grey in place, keeping its alpha.
 ///
 /// A transparency group whose /CS is a one-component space blends in
@@ -2151,6 +2196,57 @@ fn draw_op(
             if *gray {
                 gray_premultiplied(&mut content);
             }
+            canvas.draw_pixmap(
+                offset_x,
+                offset_y,
+                content.as_ref(),
+                &PixmapPaint {
+                    opacity: alpha.clamp(0.0, 1.0),
+                    blend_mode: blend_mode(*blend),
+                    ..PixmapPaint::default()
+                },
+                Transform::identity(),
+                mask,
+            );
+        }
+        DrawOp::CmykGroup {
+            alpha,
+            blend,
+            cmy,
+            k,
+        } => {
+            // The two ink passes cover the same geometry (they are the same
+            // content with different colour encodings), so one bbox serves
+            // both.
+            let region = group_device_bounds(cmy, transform, canvas.width(), canvas.height());
+            let (offset_x, offset_y, group_width, group_height, group_transform) = match region {
+                Some((_, _, 0, 0)) => return Ok(()),
+                Some((x, y, width, height)) => (
+                    x,
+                    y,
+                    width,
+                    height,
+                    transform.post_translate(-x as f32, -y as f32),
+                ),
+                None => (0, 0, canvas.width(), canvas.height(), transform),
+            };
+            let allocate = |what: &str| {
+                Pixmap::new(group_width, group_height).ok_or_else(|| RenderError {
+                    message: format!("cannot allocate a {what}"),
+                })
+            };
+            let mut cmy_pixmap = allocate("CMYK group pass")?;
+            {
+                let mut target = cmy_pixmap.as_mut();
+                draw_ops_sub_canvas(&mut target, cmy, group_transform, viewport, None, None)?;
+            }
+            let mut k_pixmap = allocate("CMYK group pass")?;
+            {
+                let mut target = k_pixmap.as_mut();
+                draw_ops_sub_canvas(&mut target, k, group_transform, viewport, None, None)?;
+            }
+            let mut content = allocate("CMYK group")?;
+            combine_cmyk(&cmy_pixmap, &k_pixmap, &mut content);
             canvas.draw_pixmap(
                 offset_x,
                 offset_y,
@@ -4260,7 +4356,7 @@ fn coverage_op(op: &DrawOp) -> DrawOp {
             }
             *blend = crate::BlendMode::Normal;
         }
-        DrawOp::Group { alpha, blend, .. } => {
+        DrawOp::Group { alpha, blend, .. } | DrawOp::CmykGroup { alpha, blend, .. } => {
             if *alpha > 0.0 {
                 *alpha = 1.0;
             }
@@ -6876,6 +6972,29 @@ mod tests {
             page_rect([1.0, 0.0, 0.0, 0.5], crate::BlendMode::Normal),
         ]);
         assert!((55..=72).contains(&per_object[1]), "{per_object:?}");
+    }
+
+    #[test]
+    fn a_cmyk_group_combines_its_ink_passes_in_cmyk() {
+        // Two marks in an isolated /CS /DeviceCMYK group: magenta
+        // (0,1,0,0) then black (0,0,0,1) with /Difference.  ISO 32000-1
+        // 11.3.4 complements the components before the blend:
+        // |(1,0,1) - (1,1,1)| = (0,1,0), complemented back to (1,0,1) for
+        // C, M and Y, and |1 - 0| = 1 for K complemented back to 0.
+        let tinted = render_centre(vec![DrawOp::CmykGroup {
+            alpha: 1.0,
+            blend: crate::BlendMode::Normal,
+            cmy: vec![
+                page_rect([1.0, 0.0, 1.0, 1.0], crate::BlendMode::Normal),
+                page_rect([1.0, 1.0, 1.0, 1.0], crate::BlendMode::Difference),
+            ],
+            k: vec![
+                page_rect([1.0, 1.0, 1.0, 1.0], crate::BlendMode::Normal),
+                page_rect([0.0, 0.0, 0.0, 1.0], crate::BlendMode::Difference),
+            ],
+        }]);
+        let [r, g, b] = crate::cmyk::to_rgb(255, 0, 255, 0);
+        assert_eq!(tinted[..3], [r, g, b], "{tinted:?}");
     }
 
     #[test]

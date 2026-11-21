@@ -389,6 +389,23 @@ pub enum DrawOp {
         gray: bool,
         ops: Vec<DrawOp>,
     },
+    /// A transparency group whose /CS is DeviceCMYK, blended in CMYK
+    /// (ISO 32000-1 11.4.7; 11.3.4 for the complemented blend, 11.3.5.3 for
+    /// the nonseparable modes).  The interpreter records the group twice:
+    /// once painting the complement of C, M and Y as R, G and B, once
+    /// painting the complement of K as grey, so that the ordinary RGB blend
+    /// functions compute the subtractive blend.  The renderer combines the
+    /// two passes into CMYK tints, converts them to RGB and composites the
+    /// result with `alpha` and `blend`.
+    CmykGroup {
+        /// Constant alpha applied once to the combined buffer.
+        alpha: f32,
+        blend: BlendMode,
+        /// Complemented C, M and Y painted as R, G and B.
+        cmy: Vec<DrawOp>,
+        /// Complemented K painted as grey.
+        k: Vec<DrawOp>,
+    },
     /// A soft-masked group.  `mask` is a display list rendered to a mask.
     SoftMask {
         mask: Arc<DisplayList>,
@@ -450,7 +467,7 @@ impl DrawOp {
             | Self::StencilMask { bbox, .. }
             | Self::Clip { bbox, .. } => *bbox,
             Self::GlyphRun { bbox, .. } | Self::Glyph { bbox, .. } => *bbox,
-            Self::Group { .. } | Self::SoftMask { .. } => Rect::ZERO,
+            Self::Group { .. } | Self::CmykGroup { .. } | Self::SoftMask { .. } => Rect::ZERO,
         }
     }
 }
@@ -521,6 +538,10 @@ impl DisplayList {
                 }
                 DrawOp::Group { ops, .. } => {
                     bytes += Self::ops_estimated_bytes(ops, ops.capacity(), seen);
+                }
+                DrawOp::CmykGroup { cmy, k, .. } => {
+                    bytes += Self::ops_estimated_bytes(cmy, cmy.capacity(), seen);
+                    bytes += Self::ops_estimated_bytes(k, k.capacity(), seen);
                 }
                 DrawOp::SoftMask {
                     mask,
