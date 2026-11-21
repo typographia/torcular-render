@@ -1110,6 +1110,13 @@ fn draw_op(
             alpha,
             blend,
         } => {
+            // pdfium's image renderer sets a Darken hint for DeviceCMYK
+            // images on its direct path (cpdf_imagerenderer.cpp:177-184), but
+            // the AGG device paints them with the image's own blend: a white
+            // CMYK image over a blue page comes out white in pdfium, pdf.js
+            // and MuPDF.  Emulating the hint darkened every CMYK image that
+            // had content beneath it, and cost the 125944523 cover band
+            // 0.0013 MAE against pdfium.
             if let Some(base) = decode_image_cached(image) {
                 let tinted = tint.as_ref().map(|tint| {
                     let mut pixmap = (*base).clone();
@@ -1126,23 +1133,6 @@ fn draw_op(
                     pixmap
                 });
                 let pixmap: &Pixmap = tinted.as_ref().unwrap_or_else(|| base.as_ref());
-                // pdfium forces the Darken blend for DeviceCMYK images so K
-                // coverage darkens (cpdf_imagerenderer.cpp:177-184).  The
-                // override only applies on the direct path: an image with
-                // its own /SMask is drawn through DrawMaskedImage before the
-                // colour-space probe, and a non-unit alpha or non-Normal
-                // blend is composited through a transparency group where the
-                // image itself is painted Normal.
-                let effective_blend = if image.color_space == ImageColorSpace::Cmyk
-                    && image.smask.is_none()
-                    && tint.is_none()
-                    && alpha.clamp(0.0, 1.0) >= 0.999
-                    && *blend == crate::BlendMode::Normal
-                {
-                    crate::BlendMode::Darken
-                } else {
-                    *blend
-                };
                 let opacity = if tint.is_some() {
                     1.0
                 } else {
@@ -1227,7 +1217,7 @@ fn draw_op(
                             layer.2.as_ref(),
                             &PixmapPaint {
                                 opacity,
-                                blend_mode: blend_mode(effective_blend),
+                                blend_mode: blend_mode(*blend),
                                 quality: tiny_skia::FilterQuality::Bilinear,
                             },
                             Transform::identity(),
@@ -1241,7 +1231,7 @@ fn draw_op(
                         pixmap.as_ref(),
                         &PixmapPaint {
                             opacity,
-                            blend_mode: blend_mode(effective_blend),
+                            blend_mode: blend_mode(*blend),
                             quality: tiny_skia::FilterQuality::Bilinear,
                         },
                         image_transform,
@@ -1360,7 +1350,7 @@ fn draw_op(
                     pixmap,
                     &PixmapPaint {
                         opacity,
-                        blend_mode: blend_mode(effective_blend),
+                        blend_mode: blend_mode(*blend),
                         quality: if interpolate {
                             tiny_skia::FilterQuality::Bilinear
                         } else {
@@ -5653,7 +5643,7 @@ mod tests {
     }
 
     #[test]
-    fn cmyk_images_composite_with_darken() {
+    fn a_cmyk_image_paints_with_its_own_blend() {
         let image = |color_space: ImageColorSpace, data: Vec<u8>| ImageData { lab: false,
             width: 1,
             height: 1,
@@ -5680,16 +5670,19 @@ mod tests {
             blend: crate::BlendMode::Normal,
         };
         let blue = page_rect([0.0, 0.0, 1.0, 1.0], crate::BlendMode::Normal);
-        // A white DeviceCMYK image over blue composites with Darken, so the
-        // destination blue survives (pdfium cpdf_imagerenderer.cpp:177-184).
+        // A white DeviceCMYK image over blue covers the blue.  pdfium's image
+        // renderer asks for Darken on the CMYK direct path
+        // (cpdf_imagerenderer.cpp:177-184), but its device paints the image
+        // with the graphics-state blend; the hint is not observable in
+        // pdfium, pdf.js or MuPDF output, and emulating it darkened every
+        // CMYK image over content (125944523.pdf 0.0006 -> 0.0020).
         let cmyk = render_centre(vec![
             blue.clone(),
             image_op(image(ImageColorSpace::Cmyk, vec![0, 0, 0, 0])),
         ]);
-        assert_eq!(cmyk, [0, 0, 255, 255]);
-        // The same white RGB image composites Normal and covers the blue.
+        assert_eq!(cmyk, [255, 255, 255, 255]);
         let rgb = render_centre(vec![
-            blue,
+            blue.clone(),
             image_op(image(ImageColorSpace::Rgb, vec![255, 255, 255])),
         ]);
         assert_eq!(rgb, [255, 255, 255, 255]);
