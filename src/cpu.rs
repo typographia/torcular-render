@@ -6975,6 +6975,34 @@ mod tests {
     }
 
     #[test]
+    fn a_gray_group_uses_pdfjs_rec709_luma() {
+        // The weights are the ones the CSS grayscale filter uses, applied to
+        // the encoded values: red 54, green 182, blue 18.  pdf.js converts a
+        // /CS /DeviceGray group exactly like this; MuPDF works in linear light
+        // instead (129 / 220 / 69), and pdfium has no group-space rule at all.
+        for (fill, expected) in [
+            ([1.0, 0.0, 0.0, 1.0], 54.0),
+            ([0.0, 1.0, 0.0, 1.0], 182.0),
+            ([0.0, 0.0, 1.0, 1.0], 18.0),
+        ] {
+            let grey = render_centre(vec![DrawOp::Group {
+                alpha: 1.0,
+                blend: crate::BlendMode::Normal,
+                isolated: true,
+                knockout: false,
+                gray: true,
+                ops: vec![page_rect(fill, crate::BlendMode::Normal)],
+            }]);
+            assert!(
+                grey[..3]
+                    .iter()
+                    .all(|channel| (f32::from(*channel) - expected).abs() <= 1.0),
+                "{fill:?}: {grey:?}"
+            );
+        }
+    }
+
+    #[test]
     fn a_cmyk_group_combines_its_ink_passes_in_cmyk() {
         // Two marks in an isolated /CS /DeviceCMYK group: magenta
         // (0,1,0,0) then black (0,0,0,1) with /Difference.  ISO 32000-1
