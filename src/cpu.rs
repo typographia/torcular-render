@@ -218,12 +218,39 @@ pub fn render(list: &DisplayList, viewport: &Viewport) -> Result<Pixmap, RenderE
     let mut pixmap = Pixmap::new(width, height).ok_or_else(|| RenderError {
         message: format!("cannot allocate a {width}x{height} pixmap"),
     })?;
-    pixmap.fill(Color::WHITE);
 
+    // The page is itself an isolated group over the paper (ISO 32000-1
+    // 11.4.7), so its backdrop is transparent until a mark paints it.  That
+    // is what a non-isolated group inside the page blends with: a /BM that
+    // reaches bare paper is applied against transparency, not against white
+    // (pdfium leaves the page group's backdrop unpainted until flattening;
+    // pdf.js starts from a transparent canvas, canvas.js beginDrawing).
     let transform = viewport.transform();
     let mut canvas = pixmap.as_mut();
     draw_ops(&mut canvas, &list.ops, transform, viewport, None)?;
-    Ok(pixmap)
+    flatten_over_white(pixmap)
+}
+
+/// Composites a transparent page raster onto white paper.
+///
+/// Every group composite inside the page has already been resolved against
+/// the page's real backdrop, so this is a plain source-over of the whole
+/// page: the paper is only materialised at the end.
+fn flatten_over_white(pixmap: Pixmap) -> Result<Pixmap, RenderError> {
+    let (width, height) = (pixmap.width(), pixmap.height());
+    let mut flat = Pixmap::new(width, height).ok_or_else(|| RenderError {
+        message: format!("cannot allocate a {width}x{height} page"),
+    })?;
+    flat.fill(Color::WHITE);
+    flat.as_mut().draw_pixmap(
+        0,
+        0,
+        pixmap.as_ref(),
+        &PixmapPaint::default(),
+        Transform::identity(),
+        None,
+    );
+    Ok(flat)
 }
 
 /// Rasterises one device-space tile of a page.
@@ -255,7 +282,6 @@ pub fn render_tile(
     let mut padded = Pixmap::new(padded_width, padded_height).ok_or_else(|| RenderError {
         message: format!("cannot allocate a {width}x{height} tile"),
     })?;
-    padded.fill(Color::WHITE);
 
     let full = viewport.transform();
     let transform = Transform::from_row(
@@ -282,7 +308,7 @@ pub fn render_tile(
     )?;
 
     if BLEED == 0 {
-        return Ok(padded);
+        return flatten_over_white(padded);
     }
     let mut tile = Pixmap::new(width.max(1), height.max(1)).ok_or_else(|| RenderError {
         message: format!("cannot allocate a {width}x{height} tile"),
@@ -293,7 +319,7 @@ pub fn render_tile(
         let len = width.max(1) as usize * 4;
         tile.data_mut()[dst..dst + len].copy_from_slice(&padded.data()[src..src + len]);
     }
-    Ok(tile)
+    flatten_over_white(tile)
 }
 
 pub fn write_png(pixmap: &Pixmap, path: &Path) -> Result<(), RenderError> {
@@ -2024,16 +2050,12 @@ fn draw_op(
                     message: format!("cannot allocate a {what}"),
                 })
             };
-            // A non-isolated group composites against the page (its initial
-            // backdrop is the current canvas), while an isolated group starts
-            // from an empty buffer (pdfium cpdf_renderstatus.cpp:724-741;
-            // pdf.js canvas.js:3487-3493).  When the group is opaque and
-            // normal, starting from a copy of the backdrop lets inner blend
-            // modes interact with the real page (pdf.js replaceBackdrop,
-            // canvas.js:3519-3535).
-            let opaque_normal =
-                alpha.clamp(0.0, 1.0) >= 0.999 && *blend == crate::BlendMode::Normal;
-            let needs_backdrop = !*isolated && (*knockout || opaque_normal);
+            // A group's buffer starts empty; the blend mode in force at `Do`
+            // is applied once, when the buffer is composited (pdfium
+            // cpdf_renderstatus.cpp:786-804; pdf.js endGroup).  Only knockout
+            // needs the initial backdrop: each of its elements composites
+            // against it rather than against the running group result.
+            let needs_backdrop = !*isolated && *knockout;
             let backdrop = if needs_backdrop {
                 if offset_x == 0
                     && offset_y == 0
@@ -2055,15 +2077,7 @@ fn draw_op(
             } else {
                 None
             };
-            let mut content = if !*isolated && opaque_normal {
-                backdrop
-                    .as_ref()
-                    .expect("a non-isolated opaque group copies the backdrop")
-                    .as_ref()
-                    .to_owned()
-            } else {
-                allocate("transparency group")?
-            };
+            let mut content = allocate("transparency group")?;
             if *knockout && !*isolated {
                 // Knockout: each element is composited against the group's
                 // initial backdrop, then merged into the group with its own
@@ -6846,37 +6860,61 @@ mod tests {
     }
 
     #[test]
-    fn non_isolated_group_copies_the_backdrop() {
+    fn a_group_composites_the_blend_in_force_at_do() {
         let red = page_rect([1.0, 0.0, 0.0, 1.0], crate::BlendMode::Normal);
-        let multiply_blue = page_rect([0.0, 0.0, 1.0, 1.0], crate::BlendMode::Multiply);
-        let isolated = render_centre(vec![
+        let blue = page_rect([0.0, 0.0, 1.0, 1.0], crate::BlendMode::Normal);
+        // The group's /BM belongs to the group object, in force where it is
+        // invoked (pdfium SetGraphicStates copies it onto the form object,
+        // cpdf_streamcontentparser.cpp:628, and CompositeDIBitmap reads it at
+        // cpdf_renderstatus.cpp:680,804), so it applies at the composite
+        // whether or not the group is isolated.
+        for isolated in [true, false] {
+            let blended = render_centre(vec![
+                red.clone(),
+                DrawOp::Group {
+                    alpha: 1.0,
+                    blend: crate::BlendMode::Multiply,
+                    isolated,
+                    knockout: false,
+                    ops: vec![blue.clone()],
+                },
+            ]);
+            // Multiply(red, blue) is black.
+            assert!(
+                blended[..3].iter().all(|channel| *channel < 16),
+                "isolated={isolated}: {blended:?}"
+            );
+        }
+
+        // The content never inherits that blend: an inner /BM blends against
+        // the group buffer, which starts empty, so it keeps its own colour.
+        // pdfium wires the backdrop bitmap into the group device only for
+        // knockout (cfx_agg_devicedriver.cpp:1513) and pdf.js documents
+        // non-isolated non-knockout groups as unsupported (canvas.js:
+        // 3440-3442); all three references paint the source colour here.
+        let inner = render_centre(vec![
             red.clone(),
             DrawOp::Group {
                 alpha: 1.0,
                 blend: crate::BlendMode::Normal,
-                isolated: true,
+                isolated: false,
                 knockout: false,
-                ops: vec![multiply_blue.clone()],
+                ops: vec![page_rect([0.0, 0.0, 1.0, 1.0], crate::BlendMode::Multiply)],
             },
         ]);
-        // Multiply against an empty backdrop keeps the source colour.
-        assert!(isolated[2] > 240 && isolated[0] < 16, "{isolated:?}");
+        assert!(inner[2] > 240 && inner[0] < 16, "{inner:?}");
 
-        let non_isolated = render_centre(vec![
+        let plain = render_centre(vec![
             red,
             DrawOp::Group {
                 alpha: 1.0,
                 blend: crate::BlendMode::Normal,
                 isolated: false,
                 knockout: false,
-                ops: vec![multiply_blue],
+                ops: vec![blue],
             },
         ]);
-        // Multiply against the copied red backdrop darkens to black.
-        assert!(
-            non_isolated[..3].iter().all(|channel| *channel < 16),
-            "{non_isolated:?}"
-        );
+        assert!(plain[2] > 240 && plain[0] < 16, "{plain:?}");
     }
 
     #[test]
@@ -6936,13 +6974,18 @@ mod tests {
     fn knockout_group_composites_children_against_the_initial_backdrop() {
         let first = page_rect([1.0, 0.0, 0.0, 0.5], crate::BlendMode::Normal);
         let second = page_rect([0.0, 0.0, 1.0, 0.5], crate::BlendMode::Normal);
-        let knockout = render_centre(vec![DrawOp::Group {
-            alpha: 1.0,
-            blend: crate::BlendMode::Normal,
-            isolated: false,
-            knockout: true,
-            ops: vec![first.clone(), second.clone()],
-        }]);
+        // The paper counts as painted only here, where a mark covers it:
+        // the page raster starts transparent (ISO 32000-1 11.4.7).
+        let knockout = render_centre(vec![
+            page_rect([1.0, 1.0, 1.0, 1.0], crate::BlendMode::Normal),
+            DrawOp::Group {
+                alpha: 1.0,
+                blend: crate::BlendMode::Normal,
+                isolated: false,
+                knockout: true,
+                ops: vec![first.clone(), second.clone()],
+            },
+        ]);
         // The blue mark composites against the white backdrop, not against
         // the red mark underneath it.
         assert!(
