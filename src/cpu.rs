@@ -536,6 +536,26 @@ fn copy_canvas_region(
     Some(out)
 }
 
+/// Converts a premultiplied buffer to grey in place, keeping its alpha.
+///
+/// A transparency group whose /CS is a one-component space blends in
+/// DeviceGray (ISO 32000-1 11.4.7), so its contents reach the page without
+/// colour.  The weights are Rec.709 luma, the ones the CSS grayscale filter
+/// uses, which is what pdf.js applies to a finished group canvas
+/// (canvas.js:3816-3845).  Luma is linear in the premultiplied channels, so
+/// no un-premultiplication is needed.
+fn gray_premultiplied(pixmap: &mut Pixmap) {
+    for pixel in pixmap.data_mut().as_chunks_mut::<4>().0 {
+        let gray = (0.2126 * f32::from(pixel[0])
+            + 0.7152 * f32::from(pixel[1])
+            + 0.0722 * f32::from(pixel[2])
+            + 0.5) as u8;
+        pixel[0] = gray;
+        pixel[1] = gray;
+        pixel[2] = gray;
+    }
+}
+
 /// Device position of one tile of a tiling pattern.
 ///
 /// Every cell is placed at its own pattern-space origin `(col * XStep,
@@ -2016,6 +2036,7 @@ fn draw_op(
             blend,
             isolated,
             knockout,
+            gray,
             ops,
         } => {
             // A group's buffer only needs to cover the group's ink.  PGF
@@ -2126,6 +2147,9 @@ fn draw_op(
                     None,
                     None,
                 )?;
+            }
+            if *gray {
+                gray_premultiplied(&mut content);
             }
             canvas.draw_pixmap(
                 offset_x,
@@ -5589,6 +5613,7 @@ mod tests {
                     rect_aa: false,
                     blend: crate::BlendMode::Normal,
                 }],
+                gray: false,
             }],
         };
         let viewport = Viewport {
@@ -6837,6 +6862,7 @@ mod tests {
             isolated: true,
             knockout: false,
             ops: vec![page_rect(red, crate::BlendMode::Normal); 2],
+            gray: false,
         }]);
         // The buffer fades once: 50% red over white.
         assert!(
@@ -6850,6 +6876,27 @@ mod tests {
             page_rect([1.0, 0.0, 0.0, 0.5], crate::BlendMode::Normal),
         ]);
         assert!((55..=72).contains(&per_object[1]), "{per_object:?}");
+    }
+
+    #[test]
+    fn a_gray_group_paints_its_result_in_grey() {
+        let page = page_rect([1.0, 0.0, 0.0, 1.0], crate::BlendMode::Normal);
+        let blue = page_rect([0.0, 0.0, 1.0, 1.0], crate::BlendMode::Normal);
+        let group = |gray: bool| DrawOp::Group {
+            alpha: 1.0,
+            blend: crate::BlendMode::Normal,
+            isolated: true,
+            knockout: false,
+            gray,
+            ops: vec![blue.clone()],
+        };
+        // A /CS /DeviceGray group blends in grey, so its blue mark reaches
+        // the page as Rec.709 luma of blue over red: 0.0722 * 255 = 18.
+        let gray = render_centre(vec![page.clone(), group(true)]);
+        assert!(gray[..3].iter().all(|channel| (17..=19).contains(channel)), "{gray:?}");
+        // The same group without /CS keeps its colour.
+        let colour = render_centre(vec![page, group(false)]);
+        assert!(colour[2] > 240 && colour[0] < 16, "{colour:?}");
     }
 
     #[test]
@@ -6870,6 +6917,7 @@ mod tests {
                     isolated,
                     knockout: false,
                     ops: vec![blue.clone()],
+                    gray: false,
                 },
             ]);
             // Multiply(red, blue) is black.
@@ -6893,6 +6941,7 @@ mod tests {
                 isolated: false,
                 knockout: false,
                 ops: vec![page_rect([0.0, 0.0, 1.0, 1.0], crate::BlendMode::Multiply)],
+                gray: false,
             },
         ]);
         assert!(inner[2] > 240 && inner[0] < 16, "{inner:?}");
@@ -6905,6 +6954,7 @@ mod tests {
                 isolated: false,
                 knockout: false,
                 ops: vec![blue],
+                gray: false,
             },
         ]);
         assert!(plain[2] > 240 && plain[0] < 16, "{plain:?}");
@@ -6939,6 +6989,7 @@ mod tests {
                     isolated: false,
                     knockout: true,
                     ops: vec![small_rect([0.0, 0.0, 1.0, 0.5])],
+                    gray: false,
                 },
             ],
         };
@@ -6977,6 +7028,7 @@ mod tests {
                 isolated: false,
                 knockout: true,
                 ops: vec![first.clone(), second.clone()],
+                gray: false,
             },
         ]);
         // The blue mark composites against the white backdrop, not against

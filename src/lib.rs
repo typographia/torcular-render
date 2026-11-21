@@ -383,6 +383,10 @@ pub enum DrawOp {
         /// `/Group /K`: each child composites against the group's initial
         /// backdrop rather than the running group result.
         knockout: bool,
+        /// `/Group /CS` names a one-component space and the group is
+        /// isolated: its buffer is converted to grey before compositing
+        /// (ISO 32000-1 11.4.7).  Non-isolated groups ignore /CS.
+        gray: bool,
         ops: Vec<DrawOp>,
     },
     /// A soft-masked group.  `mask` is a display list rendered to a mask.
