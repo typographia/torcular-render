@@ -200,9 +200,10 @@ pub struct ShadingData {
     pub cmyk_stops: Option<Arc<Vec<[f32; 4]>>>,
     /// `/Background` before conversion to RGB.
     pub cmyk_background: Option<[f32; 4]>,
-    /// A type 1 function shading's CMYK components, four bytes per pixel in
-    /// the same row order as `ShadingKind::Sampled::pixels`.  Mesh shadings
-    /// leave this empty (their samples are already composited RGBA).
+    /// A type 1 or mesh shading's CMYK components, four bytes per pixel in
+    /// the same row order as `ShadingKind::Sampled::pixels`.  A mesh fills
+    /// this in the same rasterisation pass as the RGBA texture, so both
+    /// buffers follow identical subdivision and coverage.
     pub cmyk_pixels: Option<Arc<Vec<u8>>>,
 }
 
