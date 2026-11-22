@@ -2954,6 +2954,15 @@ fn decode_image_for_pass(image: &ImageData, ink: Option<InkPass>) -> Option<Pixm
 /// /SMask, /Matte, ICC profile, palette or other filter is rejected by the
 /// interpreter, so the group falls back whole rather than mixing spaces.
 fn decode_image_cmyk_ink(image: &ImageData, pass: InkPass) -> Option<Pixmap> {
+    let matte = image.matte.as_deref().filter(|matte| matte.len() >= 4);
+    let mask = if matte.is_some() {
+        decode_image_mask_pixels(image)
+    } else {
+        None
+    };
+    if matte.is_some() && mask.is_none() {
+        return None;
+    }
     let mut rgba = Vec::new();
     let (width, height) = match image.filter {
         ImageFilter::Raw => {
@@ -2964,17 +2973,14 @@ fn decode_image_cmyk_ink(image: &ImageData, pass: InkPass) -> Option<Pixmap> {
                 return None;
             }
             rgba.reserve(expected);
-            for sample in image.data[..expected].chunks_exact(4) {
-                let mut components = [0u8; 4];
-                for (index, channel) in components.iter_mut().enumerate() {
-                    *channel = (decoded_fraction(
-                        image,
-                        index,
-                        u32::from(sample[index]),
-                        255,
-                    ) * 255.0)
-                        .round()
-                        .clamp(0.0, 255.0) as u8;
+            for (index, sample) in image.data[..expected].chunks_exact(4).enumerate() {
+                let mut components = [0.0f32; 4];
+                for (channel, value) in components.iter_mut().enumerate() {
+                    *value = decoded_fraction(image, channel, u32::from(sample[channel]), 255);
+                }
+                if let Some(matte) = matte {
+                    let alpha = mask_alpha(mask.as_ref(), index % width, index / width, width, height);
+                    components = unmatt(components, alpha, matte);
                 }
                 push_ink_pixel(&mut rgba, pass, components);
             }
@@ -2993,9 +2999,11 @@ fn decode_image_cmyk_ink(image: &ImageData, pass: InkPass) -> Option<Pixmap> {
                 return None;
             }
             let adobe = jpeg_has_adobe_marker(image.data.as_slice());
+            let width = width as usize;
+            let height = height as usize;
             rgba.reserve(pixels.len());
-            for pixel in pixels.chunks_exact(4) {
-                let components = if adobe {
+            for (index, pixel) in pixels.chunks_exact(4).enumerate() {
+                let raw = if adobe {
                     [
                         255 - pixel[0],
                         255 - pixel[1],
@@ -3005,9 +3013,19 @@ fn decode_image_cmyk_ink(image: &ImageData, pass: InkPass) -> Option<Pixmap> {
                 } else {
                     [pixel[0], pixel[1], pixel[2], pixel[3]]
                 };
+                let mut components = [
+                    f32::from(raw[0]) / 255.0,
+                    f32::from(raw[1]) / 255.0,
+                    f32::from(raw[2]) / 255.0,
+                    f32::from(raw[3]) / 255.0,
+                ];
+                if let Some(matte) = matte {
+                    let alpha = mask_alpha(mask.as_ref(), index % width, index / width, width, height);
+                    components = unmatt(components, alpha, matte);
+                }
                 push_ink_pixel(&mut rgba, pass, components);
             }
-            (width as usize, height as usize)
+            (width, height)
         }
         _ => return None,
     };
@@ -3021,15 +3039,48 @@ fn decode_image_cmyk_ink(image: &ImageData, pass: InkPass) -> Option<Pixmap> {
     Some(pixmap)
 }
 
-fn push_ink_pixel(rgba: &mut Vec<u8>, pass: InkPass, [c, m, y, k]: [u8; 4]) {
+fn mask_alpha(mask: Option<&Pixmap>, x: usize, y: usize, width: usize, height: usize) -> f32 {
+    let Some(mask) = mask else {
+        return 1.0;
+    };
+    let mask_width = mask.width().max(1) as usize;
+    let mask_height = mask.height().max(1) as usize;
+    let sx = (x * mask_width / width.max(1)).min(mask_width - 1);
+    let sy = (y * mask_height / height.max(1)).min(mask_height - 1);
+    let offset = (sy * mask_width + sx) * 4;
+    f32::from(mask.data()[offset]) / 255.0
+}
+
+fn unmatt(components: [f32; 4], alpha: f32, matte: &[f32]) -> [f32; 4] {
+    if alpha <= 0.0 {
+        return [0.0; 4];
+    }
+    let mut out = [0.0f32; 4];
+    for (index, value) in out.iter_mut().enumerate() {
+        *value = ((components[index] - (1.0 - alpha) * matte[index]) / alpha).clamp(0.0, 1.0);
+    }
+    out
+}
+
+fn push_ink_pixel(rgba: &mut Vec<u8>, pass: InkPass, components: [f32; 4]) {
+    let component = |index: usize| components[index].clamp(0.0, 1.0);
     let color = match pass {
-        InkPass::Cmy => [255 - c, 255 - m, 255 - y],
+        InkPass::Cmy => [
+            (1.0 - component(0)) * 255.0,
+            (1.0 - component(1)) * 255.0,
+            (1.0 - component(2)) * 255.0,
+        ],
         InkPass::K => {
-            let value = 255 - k;
+            let value = (1.0 - component(3)) * 255.0;
             [value, value, value]
         }
     };
-    rgba.extend_from_slice(&[color[0], color[1], color[2], 255]);
+    rgba.extend_from_slice(&[
+        color[0].round() as u8,
+        color[1].round() as u8,
+        color[2].round() as u8,
+        255,
+    ]);
 }
 
 fn decode_image_cached(image: &ImageData, ink: Option<InkPass>) -> Option<Arc<Pixmap>> {
@@ -7633,4 +7684,18 @@ mod tests {
         assert!((38..=41).contains(&(max_y - min_y)), "{min_x}..{max_x} x {min_y}..{max_y}");
     }
 
+}
+
+#[cfg(test)]
+mod matte_tests {
+    use super::unmatt;
+
+    #[test]
+    fn matte_unpremultiplies_before_the_ink_pass() {
+        let alpha = 128.0 / 255.0;
+        let components = [0.0, alpha, 0.0, 0.0];
+        let out = unmatt(components, alpha, &[0.0; 4]);
+        assert!((out[1] - 1.0).abs() < 1e-4, "{out:?}");
+        assert!(unmatt(components, 0.0, &[0.0; 4]).iter().all(|v| *v == 0.0));
+    }
 }
