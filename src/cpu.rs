@@ -3027,6 +3027,35 @@ fn decode_image_cmyk_ink(image: &ImageData, pass: InkPass) -> Option<Pixmap> {
             }
             (width, height)
         }
+        ImageFilter::Jpx => {
+            let settings = hayro_jpeg2000::DecodeSettings::default();
+            let jpx = hayro_jpeg2000::Image::new(image.data.as_slice(), &settings).ok()?;
+            if jpx.has_alpha() || jpx.color_space().num_channels() != 4 {
+                return None;
+            }
+            let width = jpx.width() as usize;
+            let height = jpx.height() as usize;
+            let mut context = hayro_jpeg2000::DecoderContext::default();
+            let decoded = jpx.decode(&mut context).ok()?;
+            let samples = decoded.data_u8();
+            if width == 0 || height == 0 || samples.len() < width * height * 4 {
+                return None;
+            }
+            for (index, pixel) in samples.chunks_exact(4).enumerate() {
+                let mut components = [
+                    f32::from(pixel[0]) / 255.0,
+                    f32::from(pixel[1]) / 255.0,
+                    f32::from(pixel[2]) / 255.0,
+                    f32::from(pixel[3]) / 255.0,
+                ];
+                if let Some(matte) = matte {
+                    let alpha = mask_alpha(mask.as_ref(), index % width, index / width, width, height);
+                    components = unmatt(components, alpha, matte);
+                }
+                push_ink_pixel(&mut rgba, pass, components);
+            }
+            (width, height)
+        }
         _ => return None,
     };
     let size = IntSize::from_wh(width as u32, height as u32)?;
@@ -7697,5 +7726,41 @@ mod matte_tests {
         let out = unmatt(components, alpha, &[0.0; 4]);
         assert!((out[1] - 1.0).abs() < 1e-4, "{out:?}");
         assert!(unmatt(components, 0.0, &[0.0; 4]).iter().all(|v| *v == 0.0));
+    }
+}
+
+#[cfg(test)]
+mod jpx_cmyk_tests {
+    use super::{decode_image_cmyk_ink, InkPass};
+    use crate::{ImageColorSpace, ImageData, ImageFilter};
+    use std::sync::Arc;
+
+    #[test]
+    fn a_cmyk_jpx_image_is_complemented_per_pass() {
+        let image = ImageData {
+            lab: false,
+            width: 1,
+            height: 1,
+            bits_per_component: 8,
+            color_space: ImageColorSpace::Cmyk,
+            filter: ImageFilter::Jpx,
+            data: Arc::new(
+                include_bytes!("../../torcular-content/tests/fixtures/cmyk_magenta.jp2")
+                    .to_vec(),
+            ),
+            palette: None,
+            mask_ranges: None,
+            decode: None,
+            image_mask: false,
+            smask: None,
+            mask_image: None,
+            matte: None,
+            icc: None,
+            interpolate: false,
+        };
+        let cmy = decode_image_cmyk_ink(&image, InkPass::Cmy).expect("cmy pass");
+        assert_eq!(&cmy.data()[..4], &[255, 0, 255, 255]);
+        let k = decode_image_cmyk_ink(&image, InkPass::K).expect("k pass");
+        assert_eq!(&k.data()[..4], &[255, 255, 255, 255]);
     }
 }
