@@ -10,6 +10,7 @@ use torcular_layout::{Point, Rect};
 
 pub mod cmyk;
 pub mod cpu;
+pub mod cmyk_icc;
 pub mod icc;
 
 pub use cpu::{
