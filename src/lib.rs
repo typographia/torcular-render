@@ -444,8 +444,9 @@ pub enum DrawOp {
     /// once painting the complement of C, M and Y as R, G and B, once
     /// painting the complement of K as grey, so that the ordinary RGB blend
     /// functions compute the subtractive blend.  The renderer combines the
-    /// two passes into CMYK tints, converts them to RGB and composites the
-    /// result with `alpha` and `blend`.
+    /// two passes into CMYK tints, converts them to RGB (through the group's
+    /// `/ICCBased` profile when it has one) and composites the result with
+    /// `alpha` and `blend`.
     CmykGroup {
         /// Constant alpha applied once to the combined buffer.
         alpha: f32,
@@ -454,6 +455,9 @@ pub enum DrawOp {
         cmy: Vec<DrawOp>,
         /// Complemented K painted as grey.
         k: Vec<DrawOp>,
+        /// The `/ICCBased` profile behind a CMYK group /CS, if any.  The
+        /// combined tints convert through it instead of the device table.
+        icc: Option<Arc<IccProfile>>,
     },
     /// A soft-masked group.  `mask` is a display list rendered to a mask.
     SoftMask {

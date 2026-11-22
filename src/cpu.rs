@@ -541,10 +541,11 @@ fn copy_canvas_region(
 ///
 /// A pass paints the complement of its inks as colour, so a premultiplied
 /// channel un-premultiplied and complemented is the tint that pass carries.
-/// The four tints are converted with the same CMYK conversion the content
-/// layer uses, then premultiplied again by the coverage, which both passes
-/// agree on because they paint the same shapes at the same alphas.
-fn combine_cmyk(cmy: &Pixmap, k: &Pixmap, out: &mut Pixmap) {
+/// The four tints are converted through the group's `/ICCBased` profile when
+/// it has one (otherwise with the device table), then premultiplied again by
+/// the coverage, which both passes agree on because they paint the same
+/// shapes at the same alphas.
+fn combine_cmyk(cmy: &Pixmap, k: &Pixmap, icc: Option<&IccProfile>, out: &mut Pixmap) {
     for ((pixel, cmy_pixel), k_pixel) in out
         .data_mut()
         .as_chunks_mut::<4>()
@@ -564,12 +565,16 @@ fn combine_cmyk(cmy: &Pixmap, k: &Pixmap, out: &mut Pixmap) {
                 (u32::from(value) * 255 + u32::from(alpha) / 2) / u32::from(alpha);
             255 - straight.min(255) as u8
         };
-        let rgb = crate::cmyk::to_rgb(
+        let cmyk = [
             tint(cmy_pixel[0]),
             tint(cmy_pixel[1]),
             tint(cmy_pixel[2]),
             tint(k_pixel[0]),
-        );
+        ];
+        let rgb = match icc {
+            Some(IccProfile::Cmyk(profile)) => profile.apply(cmyk),
+            _ => crate::cmyk::to_rgb(cmyk[0], cmyk[1], cmyk[2], cmyk[3]),
+        };
         let premultiply = |value: u8| {
             ((u32::from(value) * u32::from(alpha) + 127) / 255) as u8
         };
@@ -2217,6 +2222,7 @@ fn draw_op(
             blend,
             cmy,
             k,
+            icc,
         } => {
             // The two ink passes cover the same geometry (they are the same
             // content with different colour encodings), so one bbox serves
@@ -2249,7 +2255,7 @@ fn draw_op(
                 draw_ops_sub_canvas(&mut target, k, group_transform, viewport, None, None)?;
             }
             let mut content = allocate("CMYK group")?;
-            combine_cmyk(&cmy_pixmap, &k_pixmap, &mut content);
+            combine_cmyk(&cmy_pixmap, &k_pixmap, icc.as_deref(), &mut content);
             canvas.draw_pixmap(
                 offset_x,
                 offset_y,
@@ -7355,9 +7361,35 @@ mod tests {
                 page_rect([1.0, 1.0, 1.0, 1.0], crate::BlendMode::Normal),
                 page_rect([0.0, 0.0, 0.0, 1.0], crate::BlendMode::Difference),
             ],
+            icc: None,
         }]);
         let [r, g, b] = crate::cmyk::to_rgb(255, 0, 255, 0);
         assert_eq!(tinted[..3], [r, g, b], "{tinted:?}");
+    }
+
+    #[test]
+    fn a_cmyk_group_converts_its_tints_through_an_icc_profile() {
+        let Ok(data) = std::fs::read("/usr/share/ghostscript/10.06.0/iccprofiles/default_cmyk.icc")
+        else {
+            return;
+        };
+        let profile = crate::cmyk_icc::CmykIccTransform::parse(&data).expect("parse default_cmyk");
+        // The passes encode a single K tint: C/M/Y untouched (white) and K
+        // fully inked (black).  The combined tint is (0, 0, 0, 1).
+        let group = |icc: Option<Arc<crate::IccProfile>>| {
+            render_centre(vec![DrawOp::CmykGroup {
+                alpha: 1.0,
+                blend: crate::BlendMode::Normal,
+                cmy: vec![page_rect([1.0, 1.0, 1.0, 1.0], crate::BlendMode::Normal)],
+                k: vec![page_rect([0.0, 0.0, 0.0, 1.0], crate::BlendMode::Normal)],
+                icc,
+            }])
+        };
+        let device = group(None);
+        assert_eq!(device[..3], crate::cmyk::to_rgb(0, 0, 0, 255));
+        let converted = group(Some(Arc::new(crate::IccProfile::Cmyk(profile.clone()))));
+        assert_eq!(converted[..3], profile.apply([0, 0, 0, 255]));
+        assert_ne!(converted[..3], device[..3]);
     }
 
     #[test]
