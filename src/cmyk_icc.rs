@@ -133,7 +133,7 @@ impl CmykIccTransform {
                 } else {
                     1.0 - frac[channel]
                 };
-                index += coordinate * grid.pow(channel as u32);
+                index = index * grid + coordinate;
             }
             if weight == 0.0 {
                 continue;
