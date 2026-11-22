@@ -1356,6 +1356,7 @@ fn draw_op(
                     if draw_smask_image_exact(
                         canvas,
                         image,
+                        *ink,
                         dest_left,
                         dest_top,
                         dest_w,
@@ -3302,6 +3303,7 @@ fn apply_source_smask(base: &Pixmap, image: &ImageData) -> Option<Pixmap> {
 fn draw_smask_image_exact(
     canvas: &mut tiny_skia::PixmapMut<'_>,
     image: &ImageData,
+    ink: Option<InkPass>,
     dest_left: f32,
     dest_top: f32,
     dest_w: u32,
@@ -3312,7 +3314,16 @@ fn draw_smask_image_exact(
     blit_transform: Transform,
     mask: Option<&Mask>,
 ) -> bool {
-    let Some(base) = decode_image_base(image) else {
+    // A DeviceCMYK image in a CMYK group decodes straight into that pass;
+    // its /SMask is an alpha plane and does not depend on the colour space.
+    // With no pass this path still needs the *base* pixels (the mask is
+    // stretched separately below, so decode_image's source-resolution
+    // compositing must not run first).
+    let base = match ink {
+        Some(pass) => decode_image_cmyk_ink(image, pass),
+        None => decode_image_base(image),
+    };
+    let Some(base) = base else {
         return false;
     };
     // The mask source: an /SMask rides as luminosity (gray = alpha); a
