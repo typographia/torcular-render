@@ -7,7 +7,7 @@
 //! profiles under /usr/share/ghostscript use it.
 
 /// A parsed CMYK -> PCS transform (A2B0 / mft2).
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct CmykIccTransform {
     grid: usize,
     /// n entries per input channel, indexed [entry][channel].

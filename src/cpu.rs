@@ -20,7 +20,7 @@ use tiny_skia::{
 use torcular_layout::{PageBox, Point, Rect};
 
 use crate::{
-    DisplayList, DrawOp, ImageColorSpace, ImageData, ImageFilter, InkPass, PathSegment,
+    DisplayList, DrawOp, IccProfile, ImageColorSpace, ImageData, ImageFilter, InkPass, PathSegment,
     ShadingKind,
 };
 
@@ -3771,10 +3771,20 @@ fn decode_image_rgba(image: &ImageData) -> Option<(u32, u32, Vec<u8>)> {
             pixel[2] = (rgb[2] * 255.0).round().clamp(0.0, 255.0) as u8;
         }
     }
-    if let Some(icc) = &image.icc {
+    if let Some(IccProfile::Rgb(icc)) = image.icc.as_deref() {
         icc.apply_rgba(&mut rgba);
     }
     Some((width, height, rgba))
+}
+
+/// Converts one CMYK sample to RGB.  A four-channel `/ICCBased` profile takes
+/// precedence over the device conversion, matching how a three-channel
+/// profile replaces the device RGB space.
+fn cmyk_rgb(image: &ImageData, cmyk: [u8; 4]) -> [u8; 3] {
+    match image.icc.as_deref() {
+        Some(IccProfile::Cmyk(profile)) => profile.apply(cmyk),
+        _ => crate::cmyk::to_rgb(cmyk[0], cmyk[1], cmyk[2], cmyk[3]),
+    }
 }
 
 fn decode_image_rgba_inner(image: &ImageData) -> Option<(u32, u32, Vec<u8>)> {
@@ -4026,7 +4036,7 @@ fn decode_dct_image_rgba(image: &ImageData) -> Option<(u32, u32, Vec<u8>)> {
                 } else {
                     (pixel[0], pixel[1], pixel[2], pixel[3])
                 };
-                let rgb = crate::cmyk::to_rgb(c, m, y, k);
+                let rgb = cmyk_rgb(image, [c, m, y, k]);
                 rgba.extend_from_slice(&[rgb[0], rgb[1], rgb[2], 255]);
             }
         }
@@ -4112,7 +4122,7 @@ fn decode_jpx_image_rgba(image: &ImageData) -> Option<(u32, u32, Vec<u8>)> {
     for pixel in samples.chunks_exact(channels) {
         let color = match components {
             1 => [pixel[0], pixel[0], pixel[0]],
-            4 => crate::cmyk::to_rgb(pixel[0], pixel[1], pixel[2], pixel[3]),
+            4 => cmyk_rgb(image, [pixel[0], pixel[1], pixel[2], pixel[3]]),
             _ => [pixel[0], pixel[1], pixel[2]],
         };
         let alpha = if has_alpha { pixel[components] } else { 255 };
@@ -4136,11 +4146,14 @@ fn matte_rgb(image: &ImageData, matte: &[f32]) -> [f32; 3] {
             component(2) * 255.0,
         ],
         ImageColorSpace::Cmyk => {
-            let rgb = crate::cmyk::to_rgb(
-                (component(0) * 255.0).round() as u8,
-                (component(1) * 255.0).round() as u8,
-                (component(2) * 255.0).round() as u8,
-                (component(3) * 255.0).round() as u8,
+            let rgb = cmyk_rgb(
+                image,
+                [
+                    (component(0) * 255.0).round() as u8,
+                    (component(1) * 255.0).round() as u8,
+                    (component(2) * 255.0).round() as u8,
+                    (component(3) * 255.0).round() as u8,
+                ],
             );
             [f32::from(rgb[0]), f32::from(rgb[1]), f32::from(rgb[2])]
         }
@@ -4359,7 +4372,7 @@ fn decode_raw_image_rgba_8(
             }
             ImageColorSpace::Cmyk => {
                 for sample in samples.chunks_exact(4) {
-                    let rgb = crate::cmyk::to_rgb(sample[0], sample[1], sample[2], sample[3]);
+                    let rgb = cmyk_rgb(image, [sample[0], sample[1], sample[2], sample[3]]);
                     rgba.extend_from_slice(&[rgb[0], rgb[1], rgb[2], 255]);
                 }
             }
@@ -4460,7 +4473,7 @@ fn decode_raw_image_rgba_8(
                             sample[component]
                         }
                     };
-                    let rgb = crate::cmyk::to_rgb(value(0), value(1), value(2), value(3));
+                    let rgb = cmyk_rgb(image, [value(0), value(1), value(2), value(3)]);
                     rgba.extend_from_slice(&[rgb[0], rgb[1], rgb[2], 255]);
                 }
             }
@@ -4936,6 +4949,41 @@ mod tests {
     use crate::{PathSegment, StrokeStyle};
     use std::sync::Arc;
     use torcular_layout::{Point, Rect};
+
+    #[test]
+    fn a_cmyk_image_uses_its_icc_profile() {
+        let Ok(data) = std::fs::read("/usr/share/ghostscript/10.06.0/iccprofiles/default_cmyk.icc")
+        else {
+            return;
+        };
+        let profile = crate::cmyk_icc::CmykIccTransform::parse(&data).expect("parse default_cmyk");
+        let image = |icc: Option<Arc<crate::IccProfile>>| ImageData {
+            lab: false,
+            width: 1,
+            height: 1,
+            bits_per_component: 8,
+            color_space: ImageColorSpace::Cmyk,
+            filter: ImageFilter::Raw,
+            data: Arc::new(vec![0, 0, 0, 255]),
+            palette: None,
+            cmyk_palette: None,
+            mask_ranges: None,
+            decode: None,
+            image_mask: false,
+            smask: None,
+            mask_image: None,
+            matte: None,
+            icc,
+            interpolate: false,
+        };
+        let (_, _, device) = decode_image_rgba(&image(None)).expect("device decode");
+        assert_eq!(&device[..3], &crate::cmyk::to_rgb(0, 0, 0, 255));
+        let cmyk = crate::IccProfile::Cmyk(profile.clone());
+        let (_, _, converted) =
+            decode_image_rgba(&image(Some(Arc::new(cmyk)))).expect("icc decode");
+        assert_eq!(&converted[..3], &profile.apply([0, 0, 0, 255]));
+        assert_ne!(&converted[..3], &device[..3]);
+    }
 
     #[test]
     fn cancel_aborts_render_and_leaves_normal_path_intact() {

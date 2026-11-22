@@ -54,6 +54,15 @@ pub enum ImageFilter {
     },
 }
 
+/// A parsed `/ICCBased` profile.  The stream's `/N` selects the variant
+/// (ISO 32000-1 Table 67): three channels is a matrix/TRC RGB profile, four
+/// is a CMYK LUT profile.
+#[derive(Clone, Debug, PartialEq)]
+pub enum IccProfile {
+    Rgb(icc::IccTransform),
+    Cmyk(cmyk_icc::CmykIccTransform),
+}
+
 /// An image XObject ready for the renderer.
 #[derive(Clone, Debug, PartialEq)]
 pub struct ImageData {
@@ -88,8 +97,9 @@ pub struct ImageData {
     /// image.  When present the decoded colour samples are preblended with
     /// the mask alpha and must be unmatted before compositing.
     pub matte: Option<Arc<Vec<f32>>>,
-    /// Matrix/TRC `/ICCBased` profile applied after decoding.
-    pub icc: Option<Arc<icc::IccTransform>>,
+    /// `/ICCBased` profile applied while decoding: a matrix/TRC RGB profile
+    /// or a four-channel CMYK LUT profile.
+    pub icc: Option<Arc<IccProfile>>,
     /// `/Interpolate true`: sample bilinearly when magnifying.  Without it
     /// magnification samples the nearest source pixel; minification is
     /// area-averaged either way (pdfium `CStretchEngine::WeightTable`).
