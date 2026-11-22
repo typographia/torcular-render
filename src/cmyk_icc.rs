@@ -133,7 +133,7 @@ impl CmykIccTransform {
                 } else {
                     1.0 - frac[channel]
                 };
-                index += coordinate * grid.pow(3 - channel as u32);
+                index += coordinate * grid.pow(channel as u32);
             }
             if weight == 0.0 {
                 continue;
@@ -160,7 +160,9 @@ impl CmykIccTransform {
                 / 65535.0;
         }
         let rgb = if self.pcs_lab {
-            lab_to_srgb(out[0] * 100.0, out[1] * 255.0 - 128.0, out[2] * 255.0 - 128.0)
+            // ICC Lab PCS: L* 100 and a*/b* 255 span 65280, not 65535.
+            let scale = 65535.0 / 65280.0;
+            lab_to_srgb(out[0] * 100.0 * scale, out[1] * 255.0 * scale - 128.0, out[2] * 255.0 * scale - 128.0)
         } else {
             let xyz = [out[0] * 1.999, out[1] * 1.999, out[2] * 1.999];
             let (l, a, b) = xyz_d50_to_lab(xyz);
