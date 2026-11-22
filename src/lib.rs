@@ -194,6 +194,23 @@ pub struct ShadingData {
     pub background: Option<[f32; 4]>,
     /// `/BBox` of an axial/radial shading, in shading space.
     pub bbox: Option<Rect>,
+    /// The CMYK components behind `stops`, for an isolated CMYK group's ink
+    /// passes.  Only a DeviceCMYK shading fills this; `stops` holds the RGB
+    /// conversion of the same samples.
+    pub cmyk_stops: Option<Arc<Vec<[f32; 4]>>>,
+    /// `/Background` before conversion to RGB.
+    pub cmyk_background: Option<[f32; 4]>,
+    /// A type 1 function shading's CMYK components, four bytes per pixel in
+    /// the same row order as `ShadingKind::Sampled::pixels`.  Mesh shadings
+    /// leave this empty (their samples are already composited RGBA).
+    pub cmyk_pixels: Option<Arc<Vec<u8>>>,
+}
+
+impl ShadingData {
+    /// Whether an ink pass can repaint this shading from its CMYK samples.
+    pub fn ink_supported(&self) -> bool {
+        self.cmyk_stops.is_some() || self.cmyk_pixels.is_some()
+    }
 }
 
 /// A tiling pattern (PDF PatternType 1) lowered for the backend.  The cell
