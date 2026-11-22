@@ -2946,6 +2946,12 @@ fn decode_image_for_pass(image: &ImageData, ink: Option<InkPass>) -> Option<Pixm
         Some(pass) if image.color_space == ImageColorSpace::Cmyk => {
             decode_image_cmyk_ink(image, pass)
         }
+        Some(pass)
+            if image.color_space == ImageColorSpace::Indexed
+                && image.cmyk_palette.is_some() =>
+        {
+            decode_indexed_cmyk_ink(image, pass)
+        }
         _ => decode_image(image),
     }
 }
@@ -3063,6 +3069,43 @@ fn decode_image_cmyk_ink(image: &ImageData, pass: InkPass) -> Option<Pixmap> {
         }
         _ => return None,
     };
+    let size = IntSize::from_wh(width as u32, height as u32)?;
+    let pixmap = Pixmap::from_vec(rgba, size)?;
+    if let Some(cap) = image_decode_cap() {
+        if width.max(height) > cap as usize {
+            return downsample_pixmap(&pixmap, cap);
+        }
+    }
+    Some(pixmap)
+}
+
+/// Indexed CMYK: the samples are palette indices; look each one up for its
+/// four tints and paint the ink pass.  Only raw 8-bit indices are handled.
+fn decode_indexed_cmyk_ink(image: &ImageData, pass: InkPass) -> Option<Pixmap> {
+    if image.bits_per_component != 8 || !matches!(image.filter, ImageFilter::Raw) {
+        return None;
+    }
+    let palette = image.cmyk_palette.as_deref()?;
+    let width = image.width as usize;
+    let height = image.height as usize;
+    let expected = width.checked_mul(height)?;
+    if width == 0 || height == 0 || image.data.len() < expected {
+        return None;
+    }
+    let mut rgba = Vec::with_capacity(expected * 4);
+    for sample in &image.data[..expected] {
+        let tint = *palette.get(usize::from(*sample))?;
+        push_ink_pixel(
+            &mut rgba,
+            pass,
+            [
+                f32::from(tint[0]) / 255.0,
+                f32::from(tint[1]) / 255.0,
+                f32::from(tint[2]) / 255.0,
+                f32::from(tint[3]) / 255.0,
+            ],
+        );
+    }
     let size = IntSize::from_wh(width as u32, height as u32)?;
     let pixmap = Pixmap::from_vec(rgba, size)?;
     if let Some(cap) = image_decode_cap() {
