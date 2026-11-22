@@ -66,6 +66,8 @@ pub struct ImageData {
     pub data: Arc<Vec<u8>>,
     /// RGB palette for an `/Indexed` image, one entry per sample value.
     pub palette: Option<Arc<Vec<[u8; 3]>>>,
+/// CMYK tints for an /Indexed image whose base space is DeviceCMYK.
+    pub cmyk_palette: Option<Arc<Vec<[u8; 4]>>>,
     /// `/Mask` colour-key ranges, alternating minimum and maximum.
     pub mask_ranges: Option<Arc<Vec<i64>>>,
     /// `/Decode` array mapping raw samples to component values.  Defaults
@@ -706,6 +708,7 @@ mod tests {
             filter: ImageFilter::Raw,
             data: Arc::new(vec![0u8; 1_000_000]),
             palette: None,
+            cmyk_palette: None,
             mask_ranges: None,
             decode: None,
             image_mask: false,
