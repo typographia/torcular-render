@@ -93,6 +93,20 @@ pub struct ImageData {
     pub interpolate: bool,
 }
 
+/// One pass of an isolated CMYK group's content.
+///
+/// The group is interpreted twice into RGB buffers so that the ordinary RGB
+/// blend functions compute ISO 32000-1 11.3.4's subtractive blend and
+/// 11.3.5.3's K rule; a DeviceCMYK image's samples are complemented per pass
+/// exactly like a DeviceCMYK colour.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum InkPass {
+    /// Complemented C, M and Y painted as R, G and B.
+    Cmy,
+    /// Complemented K painted as grey.
+    K,
+}
+
 /// The blend modes Torcular currently understands.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum BlendMode {
@@ -347,6 +361,10 @@ pub enum DrawOp {
         matrix: [f32; 6],
         /// Stencil tint (the current fill colour) for an /ImageMask image.
         tint: Option<[f32; 4]>,
+        /// Which ink pass of an isolated CMYK group this op belongs to.  Only
+        /// a DeviceCMYK image can carry one; the renderer complements its
+        /// samples instead of converting them to RGB.
+        ink: Option<InkPass>,
         alpha: f32,
         blend: BlendMode,
     },
@@ -685,6 +703,7 @@ mod tests {
                 image: image.clone(),
                 matrix: [0.0, 1.0, -1.0, 0.0, 0.0, 0.0],
                 tint: None,
+                ink: None,
                 alpha: 1.0,
                 blend: BlendMode::Normal,
             });

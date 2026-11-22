@@ -20,7 +20,8 @@ use tiny_skia::{
 use torcular_layout::{PageBox, Point, Rect};
 
 use crate::{
-    DisplayList, DrawOp, ImageColorSpace, ImageData, ImageFilter, PathSegment, ShadingKind,
+    DisplayList, DrawOp, ImageColorSpace, ImageData, ImageFilter, InkPass, PathSegment,
+    ShadingKind,
 };
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -1172,6 +1173,7 @@ fn draw_op(
             image,
             matrix,
             tint,
+            ink,
             alpha,
             blend,
         } => {
@@ -1182,7 +1184,7 @@ fn draw_op(
             // and MuPDF.  Emulating the hint darkened every CMYK image that
             // had content beneath it, and cost the 125944523 cover band
             // 0.0013 MAE against pdfium.
-            if let Some(base) = decode_image_cached(image) {
+            if let Some(base) = decode_image_cached(image, *ink) {
                 let tinted = tint.as_ref().map(|tint| {
                     let mut pixmap = (*base).clone();
                     let red = (tint[0].clamp(0.0, 1.0) * 255.0).round() as u8;
@@ -2273,7 +2275,7 @@ fn draw_op(
             // cpdf_imagerenderer.cpp:330-390 DrawPatternImage; pdf.js
             // canvas.js:4080-4120 fills the mask canvas with the pattern
             // using source-in).
-            let Some(stencil_pixmap) = decode_image_cached(stencil) else {
+            let Some(stencil_pixmap) = decode_image_cached(stencil, None) else {
                 return Ok(());
             };
             let mut pattern =
@@ -2720,6 +2722,9 @@ struct ImageCacheKey {
     mask_image: usize,
     matte: usize,
     icc: usize,
+    /// 0 for the normal RGB conversion, 1/2 for an isolated CMYK group's ink
+    /// passes; the same image decodes to different pixels per pass.
+    ink: u8,
 }
 
 struct ImageCacheEntry {
@@ -2839,7 +2844,7 @@ fn arc_addr<T>(value: Option<&Arc<T>>) -> usize {
     value.map_or(0, |value| Arc::as_ptr(value) as *const () as usize)
 }
 
-fn image_cache_key(image: &ImageData) -> ImageCacheKey {
+fn image_cache_key(image: &ImageData, ink: Option<InkPass>) -> ImageCacheKey {
     let (filter, globals) = match &image.filter {
         ImageFilter::Raw => (0u8, 0usize),
         ImageFilter::Dct => (1, 0),
@@ -2885,6 +2890,11 @@ fn image_cache_key(image: &ImageData) -> ImageCacheKey {
         mask_image: arc_addr(image.mask_image.as_ref()),
         matte: arc_addr(image.matte.as_ref()),
         icc: arc_addr(image.icc.as_ref()),
+        ink: match ink {
+            None => 0,
+            Some(InkPass::Cmy) => 1,
+            Some(InkPass::K) => 2,
+        },
     }
 }
 
@@ -2925,14 +2935,110 @@ pub fn clear_image_cache() {
     });
 }
 
-fn decode_image_cached(image: &ImageData) -> Option<Arc<Pixmap>> {
+fn decode_image_for_pass(image: &ImageData, ink: Option<InkPass>) -> Option<Pixmap> {
+    match ink {
+        Some(pass) if image.color_space == ImageColorSpace::Cmyk => {
+            decode_image_cmyk_ink(image, pass)
+        }
+        _ => decode_image(image),
+    }
+}
+
+/// Decodes a DeviceCMYK image directly into one ink pass.
+///
+/// The normal path converts each CMYK sample with pdfium's CMYK-to-sRGB
+/// table, which is many-to-one; the pass needs the raw components so it can
+/// paint their complement (ISO 32000-1 11.3.4/11.3.5.3, the same rule the
+/// colour operators follow).  Only raw and JPEG streams are handled: an
+/// /SMask, /Matte, ICC profile, palette or other filter is rejected by the
+/// interpreter, so the group falls back whole rather than mixing spaces.
+fn decode_image_cmyk_ink(image: &ImageData, pass: InkPass) -> Option<Pixmap> {
+    let mut rgba = Vec::new();
+    let (width, height) = match image.filter {
+        ImageFilter::Raw => {
+            let width = image.width as usize;
+            let height = image.height as usize;
+            let expected = width.checked_mul(height)?.checked_mul(4)?;
+            if width == 0 || height == 0 || image.data.len() < expected {
+                return None;
+            }
+            rgba.reserve(expected);
+            for sample in image.data[..expected].chunks_exact(4) {
+                let mut components = [0u8; 4];
+                for (index, channel) in components.iter_mut().enumerate() {
+                    *channel = (decoded_fraction(
+                        image,
+                        index,
+                        u32::from(sample[index]),
+                        255,
+                    ) * 255.0)
+                        .round()
+                        .clamp(0.0, 255.0) as u8;
+                }
+                push_ink_pixel(&mut rgba, pass, components);
+            }
+            (width, height)
+        }
+        ImageFilter::Dct => {
+            let cap = image_decode_cap();
+            let (pixels, width, height, format) =
+                decode_jpeg(image.data.as_slice(), cap, image.lab).or_else(|| {
+                    let width = u16::try_from(image.width).ok()?;
+                    let height = u16::try_from(image.height).ok()?;
+                    let patched = patch_jpeg_dimensions(image.data.as_slice(), width, height)?;
+                    decode_jpeg(&patched, cap, image.lab)
+                })?;
+            if format != jpeg_decoder::PixelFormat::CMYK32 {
+                return None;
+            }
+            let adobe = jpeg_has_adobe_marker(image.data.as_slice());
+            rgba.reserve(pixels.len());
+            for pixel in pixels.chunks_exact(4) {
+                let components = if adobe {
+                    [
+                        255 - pixel[0],
+                        255 - pixel[1],
+                        255 - pixel[2],
+                        255 - pixel[3],
+                    ]
+                } else {
+                    [pixel[0], pixel[1], pixel[2], pixel[3]]
+                };
+                push_ink_pixel(&mut rgba, pass, components);
+            }
+            (width as usize, height as usize)
+        }
+        _ => return None,
+    };
+    let size = IntSize::from_wh(width as u32, height as u32)?;
+    let pixmap = Pixmap::from_vec(rgba, size)?;
+    if let Some(cap) = image_decode_cap() {
+        if width.max(height) > cap as usize {
+            return downsample_pixmap(&pixmap, cap);
+        }
+    }
+    Some(pixmap)
+}
+
+fn push_ink_pixel(rgba: &mut Vec<u8>, pass: InkPass, [c, m, y, k]: [u8; 4]) {
+    let color = match pass {
+        InkPass::Cmy => [255 - c, 255 - m, 255 - y],
+        InkPass::K => {
+            let value = 255 - k;
+            [value, value, value]
+        }
+    };
+    rgba.extend_from_slice(&[color[0], color[1], color[2], 255]);
+}
+
+fn decode_image_cached(image: &ImageData, ink: Option<InkPass>) -> Option<Arc<Pixmap>> {
     // A capped decode is smaller than the cached full-resolution pixmap;
     // never read the full version (wrong size for the thumbnail) and never
     // store the small one over the full-res entry.
     if image_decode_cap().is_some() {
-        return decode_image(image).map(Arc::new);
+        return decode_image_for_pass(image, ink).map(Arc::new);
     }
-    let key = image_cache_key(image);
+    let key = image_cache_key(image, ink);
     let hit = IMAGE_CACHE.with(|cache| {
         let mut cache = cache.borrow_mut();
         let hit = cache.entries.get(&key).and_then(|entry| {
@@ -2952,7 +3058,7 @@ fn decode_image_cached(image: &ImageData) -> Option<Arc<Pixmap>> {
     if hit.is_some() {
         return hit;
     }
-    let pixmap = Arc::new(decode_image(image)?);
+    let pixmap = Arc::new(decode_image_for_pass(image, ink)?);
     let bytes = pixmap.data().len();
     let data = Arc::downgrade(&image.data);
     // Very large images stay uncached: one of them would exceed the budget
@@ -4798,6 +4904,7 @@ mod tests {
                 image: Arc::new(image),
                 matrix: [1.0, 0.0, 0.0, 1.0, 0.0, 0.0],
                 tint: None,
+                ink: None,
                 alpha: 1.0,
                 blend: crate::BlendMode::Normal,
             }],
@@ -5037,12 +5144,12 @@ mod tests {
             interpolate: false,
         };
         // Normal decode populates the cache.
-        let cached = decode_image_cached(&image).expect("decodes");
+        let cached = decode_image_cached(&image, None).expect("decodes");
         let before = image_cache_bytes();
         assert!(before > 0);
 
         // A bypass decode of the same image still reads from the cache.
-        let hit = with_image_cache_disabled(|| decode_image_cached(&image).expect("read"));
+        let hit = with_image_cache_disabled(|| decode_image_cached(&image, None).expect("read"));
         assert!(Arc::ptr_eq(&cached, &hit));
         assert_eq!(image_cache_bytes(), before, "bypass read grew the cache");
 
@@ -5053,7 +5160,7 @@ mod tests {
             ..image.clone()
         };
         with_image_cache_disabled(|| {
-            decode_image_cached(&other).expect("decodes but not cached");
+            decode_image_cached(&other, None).expect("decodes but not cached");
         });
         assert_eq!(image_cache_bytes(), before, "bypass insert grew the cache");
 
@@ -5063,7 +5170,7 @@ mod tests {
             data: Arc::new(vec![0, 0, 255, 255, 0, 0]),
             ..image.clone()
         };
-        decode_image_cached(&third).expect("decodes and caches");
+        decode_image_cached(&third, None).expect("decodes and caches");
         assert!(image_cache_bytes() > before, "normal decode did not insert");
     }
 
@@ -5086,14 +5193,14 @@ mod tests {
             icc: None,
             interpolate: false,
         };
-        let first = decode_image_cached(&image).expect("decodes");
-        let second = decode_image_cached(&image).expect("cached");
+        let first = decode_image_cached(&image, None).expect("decodes");
+        let second = decode_image_cached(&image, None).expect("cached");
         assert!(Arc::ptr_eq(&first, &second));
 
         // A different data buffer is a different image, not a cache hit.
         let mut other = image.clone();
         other.data = Arc::new(other.data.as_ref().clone());
-        let third = decode_image_cached(&other).expect("decodes");
+        let third = decode_image_cached(&other, None).expect("decodes");
         assert!(!Arc::ptr_eq(&first, &third));
     }
 
@@ -5123,6 +5230,7 @@ mod tests {
                     image: Arc::new(image.clone()),
                     matrix,
                     tint: None,
+                    ink: None,
                     alpha: 1.0,
                     blend: crate::BlendMode::Normal,
                 }],
@@ -5212,6 +5320,7 @@ mod tests {
                 // A 100 px tall, 0.5 px wide bar: x 49.5..50, y 50..150.
                 matrix: [0.0, -100.0, -0.5, 0.0, 50.0, 150.0],
                 tint: Some([0.0, 0.0, 0.0, 1.0]),
+                ink: None,
                 alpha: 1.0,
                 blend: crate::BlendMode::Normal,
             }],
@@ -5402,6 +5511,7 @@ mod tests {
                 image: Arc::new(image),
                 matrix: [1.0, 0.0, 0.0, 1.0, 0.0, 0.0],
                 tint: Some([1.0, 0.0, 0.0, 1.0]),
+                ink: None,
                 alpha: 1.0,
                 blend: crate::BlendMode::Normal,
             }],
@@ -5787,6 +5897,7 @@ mod tests {
             image: Arc::new(image),
             matrix: [1.0, 0.0, 0.0, 1.0, 0.0, 0.0],
             tint: None,
+            ink: None,
             alpha: 1.0,
             blend: crate::BlendMode::Normal,
         };
@@ -5854,6 +5965,7 @@ mod tests {
             image: Arc::new(image),
             matrix: [1.0, 0.0, 0.0, 1.0, 0.0, 0.0],
             tint: None,
+            ink: None,
             alpha: 1.0,
             blend: crate::BlendMode::Normal,
         };
@@ -6469,6 +6581,7 @@ mod tests {
                     image: Arc::new(image),
                     matrix: [32.0, 0.0, 0.0, 32.0, 10.0, 423.0],
                     tint: None,
+                    ink: None,
                     alpha: 1.0,
                     blend: crate::BlendMode::Normal,
                 }],
@@ -6706,6 +6819,7 @@ mod tests {
                         image: std::sync::Arc::new(solid([255, 0, 0], image_smask)),
                         matrix: [10.0, 0.0, 0.0, 20.0, 0.0, 0.0],
                         tint: None,
+                        ink: None,
                         alpha: 1.0,
                         blend: crate::BlendMode::Normal,
                     },
@@ -7458,6 +7572,7 @@ mod tests {
                 // Unit square -> device (60..100, 100..140): 40x40, rotated.
                 matrix: [0.0, -40.0, 40.0, 0.0, 60.0, 140.0],
                 tint: None,
+                ink: None,
                 alpha: 1.0,
                 blend: crate::BlendMode::Normal,
             }],
