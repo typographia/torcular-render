@@ -6,8 +6,6 @@
 //! lut16Type (mft2) element in both its v2 and v4 layouts; both Ghostscript
 //! profiles under /usr/share/ghostscript use it.
 
-use crate::icc::lab_to_srgb;
-
 /// A parsed CMYK -> PCS transform (A2B0 / mft2).
 #[derive(Clone, Debug)]
 pub struct CmykIccTransform {
@@ -162,11 +160,15 @@ impl CmykIccTransform {
         let rgb = if self.pcs_lab {
             // ICC Lab PCS: L* 100 and a*/b* 255 span 65280, not 65535.
             let scale = 65535.0 / 65280.0;
-            lab_to_srgb(out[0] * 100.0 * scale, out[1] * 255.0 * scale - 128.0, out[2] * 255.0 * scale - 128.0)
+            lab_d50_to_srgb(
+                out[0] * 100.0 * scale,
+                out[1] * 255.0 * scale - 128.0,
+                out[2] * 255.0 * scale - 128.0,
+            )
         } else {
             let xyz = [out[0] * 1.999, out[1] * 1.999, out[2] * 1.999];
             let (l, a, b) = xyz_d50_to_lab(xyz);
-            lab_to_srgb(l, a, b)
+            lab_d50_to_srgb(l, a, b)
         };
         [
             (rgb[0] * 255.0).round().clamp(0.0, 255.0) as u8,
@@ -174,6 +176,37 @@ impl CmykIccTransform {
             (rgb[2] * 255.0).round().clamp(0.0, 255.0) as u8,
         ]
     }
+}
+
+fn lab_d50_to_srgb(lightness: f32, astar: f32, bstar: f32) -> [f32; 3] {
+    let fy = (lightness + 16.0) / 116.0;
+    let fx = fy + astar / 500.0;
+    let fz = fy - bstar / 200.0;
+    fn inverse(t: f32) -> f32 {
+        let cube = t * t * t;
+        if cube > 0.008856 {
+            cube
+        } else {
+            (t - 16.0 / 116.0) / 7.787
+        }
+    }
+    let x = inverse(fx) * 0.96422;
+    let y = inverse(fy);
+    let z = inverse(fz) * 0.82521;
+    // Bradford D50 -> D65, then the sRGB matrix and transfer.
+    let xd = 0.9555766 * x - 0.0230393 * y + 0.0631636 * z;
+    let yd = -0.0282895 * x + 1.0099416 * y + 0.0210077 * z;
+    let zd = 0.0122982 * x - 0.0204830 * y + 1.3299098 * z;
+    let linear = [
+        3.2404542 * xd - 1.5371385 * yd - 0.4985314 * zd,
+        -0.9692660 * xd + 1.8760108 * yd + 0.0415560 * zd,
+        0.0556434 * xd - 0.2040259 * yd + 1.0572252 * zd,
+    ];
+    [
+        crate::icc::encode_srgb_value(linear[0]),
+        crate::icc::encode_srgb_value(linear[1]),
+        crate::icc::encode_srgb_value(linear[2]),
+    ]
 }
 
 fn xyz_d50_to_lab(xyz: [f32; 3]) -> (f32, f32, f32) {
