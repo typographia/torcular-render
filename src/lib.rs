@@ -61,6 +61,46 @@ pub enum ImageFilter {
 pub enum IccProfile {
     Rgb(icc::IccTransform),
     Cmyk(cmyk_icc::CmykIccTransform),
+    Gray(icc::GrayTransform),
+}
+
+impl IccProfile {
+    /// Parses a profile by its header's data colour space.  Callers that
+    /// already know the component count can keep their per-`N` dispatch;
+    /// this trusts the profile itself, which is what a codestream-embedded
+    /// profile exposes.
+    pub fn parse(data: &[u8]) -> Option<Self> {
+        match data.get(16..20)? {
+            b"GRAY" => icc::GrayTransform::parse(data).map(Self::Gray),
+            b"RGB " => icc::IccTransform::parse(data).map(Self::Rgb),
+            b"CMYK" => cmyk_icc::CmykIccTransform::parse(data).map(Self::Cmyk),
+            _ => None,
+        }
+    }
+}
+
+/// An ICC profile carried inside the image codestream.  PDF `/ColorSpace` is
+/// authoritative when present (ISO 32000-1 Table 89), so callers use this
+/// only when an image has no `/ColorSpace`.
+pub fn embedded_icc(filter: &ImageFilter, data: &[u8]) -> Option<Arc<IccProfile>> {
+    match filter {
+        ImageFilter::Dct => {
+            let mut decoder = jpeg_decoder::Decoder::new(data);
+            decoder.read_info().ok()?;
+            let profile = decoder.icc_profile()?;
+            IccProfile::parse(&profile).map(Arc::new)
+        }
+        ImageFilter::Jpx => {
+            let settings = hayro_jpeg2000::DecodeSettings::default();
+            let jpx = hayro_jpeg2000::Image::new(data, &settings).ok()?;
+            let profile = match jpx.color_space() {
+                hayro_jpeg2000::ColorSpace::Icc { profile, .. } => profile,
+                _ => return None,
+            };
+            IccProfile::parse(profile).map(Arc::new)
+        }
+        _ => None,
+    }
 }
 
 /// An image XObject ready for the renderer.
@@ -710,6 +750,13 @@ mod tests {
             blend: BlendMode::Normal,
         });
         assert_eq!(list.ops.len(), 2);
+    }
+
+    #[test]
+    fn a_jpeg_app2_profile_is_extracted() {
+        let data = include_bytes!("../tests/fixtures/embedded-icc-gray.jpg");
+        let profile = embedded_icc(&ImageFilter::Dct, data).expect("embedded profile");
+        assert!(matches!(profile.as_ref(), IccProfile::Gray(_)));
     }
 
     #[test]

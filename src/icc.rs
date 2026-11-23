@@ -204,12 +204,9 @@ impl IccTransform {
                 let r = linear[0][usize::from(pixel[0])];
                 let g = linear[1][usize::from(pixel[1])];
                 let b = linear[2][usize::from(pixel[2])];
-                values[index][0] =
-                    combined[0][0] * r + combined[0][1] * g + combined[0][2] * b;
-                values[index][1] =
-                    combined[1][0] * r + combined[1][1] * g + combined[1][2] * b;
-                values[index][2] =
-                    combined[2][0] * r + combined[2][1] * g + combined[2][2] * b;
+                values[index][0] = combined[0][0] * r + combined[0][1] * g + combined[0][2] * b;
+                values[index][1] = combined[1][0] * r + combined[1][1] * g + combined[1][2] * b;
+                values[index][2] = combined[2][0] * r + combined[2][1] * g + combined[2][2] * b;
             }
             for (index, pixel) in pixels.iter_mut().enumerate() {
                 for channel in 0..3 {
@@ -269,11 +266,8 @@ fn parse_curve(tag: &[u8]) -> Option<ToneCurve> {
 /// The sRGB chromaticities pdfium's CalRGB conversion normalises against
 /// (cpdf_colorspace.cpp XYZ_to_sRGB_WhitePoint: {Rx,Ry}={0.64,0.33},
 /// {Gx,Gy}={0.30,0.60}, {Bx,By}={0.15,0.06}).
-const SRGB_PRIMARIES_XYZ: [[f32; 3]; 3] = [
-    [0.64, 0.30, 0.15],
-    [0.33, 0.60, 0.06],
-    [0.03, 0.10, 0.79],
-];
+const SRGB_PRIMARIES_XYZ: [[f32; 3]; 3] =
+    [[0.64, 0.30, 0.15], [0.33, 0.60, 0.06], [0.03, 0.10, 0.79]];
 
 fn mat_vec(m: &[[f32; 3]; 3], v: &[f32; 3]) -> [f32; 3] {
     [
@@ -389,7 +383,6 @@ impl ParametricRgb {
     }
 }
 
-
 /// CIE Lab (L 0..100, a*/b* -128..127) -> encoded sRGB, the same D65
 /// approximation pdfium's `CPDF_LabCS::GetRGB` uses (cpdf_colorspace.cpp:
 /// the hardcoded 0.957/1.0889 axis factors, plain sRGB matrix and encode).
@@ -447,9 +440,379 @@ fn encode_srgb(linear: f32) -> u8 {
     (encoded.clamp(0.0, 1.0) * 255.0 + 0.5) as u8
 }
 
+// ---------------------------------------------------------------------------
+// Shared colour primitives for LUT-based (CMYK and Gray) ICC profiles.
+// ---------------------------------------------------------------------------
+
+/// D50 reference white used by the ICC PCS (ISO 15076-1, ICC.1).
+pub(crate) const D50_WHITE: [f32; 3] = [0.9642, 1.0, 0.8249];
+
+/// XYZ (D50) -> CIE Lab (L 0..100, a/b -128..127), the ICC v4 scale.
+pub(crate) fn xyz_d50_to_lab(xyz: [f32; 3]) -> [f32; 3] {
+    const DELTA3: f32 = 216.0 / 24389.0;
+    const KAPPA: f32 = 24389.0 / 27.0;
+    fn f(value: f32) -> f32 {
+        if value > DELTA3 {
+            value.cbrt()
+        } else {
+            (KAPPA * value + 16.0) / 116.0
+        }
+    }
+    let fx = f(xyz[0] / D50_WHITE[0]);
+    let fy = f(xyz[1] / D50_WHITE[1]);
+    let fz = f(xyz[2] / D50_WHITE[2]);
+    [116.0 * fy - 16.0, 500.0 * (fx - fy), 200.0 * (fy - fz)]
+}
+
+/// CIE Lab -> XYZ (D50).  Inverse of xyz_d50_to_lab.
+pub(crate) fn lab_d50_to_xyz(lab: [f32; 3]) -> [f32; 3] {
+    const DELTA3: f32 = 216.0 / 24389.0;
+    const KAPPA: f32 = 24389.0 / 27.0;
+    fn inverse(t: f32) -> f32 {
+        let cube = t * t * t;
+        if cube > DELTA3 {
+            cube
+        } else {
+            (116.0 * t - 16.0) / KAPPA
+        }
+    }
+    let fy = (lab[0] + 16.0) / 116.0;
+    let fx = fy + lab[1] / 500.0;
+    let fz = fy - lab[2] / 200.0;
+    [
+        inverse(fx) * D50_WHITE[0],
+        inverse(fy) * D50_WHITE[1],
+        inverse(fz) * D50_WHITE[2],
+    ]
+}
+
+/// XYZ (D50) -> encoded sRGB in [0, 1] (Bradford D50->D65, sRGB matrix and
+/// transfer).
+pub(crate) fn xyz_d50_to_srgb_f32(xyz: [f32; 3]) -> [f32; 3] {
+    let mut out = [0.0f32; 3];
+    for (channel, slot) in out.iter_mut().enumerate() {
+        let linear = D50_TO_SRGB[channel][0] * xyz[0]
+            + D50_TO_SRGB[channel][1] * xyz[1]
+            + D50_TO_SRGB[channel][2] * xyz[2];
+        *slot = encode_srgb_value(linear);
+    }
+    out
+}
+
+/// CIE Lab (D50) -> encoded sRGB in [0, 1].
+pub(crate) fn lab_d50_to_srgb_f32(lab: [f32; 3]) -> [f32; 3] {
+    xyz_d50_to_srgb_f32(lab_d50_to_xyz(lab))
+}
+
+/// Quantise encoded sRGB in [0, 1] to bytes, rounding at the midpoint.
+pub(crate) fn srgb_bytes(rgb: [f32; 3]) -> [u8; 3] {
+    rgb.map(|channel| (channel * 255.0).round().clamp(0.0, 255.0) as u8)
+}
+
+/// A one-dimensional tone curve used by LUT profiles and kTRC.
+///
+/// The curv/para tag types both reduce to this (ICC.1 10.6 and 10.16);
+/// the LUT readers also use Table for their sampled input/output tables.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) enum IccCurve {
+    /// Identity (curv with count 0).
+    Identity,
+    /// Y = X^gamma (curv with count 1).
+    Gamma(f32),
+    /// Sampled curve; entries are normalised to [0, 1].
+    Table(Vec<f32>),
+    /// ICC parametric curve, kind 0..=4; see ICC.1 10.16.
+    Parametric { kind: u8, params: Vec<f32> },
+}
+
+impl IccCurve {
+    /// Evaluates the curve at x (input normalised to [0, 1]).
+    pub(crate) fn eval(&self, x: f32) -> f32 {
+        match self {
+            Self::Identity => x,
+            Self::Gamma(gamma) => {
+                if x < 0.0 {
+                    if (*gamma - 1.0).abs() < 1.0e-6 {
+                        x
+                    } else {
+                        0.0
+                    }
+                } else {
+                    x.powf(*gamma)
+                }
+            }
+            Self::Table(table) => eval_table(table, x),
+            Self::Parametric { kind, params } => eval_parametric(*kind, params, x),
+        }
+    }
+
+    /// Parses a curv or para element starting at offset in data.
+    pub(crate) fn parse_at(data: &[u8], offset: usize) -> Option<Self> {
+        match data.get(offset..offset + 4)? {
+            b"curv" => {
+                let count = read_u32(data, offset + 8)? as usize;
+                match count {
+                    0 => Some(Self::Identity),
+                    1 => {
+                        let fixed = u16::from_be_bytes(
+                            data.get(offset + 12..offset + 14)?.try_into().ok()?,
+                        );
+                        let gamma = f32::from(fixed) / 256.0;
+                        Some(Self::Gamma(if gamma > 0.0 { gamma } else { 1.0 }))
+                    }
+                    _ => {
+                        if count > 0x7FFF {
+                            return None;
+                        }
+                        let mut table = Vec::with_capacity(count);
+                        for index in 0..count {
+                            let at = offset + 12 + index * 2;
+                            let value = u16::from_be_bytes(data.get(at..at + 2)?.try_into().ok()?);
+                            table.push(f32::from(value) / 65_535.0);
+                        }
+                        Some(Self::Table(table))
+                    }
+                }
+            }
+            b"para" => {
+                let kind = u16::from_be_bytes(data.get(offset + 8..offset + 10)?.try_into().ok()?);
+                if kind > 4 {
+                    return None;
+                }
+                let count = [1usize, 3, 4, 5, 7][kind as usize];
+                let mut params = Vec::with_capacity(count);
+                for index in 0..count {
+                    let at = offset + 12 + index * 4;
+                    params.push(read_i32(data, at)? as f32 / 65_536.0);
+                }
+                Some(Self::Parametric {
+                    kind: kind as u8,
+                    params,
+                })
+            }
+            _ => None,
+        }
+    }
+}
+
+fn eval_table(table: &[f32], x: f32) -> f32 {
+    if table.is_empty() {
+        return x;
+    }
+    if table.len() == 1 {
+        return table[0];
+    }
+    let position = x.clamp(0.0, 1.0) * (table.len() - 1) as f32;
+    let index = (position as usize).min(table.len() - 2);
+    let fraction = position - index as f32;
+    table[index] * (1.0 - fraction) + table[index + 1] * fraction
+}
+
+fn eval_parametric(kind: u8, params: &[f32], x: f32) -> f32 {
+    let get = |index: usize| params.get(index).copied().unwrap_or(0.0);
+    let gamma = get(0);
+    match kind {
+        0 => {
+            if x < 0.0 {
+                if (gamma - 1.0).abs() < 1.0e-6 {
+                    x
+                } else {
+                    0.0
+                }
+            } else {
+                x.powf(gamma)
+            }
+        }
+        1 => {
+            let (a, b) = (get(1), get(2));
+            if a.abs() < 1.0e-9 {
+                return 0.0;
+            }
+            let disc = -b / a;
+            if x >= disc {
+                let base = a * x + b;
+                if base > 0.0 {
+                    base.powf(gamma)
+                } else {
+                    0.0
+                }
+            } else {
+                0.0
+            }
+        }
+        2 => {
+            let (a, b, c) = (get(1), get(2), get(3));
+            if a.abs() < 1.0e-9 {
+                return 0.0;
+            }
+            let disc = (-b / a).max(0.0);
+            if x >= disc {
+                let base = a * x + b;
+                if base > 0.0 {
+                    base.powf(gamma) + c
+                } else {
+                    0.0
+                }
+            } else {
+                c
+            }
+        }
+        3 => {
+            let (a, b, c, d) = (get(1), get(2), get(3), get(4));
+            if x >= d {
+                let base = a * x + b;
+                if base > 0.0 {
+                    base.powf(gamma)
+                } else {
+                    0.0
+                }
+            } else {
+                c * x
+            }
+        }
+        _ => {
+            let (a, b, c, d, e, f) = (get(1), get(2), get(3), get(4), get(5), get(6));
+            if x >= d {
+                let base = a * x + b;
+                if base > 0.0 {
+                    base.powf(gamma) + e
+                } else {
+                    e
+                }
+            } else {
+                c * x + f
+            }
+        }
+    }
+}
+
+/// A parsed Gray profile's kTRC transform (Gray -> Lab/sRGB).
+#[derive(Clone, Debug, PartialEq)]
+pub struct GrayTransform {
+    curve: IccCurve,
+}
+
+impl GrayTransform {
+    /// Parses a Gray profile and its kTRC.  Any other colour space, a
+    /// missing tag or an unsupported curve returns None.
+    pub fn parse(data: &[u8]) -> Option<Self> {
+        if data.len() < 132 || &data[36..40] != b"acsp" || &data[16..20] != b"GRAY" {
+            return None;
+        }
+        let tags = read_u32(data, 128)? as usize;
+        for index in 0..tags {
+            let entry = 132 + index * 12;
+            if data.get(entry..entry + 4)? != b"kTRC" {
+                continue;
+            }
+            let offset = read_u32(data, entry + 4)? as usize;
+            let size = read_u32(data, entry + 8)? as usize;
+            let end = offset.checked_add(size)?;
+            data.get(offset..end)?;
+            return IccCurve::parse_at(data, offset).map(|curve| Self { curve });
+        }
+        None
+    }
+
+    /// kTRC -> linear Y -> D50 XYZ (white point scaled by Y) -> sRGB.
+    pub fn apply(&self, gray: u8) -> [u8; 3] {
+        srgb_bytes(xyz_d50_to_srgb_f32(self.xyz(gray)))
+    }
+
+    /// kTRC -> linear Y -> D50 XYZ -> Lab (v4 scale).
+    pub fn to_pcs(&self, gray: u8) -> [f32; 3] {
+        xyz_d50_to_lab(self.xyz(gray))
+    }
+
+    /// Lab (v4 scale) -> D50 XYZ -> Y -> inverse kTRC -> gray byte.
+    pub fn from_pcs(&self, lab: [f32; 3]) -> Option<u8> {
+        let y = lab_d50_to_xyz(lab)[1];
+        let mut previous = self.curve.eval(0.0);
+        if y <= previous {
+            return Some(0);
+        }
+        for step in 1..=255u8 {
+            let current = self.curve.eval(f32::from(step) / 255.0);
+            if y <= current {
+                let span = current - previous;
+                let fraction = if span.abs() < 1.0e-9 {
+                    0.0
+                } else {
+                    (y - previous) / span
+                };
+                let gray = (f32::from(step - 1) + fraction.clamp(0.0, 1.0)) / 255.0;
+                return Some((gray * 255.0).round().clamp(0.0, 255.0) as u8);
+            }
+            previous = current;
+        }
+        Some(255)
+    }
+
+    fn xyz(&self, gray: u8) -> [f32; 3] {
+        let y = self.curve.eval(f32::from(gray) / 255.0);
+        [D50_WHITE[0] * y, D50_WHITE[1] * y, D50_WHITE[2] * y]
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn curv_gamma(gamma: f32) -> Vec<u8> {
+        let mut tag = Vec::new();
+        tag.extend_from_slice(b"curv");
+        tag.extend_from_slice(&[0u8; 4]);
+        tag.extend_from_slice(&1u32.to_be_bytes());
+        let fixed = (gamma * 256.0).round() as u16;
+        tag.extend_from_slice(&fixed.to_be_bytes());
+        tag
+    }
+
+    fn gray_profile(curve: &[u8]) -> Vec<u8> {
+        let mut data = vec![0u8; 144];
+        data[8..12].copy_from_slice(&0x0210_0000u32.to_be_bytes());
+        data[12..16].copy_from_slice(b"mntr");
+        data[16..20].copy_from_slice(b"GRAY");
+        data[20..24].copy_from_slice(b"XYZ ");
+        data[36..40].copy_from_slice(b"acsp");
+        data[128..132].copy_from_slice(&1u32.to_be_bytes());
+        data[132..136].copy_from_slice(b"kTRC");
+        data[136..140].copy_from_slice(&144u32.to_be_bytes());
+        data[140..144].copy_from_slice(&(curve.len() as u32).to_be_bytes());
+        data.extend_from_slice(curve);
+        data
+    }
+
+    #[test]
+    fn gray_identity_curve_maps_to_linear_luminance() {
+        let profile = gray_profile(&curv_gamma(1.0));
+        let transform = GrayTransform::parse(&profile).expect("parse gray");
+        // gray 128 -> linear Y = 128/255, neutral Lab L ~ 76.18.
+        let lab = transform.to_pcs(128);
+        assert!((lab[0] - 76.18).abs() < 0.5, "{lab:?}");
+        assert!(lab[1].abs() < 0.05 && lab[2].abs() < 0.05, "{lab:?}");
+        let rgb = transform.apply(128);
+        for channel in rgb {
+            assert!((i32::from(channel) - 188).abs() <= 2, "{rgb:?}");
+        }
+        let round_trip = transform.from_pcs(lab).expect("from_pcs");
+        assert!((i32::from(round_trip) - 128).abs() <= 1, "{round_trip}");
+    }
+
+    #[test]
+    fn gray_gamma_curve_endpoints() {
+        let profile = gray_profile(&curv_gamma(2.2));
+        let transform = GrayTransform::parse(&profile).expect("parse gray gamma");
+        assert!(transform.to_pcs(0)[0].abs() < 0.01);
+        assert!((transform.to_pcs(255)[0] - 100.0).abs() < 0.01);
+        assert_eq!(transform.from_pcs([100.0, 0.0, 0.0]), Some(255));
+        assert_eq!(transform.from_pcs([0.0, 0.0, 0.0]), Some(0));
+    }
+
+    #[test]
+    fn gray_rejects_rgb_profile() {
+        assert!(GrayTransform::parse(b"not a profile").is_none());
+    }
 
     #[test]
     fn apple_gamma_profile_matches_lcms() {
