@@ -572,7 +572,7 @@ fn copy_canvas_region(
 /// it has one (otherwise with the device table), then premultiplied again by
 /// the coverage, which both passes agree on because they paint the same
 /// shapes at the same alphas.
-fn combine_cmyk(cmy: &Pixmap, k: &Pixmap, icc: Option<&IccProfile>, out: &mut Pixmap) {
+fn combine_cmyk(cmy: &Pixmap, k: &Pixmap, icc: Option<&IccProfile>, intent: u8, out: &mut Pixmap) {
     for ((pixel, cmy_pixel), k_pixel) in out
         .data_mut()
         .as_chunks_mut::<4>()
@@ -599,7 +599,7 @@ fn combine_cmyk(cmy: &Pixmap, k: &Pixmap, icc: Option<&IccProfile>, out: &mut Pi
             tint(k_pixel[0]),
         ];
         let rgb = match icc {
-            Some(IccProfile::Cmyk(profile)) => profile.apply(cmyk),
+            Some(IccProfile::Cmyk(profile)) => profile.apply_with_intent(cmyk, intent),
             _ => crate::cmyk::to_rgb(cmyk[0], cmyk[1], cmyk[2], cmyk[3]),
         };
         let premultiply = |value: u8| {
@@ -1206,6 +1206,7 @@ fn draw_op(
             matrix,
             tint,
             ink,
+            intent,
             alpha,
             blend,
         } => {
@@ -1216,7 +1217,7 @@ fn draw_op(
             // and MuPDF.  Emulating the hint darkened every CMYK image that
             // had content beneath it, and cost the 125944523 cover band
             // 0.0013 MAE against pdfium.
-            if let Some(base) = decode_image_cached(image, *ink) {
+            if let Some(base) = decode_image_cached(image, *ink, *intent) {
                 let tinted = tint.as_ref().map(|tint| {
                     let mut pixmap = (*base).clone();
                     let red = (tint[0].clamp(0.0, 1.0) * 255.0).round() as u8;
@@ -1389,6 +1390,7 @@ fn draw_op(
                         canvas,
                         image,
                         *ink,
+                        *intent,
                         dest_left,
                         dest_top,
                         dest_w,
@@ -2250,6 +2252,7 @@ fn draw_op(
             cmy,
             k,
             icc,
+            intent,
         } => {
             // Image samples inside the passes are converted into this group's
             // space; the scope restores the outer one on every exit.
@@ -2285,7 +2288,13 @@ fn draw_op(
                 draw_ops_sub_canvas(&mut target, k, group_transform, viewport, None, None)?;
             }
             let mut content = allocate("CMYK group")?;
-            combine_cmyk(&cmy_pixmap, &k_pixmap, icc.as_deref(), &mut content);
+            combine_cmyk(
+                &cmy_pixmap,
+                &k_pixmap,
+                icc.as_deref(),
+                *intent,
+                &mut content,
+            );
             canvas.draw_pixmap(
                 offset_x,
                 offset_y,
@@ -2312,7 +2321,7 @@ fn draw_op(
             // cpdf_imagerenderer.cpp:330-390 DrawPatternImage; pdf.js
             // canvas.js:4080-4120 fills the mask canvas with the pattern
             // using source-in).
-            let Some(stencil_pixmap) = decode_image_cached(stencil, None) else {
+            let Some(stencil_pixmap) = decode_image_cached(stencil, None, 0) else {
                 return Ok(());
             };
             let mut pattern =
@@ -2766,6 +2775,8 @@ struct ImageCacheKey {
     /// 0 for the normal RGB conversion, 1/2 for an isolated CMYK group's ink
     /// passes; the same image decodes to different pixels per pass.
     ink: u8,
+    /// The rendering intent; selects a different ICC LUT for a CMYK image.
+    intent: u8,
 }
 
 struct ImageCacheEntry {
@@ -2885,7 +2896,12 @@ fn arc_addr<T>(value: Option<&Arc<T>>) -> usize {
     value.map_or(0, |value| Arc::as_ptr(value) as *const () as usize)
 }
 
-fn image_cache_key(image: &ImageData, ink: Option<InkPass>, ink_dest: usize) -> ImageCacheKey {
+fn image_cache_key(
+    image: &ImageData,
+    ink: Option<InkPass>,
+    ink_dest: usize,
+    intent: u8,
+) -> ImageCacheKey {
     let (filter, globals) = match &image.filter {
         ImageFilter::Raw => (0u8, 0usize),
         ImageFilter::Dct => (1, 0),
@@ -2941,6 +2957,7 @@ fn image_cache_key(image: &ImageData, ink: Option<InkPass>, ink_dest: usize) -> 
             Some(InkPass::Cmy) => 1,
             Some(InkPass::K) => 2,
         },
+        intent,
     }
 }
 
@@ -2981,7 +2998,7 @@ pub fn clear_image_cache() {
     });
 }
 
-fn decode_image_for_pass(image: &ImageData, ink: Option<InkPass>) -> Option<Pixmap> {
+fn decode_image_for_pass(image: &ImageData, ink: Option<InkPass>, intent: u8) -> Option<Pixmap> {
     let dest = current_ink_dest();
     let link = match dest.as_deref() {
         Some(IccProfile::Cmyk(transform)) => Some(transform),
@@ -2989,7 +3006,7 @@ fn decode_image_for_pass(image: &ImageData, ink: Option<InkPass>) -> Option<Pixm
     };
     match ink {
         Some(pass) if image.color_space == ImageColorSpace::Cmyk => {
-            decode_image_cmyk_ink(image, pass, link)
+            decode_image_cmyk_ink(image, pass, link, intent)
         }
         Some(pass)
             if image.color_space == ImageColorSpace::Indexed
@@ -2997,7 +3014,7 @@ fn decode_image_for_pass(image: &ImageData, ink: Option<InkPass>) -> Option<Pixm
         {
             decode_indexed_cmyk_ink(image, pass)
         }
-        _ => decode_image(image),
+        _ => decode_image(image, intent),
     }
 }
 
@@ -3018,6 +3035,7 @@ fn ink_group_sample(
     image: &ImageData,
     components: [f32; 4],
     dest: Option<&crate::cmyk_icc::CmykIccTransform>,
+    intent: u8,
 ) -> Option<[f32; 4]> {
     let Some(dest) = dest else {
         return Some(components);
@@ -3038,7 +3056,7 @@ fn ink_group_sample(
             sample(components[2]),
             sample(components[3]),
         ],
-        0,
+        intent,
     )?;
     Some([
         f32::from(mapped[0]) / 255.0,
@@ -3052,6 +3070,7 @@ fn decode_image_cmyk_ink(
     image: &ImageData,
     pass: InkPass,
     dest: Option<&crate::cmyk_icc::CmykIccTransform>,
+    intent: u8,
 ) -> Option<Pixmap> {
     let matte = image.matte.as_deref().filter(|matte| matte.len() >= 4);
     let mask = if matte.is_some() {
@@ -3081,7 +3100,7 @@ fn decode_image_cmyk_ink(
                     let alpha = mask_alpha(mask.as_ref(), index % width, index / width, width, height);
                     components = unmatt(components, alpha, matte);
                 }
-                let Some(components) = ink_group_sample(image, components, dest) else {
+                let Some(components) = ink_group_sample(image, components, dest, intent) else {
                     return None;
                 };
                 push_ink_pixel(&mut rgba, pass, components);
@@ -3125,7 +3144,7 @@ fn decode_image_cmyk_ink(
                     let alpha = mask_alpha(mask.as_ref(), index % width, index / width, width, height);
                     components = unmatt(components, alpha, matte);
                 }
-                let Some(components) = ink_group_sample(image, components, dest) else {
+                let Some(components) = ink_group_sample(image, components, dest, intent) else {
                     return None;
                 };
                 push_ink_pixel(&mut rgba, pass, components);
@@ -3157,7 +3176,7 @@ fn decode_image_cmyk_ink(
                     let alpha = mask_alpha(mask.as_ref(), index % width, index / width, width, height);
                     components = unmatt(components, alpha, matte);
                 }
-                let Some(components) = ink_group_sample(image, components, dest) else {
+                let Some(components) = ink_group_sample(image, components, dest, intent) else {
                     return None;
                 };
                 push_ink_pixel(&mut rgba, pass, components);
@@ -3257,12 +3276,12 @@ fn push_ink_pixel(rgba: &mut Vec<u8>, pass: InkPass, components: [f32; 4]) {
     ]);
 }
 
-fn decode_image_cached(image: &ImageData, ink: Option<InkPass>) -> Option<Arc<Pixmap>> {
+fn decode_image_cached(image: &ImageData, ink: Option<InkPass>, intent: u8) -> Option<Arc<Pixmap>> {
     // A capped decode is smaller than the cached full-resolution pixmap;
     // never read the full version (wrong size for the thumbnail) and never
     // store the small one over the full-res entry.
     if image_decode_cap().is_some() {
-        return decode_image_for_pass(image, ink).map(Arc::new);
+        return decode_image_for_pass(image, ink, intent).map(Arc::new);
     }
     let dest = current_ink_dest();
     let key = image_cache_key(
@@ -3270,6 +3289,7 @@ fn decode_image_cached(image: &ImageData, ink: Option<InkPass>) -> Option<Arc<Pi
         ink,
         dest.as_ref()
             .map_or(0, |profile| Arc::as_ptr(profile) as usize),
+        intent,
     );
     let hit = IMAGE_CACHE.with(|cache| {
         let mut cache = cache.borrow_mut();
@@ -3290,7 +3310,7 @@ fn decode_image_cached(image: &ImageData, ink: Option<InkPass>) -> Option<Arc<Pi
     if hit.is_some() {
         return hit;
     }
-    let pixmap = Arc::new(decode_image_for_pass(image, ink)?);
+    let pixmap = Arc::new(decode_image_for_pass(image, ink, intent)?);
     let bytes = pixmap.data().len();
     let data = Arc::downgrade(&image.data);
     // Very large images stay uncached: one of them would exceed the budget
@@ -3359,13 +3379,13 @@ fn image_component_count(image: &ImageData) -> usize {
 /// masked-image renderer stretches independently (pdfium
 /// DrawMaskedImage, cpdf_imagerenderer.cpp:379-427 renders the image and
 /// the mask as two separate stretch passes over the device rect).
-fn decode_image_base(image: &ImageData) -> Option<Pixmap> {
+fn decode_image_base(image: &ImageData, intent: u8) -> Option<Pixmap> {
     let bytes = u64::from(image.width) * u64::from(image.height) * 4;
     let pixels = u64::from(image.width) * u64::from(image.height);
     if bytes > IMAGE_DECODE_BUDGET_BYTES || pixels > IMAGE_DECODE_MAX_PIXELS {
         return None;
     }
-    let (width, height, mut rgba) = decode_image_rgba(image)?;
+    let (width, height, mut rgba) = decode_image_rgba(image, intent)?;
     // Decoders emit straight alpha; fold it like decode_image does (the
     // base is opaque, so this is a no-op for well-formed images).
     for pixel in rgba.as_chunks_mut::<4>().0 {
@@ -3395,7 +3415,7 @@ fn decode_image_mask_pixels(image: &ImageData) -> Option<Pixmap> {
     if bytes > IMAGE_DECODE_BUDGET_BYTES || pixels > IMAGE_DECODE_MAX_PIXELS {
         return None;
     }
-    let (width, height, mut rgba) = decode_image_rgba(smask)?;
+    let (width, height, mut rgba) = decode_image_rgba(smask, 0)?;
     for pixel in rgba.as_chunks_mut::<4>().0 {
         // Gray decoders fill rgb equally; force full opacity so the mask
         // byte rides unchanged through the stretch.
@@ -3535,6 +3555,7 @@ fn draw_smask_image_exact(
     canvas: &mut tiny_skia::PixmapMut<'_>,
     image: &ImageData,
     ink: Option<InkPass>,
+    intent: u8,
     dest_left: f32,
     dest_top: f32,
     dest_w: u32,
@@ -3556,8 +3577,8 @@ fn draw_smask_image_exact(
         _ => None,
     };
     let base = match ink {
-        Some(pass) => decode_image_cmyk_ink(image, pass, link),
-        None => decode_image_base(image),
+        Some(pass) => decode_image_cmyk_ink(image, pass, link, intent),
+        None => decode_image_base(image, intent),
     };
     let Some(base) = base else {
         return false;
@@ -3617,7 +3638,9 @@ fn draw_smask_image_exact(
             .matte
             .as_ref()
             .filter(|matte| matte.len() == image_component_count(image))
-            .map(|matte| matte_rgb(image, matte).map(|value| value.round().clamp(0.0, 255.0) as i32))
+            .map(|matte| {
+                matte_rgb(image, matte, intent).map(|value| value.round().clamp(0.0, 255.0) as i32)
+            })
     };
     let base_data = out.data_mut().as_chunks_mut::<4>().0;
     let mask_data = stretched_mask.data().as_chunks::<4>().0;
@@ -3702,7 +3725,7 @@ fn decode_stencil_pixels(stencil: &ImageData) -> Option<Pixmap> {
     if bytes > IMAGE_DECODE_BUDGET_BYTES || pixels > IMAGE_DECODE_MAX_PIXELS {
         return None;
     }
-    let (width, height, mut rgba) = decode_image_rgba(stencil)?;
+    let (width, height, mut rgba) = decode_image_rgba(stencil, 0)?;
     // The stencil decode already carries the polarity in the alpha channel
     // (a 0 sample paints -> alpha 255); the rgb bytes are white filler.
     let size = IntSize::from_wh(width, height)?;
@@ -3715,7 +3738,7 @@ fn decode_stencil_pixels(stencil: &ImageData) -> Option<Pixmap> {
     Some(pixmap)
 }
 
-fn decode_image(image: &ImageData) -> Option<Pixmap> {
+fn decode_image(image: &ImageData, intent: u8) -> Option<Pixmap> {
     // The budget check runs before any allocation, from the declared
     // dimensions alone: w*h*4 with u64 math (the corrupt-dims corpus has
     // inputs declaring near-u32 sizes that would overflow u32 math).
@@ -3728,9 +3751,9 @@ fn decode_image(image: &ImageData) -> Option<Pixmap> {
     if bytes > IMAGE_DECODE_BUDGET_BYTES || pixels > IMAGE_DECODE_MAX_PIXELS {
         return None;
     }
-    let (width, height, mut rgba) = decode_image_rgba(image)?;
+    let (width, height, mut rgba) = decode_image_rgba(image, intent)?;
     if let Some(smask) = &image.smask {
-        let (mask_width, mask_height, mask) = decode_image_rgba(smask)?;
+        let (mask_width, mask_height, mask) = decode_image_rgba(smask, intent)?;
         for y in 0..height {
             let my = (y as u64 * mask_height as u64 / height as u64) as u32;
             for x in 0..width {
@@ -3744,7 +3767,7 @@ fn decode_image(image: &ImageData) -> Option<Pixmap> {
     } else if let Some(stencil) = &image.mask_image {
         // A /Mask stencil: the decoded alpha already encodes the stencil
         // polarity (a 0 sample paints).
-        let (mask_width, mask_height, mask) = decode_image_rgba(stencil)?;
+        let (mask_width, mask_height, mask) = decode_image_rgba(stencil, intent)?;
         for y in 0..height {
             let my = (y as u64 * mask_height as u64 / height as u64) as u32;
             for x in 0..width {
@@ -3762,7 +3785,7 @@ fn decode_image(image: &ImageData) -> Option<Pixmap> {
         // the preblend before tiny-skia premultiplies: pdfium
         // cpdf_imagerenderer.cpp:292-312; pdf.js image.js:737-772 (an
         // alpha of 0 is treated as white paper).
-        let matte_rgb = matte_rgb(image, matte);
+        let matte_rgb = matte_rgb(image, matte, intent);
         for pixel in rgba.as_chunks_mut::<4>().0 {
             let alpha = u32::from(pixel[3]);
             if alpha == 0 {
@@ -3799,8 +3822,8 @@ fn decode_image(image: &ImageData) -> Option<Pixmap> {
     Some(pixmap)
 }
 
-fn decode_image_rgba(image: &ImageData) -> Option<(u32, u32, Vec<u8>)> {
-    let (width, height, mut rgba) = decode_image_rgba_inner(image)?;
+fn decode_image_rgba(image: &ImageData, intent: u8) -> Option<(u32, u32, Vec<u8>)> {
+    let (width, height, mut rgba) = decode_image_rgba_inner(image, intent)?;
     // Image codecs return 8-bit samples; apply /Decode to Gray/RGB results
     // after the codec so inverting arrays work for DCT/JPX too.  CMYK was
     // already converted; Indexed does not use a codec.
@@ -3888,26 +3911,26 @@ fn decode_image_rgba(image: &ImageData) -> Option<(u32, u32, Vec<u8>)> {
 /// Converts one CMYK sample to RGB.  A four-channel `/ICCBased` profile takes
 /// precedence over the device conversion, matching how a three-channel
 /// profile replaces the device RGB space.
-fn cmyk_rgb(image: &ImageData, cmyk: [u8; 4]) -> [u8; 3] {
+fn cmyk_rgb(image: &ImageData, cmyk: [u8; 4], intent: u8) -> [u8; 3] {
     match image.icc.as_deref() {
-        Some(IccProfile::Cmyk(profile)) => profile.apply(cmyk),
+        Some(IccProfile::Cmyk(profile)) => profile.apply_with_intent(cmyk, intent),
         _ => crate::cmyk::to_rgb(cmyk[0], cmyk[1], cmyk[2], cmyk[3]),
     }
 }
 
-fn decode_image_rgba_inner(image: &ImageData) -> Option<(u32, u32, Vec<u8>)> {
+fn decode_image_rgba_inner(image: &ImageData, intent: u8) -> Option<(u32, u32, Vec<u8>)> {
     match image.filter {
-        ImageFilter::Dct => decode_dct_image_rgba(image),
+        ImageFilter::Dct => decode_dct_image_rgba(image, intent),
         ImageFilter::Jbig2 { ref globals } => {
             decode_jbig2_image_rgba(image, globals.as_ref().map(|data| data.as_slice()))
         }
-        ImageFilter::Jpx => decode_jpx_image_rgba(image),
+        ImageFilter::Jpx => decode_jpx_image_rgba(image, intent),
         ImageFilter::Ccitt {
             k,
             columns,
             black_is_1,
         } => decode_ccitt_image_rgba(image, k, columns, black_is_1),
-        ImageFilter::Raw => decode_raw_image_rgba(image),
+        ImageFilter::Raw => decode_raw_image_rgba(image, intent),
     }
 }
 
@@ -3929,7 +3952,7 @@ fn decode_ccitt_image_rgba(
     let mut raw = image.clone();
     raw.data = Arc::new(bits);
     raw.filter = ImageFilter::Raw;
-    decode_raw_image_rgba(&raw)
+    decode_raw_image_rgba(&raw, 0)
 }
 
 /// Runs the Group 4 decoder and packs the transition lists into 1-bit rows,
@@ -4103,7 +4126,7 @@ fn jpeg_has_adobe_marker(data: &[u8]) -> bool {
     false
 }
 
-fn decode_dct_image_rgba(image: &ImageData) -> Option<(u32, u32, Vec<u8>)> {
+fn decode_dct_image_rgba(image: &ImageData, intent: u8) -> Option<(u32, u32, Vec<u8>)> {
     let cap = image_decode_cap();
     let (pixels, width, height, pixel_format) =
         decode_jpeg(image.data.as_slice(), cap, image.lab).or_else(|| {
@@ -4144,7 +4167,7 @@ fn decode_dct_image_rgba(image: &ImageData) -> Option<(u32, u32, Vec<u8>)> {
                 } else {
                     (pixel[0], pixel[1], pixel[2], pixel[3])
                 };
-                let rgb = cmyk_rgb(image, [c, m, y, k]);
+                let rgb = cmyk_rgb(image, [c, m, y, k], intent);
                 rgba.extend_from_slice(&[rgb[0], rgb[1], rgb[2], 255]);
             }
         }
@@ -4212,7 +4235,7 @@ fn decode_jbig2_image_rgba(
     Some((width, height, rgba))
 }
 
-fn decode_jpx_image_rgba(image: &ImageData) -> Option<(u32, u32, Vec<u8>)> {
+fn decode_jpx_image_rgba(image: &ImageData, intent: u8) -> Option<(u32, u32, Vec<u8>)> {
     let settings = hayro_jpeg2000::DecodeSettings::default();
     let jpx = hayro_jpeg2000::Image::new(image.data.as_slice(), &settings).ok()?;
     let width = jpx.width();
@@ -4230,7 +4253,7 @@ fn decode_jpx_image_rgba(image: &ImageData) -> Option<(u32, u32, Vec<u8>)> {
     for pixel in samples.chunks_exact(channels) {
         let color = match components {
             1 => [pixel[0], pixel[0], pixel[0]],
-            4 => cmyk_rgb(image, [pixel[0], pixel[1], pixel[2], pixel[3]]),
+            4 => cmyk_rgb(image, [pixel[0], pixel[1], pixel[2], pixel[3]], intent),
             _ => [pixel[0], pixel[1], pixel[2]],
         };
         let alpha = if has_alpha { pixel[components] } else { 255 };
@@ -4241,7 +4264,7 @@ fn decode_jpx_image_rgba(image: &ImageData) -> Option<(u32, u32, Vec<u8>)> {
 
 /// Convert `/SMask /Matte` components (in the parent image's colour space)
 /// to the RGB triple the unpremultiply formula works in.
-fn matte_rgb(image: &ImageData, matte: &[f32]) -> [f32; 3] {
+fn matte_rgb(image: &ImageData, matte: &[f32], intent: u8) -> [f32; 3] {
     let component = |index: usize| matte.get(index).copied().unwrap_or(0.0).clamp(0.0, 1.0);
     match image.color_space {
         ImageColorSpace::Gray => {
@@ -4262,6 +4285,7 @@ fn matte_rgb(image: &ImageData, matte: &[f32]) -> [f32; 3] {
                     (component(2) * 255.0).round() as u8,
                     (component(3) * 255.0).round() as u8,
                 ],
+                intent,
             );
             [f32::from(rgb[0]), f32::from(rgb[1]), f32::from(rgb[2])]
         }
@@ -4325,7 +4349,7 @@ fn decoded_index(image: &ImageData, sample: u32, maximum: u32, palette_len: usiz
     (index.max(0.0) as usize).min(palette_len.saturating_sub(1))
 }
 
-fn decode_raw_image_rgba(image: &ImageData) -> Option<(u32, u32, Vec<u8>)> {
+fn decode_raw_image_rgba(image: &ImageData, intent: u8) -> Option<(u32, u32, Vec<u8>)> {
     let width = image.width as usize;
     let height = image.height as usize;
     let bits = image.bits_per_component as usize;
@@ -4342,7 +4366,7 @@ fn decode_raw_image_rgba(image: &ImageData) -> Option<(u32, u32, Vec<u8>)> {
         return None;
     }
     if bits == 8 {
-        return decode_raw_image_rgba_8(image, width, height, components);
+        return decode_raw_image_rgba_8(image, width, height, components, intent);
     }
     let maximum = (1u32 << bits) - 1;
     let mut rgba = Vec::with_capacity(width * height * 4);
@@ -4455,6 +4479,7 @@ fn decode_raw_image_rgba_8(
     width: usize,
     height: usize,
     components: usize,
+    intent: u8,
 ) -> Option<(u32, u32, Vec<u8>)> {
     let row_bytes = width * components;
     if image.data.len() < row_bytes * height {
@@ -4480,7 +4505,7 @@ fn decode_raw_image_rgba_8(
             }
             ImageColorSpace::Cmyk => {
                 for sample in samples.chunks_exact(4) {
-                    let rgb = cmyk_rgb(image, [sample[0], sample[1], sample[2], sample[3]]);
+                    let rgb = cmyk_rgb(image, [sample[0], sample[1], sample[2], sample[3]], intent);
                     rgba.extend_from_slice(&[rgb[0], rgb[1], rgb[2], 255]);
                 }
             }
@@ -4581,7 +4606,7 @@ fn decode_raw_image_rgba_8(
                             sample[component]
                         }
                     };
-                    let rgb = cmyk_rgb(image, [value(0), value(1), value(2), value(3)]);
+                    let rgb = cmyk_rgb(image, [value(0), value(1), value(2), value(3)], intent);
                     rgba.extend_from_slice(&[rgb[0], rgb[1], rgb[2], 255]);
                 }
             }
@@ -5084,11 +5109,11 @@ mod tests {
             icc,
             interpolate: false,
         };
-        let (_, _, device) = decode_image_rgba(&image(None)).expect("device decode");
+        let (_, _, device) = decode_image_rgba(&image(None), 0).expect("device decode");
         assert_eq!(&device[..3], &crate::cmyk::to_rgb(0, 0, 0, 255));
         let cmyk = crate::IccProfile::Cmyk(profile.clone());
         let (_, _, converted) =
-            decode_image_rgba(&image(Some(Arc::new(cmyk)))).expect("icc decode");
+            decode_image_rgba(&image(Some(Arc::new(cmyk))), 0).expect("icc decode");
         assert_eq!(&converted[..3], &profile.apply([0, 0, 0, 255]));
         assert_ne!(&converted[..3], &device[..3]);
     }
@@ -5201,6 +5226,7 @@ mod tests {
                 matrix: [1.0, 0.0, 0.0, 1.0, 0.0, 0.0],
                 tint: None,
                 ink: None,
+                intent: 0,
                 alpha: 1.0,
                 blend: crate::BlendMode::Normal,
             }],
@@ -5441,12 +5467,12 @@ mod tests {
             interpolate: false,
         };
         // Normal decode populates the cache.
-        let cached = decode_image_cached(&image, None).expect("decodes");
+        let cached = decode_image_cached(&image, None, 0).expect("decodes");
         let before = image_cache_bytes();
         assert!(before > 0);
 
         // A bypass decode of the same image still reads from the cache.
-        let hit = with_image_cache_disabled(|| decode_image_cached(&image, None).expect("read"));
+        let hit = with_image_cache_disabled(|| decode_image_cached(&image, None, 0).expect("read"));
         assert!(Arc::ptr_eq(&cached, &hit));
         assert_eq!(image_cache_bytes(), before, "bypass read grew the cache");
 
@@ -5457,7 +5483,7 @@ mod tests {
             ..image.clone()
         };
         with_image_cache_disabled(|| {
-            decode_image_cached(&other, None).expect("decodes but not cached");
+            decode_image_cached(&other, None, 0).expect("decodes but not cached");
         });
         assert_eq!(image_cache_bytes(), before, "bypass insert grew the cache");
 
@@ -5467,7 +5493,7 @@ mod tests {
             data: Arc::new(vec![0, 0, 255, 255, 0, 0]),
             ..image.clone()
         };
-        decode_image_cached(&third, None).expect("decodes and caches");
+        decode_image_cached(&third, None, 0).expect("decodes and caches");
         assert!(image_cache_bytes() > before, "normal decode did not insert");
     }
 
@@ -5491,14 +5517,14 @@ mod tests {
             icc: None,
             interpolate: false,
         };
-        let first = decode_image_cached(&image, None).expect("decodes");
-        let second = decode_image_cached(&image, None).expect("cached");
+        let first = decode_image_cached(&image, None, 0).expect("decodes");
+        let second = decode_image_cached(&image, None, 0).expect("cached");
         assert!(Arc::ptr_eq(&first, &second));
 
         // A different data buffer is a different image, not a cache hit.
         let mut other = image.clone();
         other.data = Arc::new(other.data.as_ref().clone());
-        let third = decode_image_cached(&other, None).expect("decodes");
+        let third = decode_image_cached(&other, None, 0).expect("decodes");
         assert!(!Arc::ptr_eq(&first, &third));
     }
 
@@ -5530,6 +5556,7 @@ mod tests {
                     matrix,
                     tint: None,
                     ink: None,
+                    intent: 0,
                     alpha: 1.0,
                     blend: crate::BlendMode::Normal,
                 }],
@@ -5577,7 +5604,7 @@ mod tests {
             icc: None,
             interpolate: false,
         };
-        let (_, _, rgba) = decode_image_rgba(&image).expect("decodes");
+        let (_, _, rgba) = decode_image_rgba(&image, 0).expect("decodes");
         assert_eq!(rgba, vec![255, 255, 255, 0, 255, 255, 255, 255]);
 
         let inverted = ImageData { lab: false,
@@ -5585,7 +5612,7 @@ mod tests {
             decode: Some(Arc::new(vec![1.0, 0.0])),
             ..image
         };
-        let (_, _, rgba) = decode_image_rgba(&inverted).expect("decodes");
+        let (_, _, rgba) = decode_image_rgba(&inverted, 0).expect("decodes");
         assert_eq!(rgba, vec![255, 255, 255, 255, 255, 255, 255, 0]);
     }
 
@@ -5622,6 +5649,7 @@ mod tests {
                 matrix: [0.0, -100.0, -0.5, 0.0, 50.0, 150.0],
                 tint: Some([0.0, 0.0, 0.0, 1.0]),
                 ink: None,
+                intent: 0,
                 alpha: 1.0,
                 blend: crate::BlendMode::Normal,
             }],
@@ -5677,7 +5705,7 @@ mod tests {
             icc: None,
             interpolate: false,
         };
-        let (width, height, rgba) = decode_image_rgba(&image).expect("decodes");
+        let (width, height, rgba) = decode_image_rgba(&image, 0).expect("decodes");
         assert_eq!((width, height), (4958, 52));
         // The strip starts with eight clear bits, which /Decode [1 0] turns
         // white; a second application would make it black.
@@ -5717,7 +5745,7 @@ mod tests {
             icc: None,
             interpolate: false,
         };
-        assert!(decode_image_rgba(&image).is_none());
+        assert!(decode_image_rgba(&image, 0).is_none());
     }
 
     /// The 8x8 stencil of the tiling pattern in the corpus page
@@ -5751,7 +5779,7 @@ mod tests {
             interpolate: false,
         };
         let painted = |image: &ImageData| -> Vec<String> {
-            let (width, height, rgba) = decode_image_rgba(image).expect("decodes");
+            let (width, height, rgba) = decode_image_rgba(image, 0).expect("decodes");
             assert_eq!((width, height), (8, 8));
             rgba.as_chunks::<4>()
                 .0
@@ -5817,6 +5845,7 @@ mod tests {
                 matrix: [1.0, 0.0, 0.0, 1.0, 0.0, 0.0],
                 tint: Some([1.0, 0.0, 0.0, 1.0]),
                 ink: None,
+                intent: 0,
                 alpha: 1.0,
                 blend: crate::BlendMode::Normal,
             }],
@@ -5859,7 +5888,7 @@ mod tests {
             icc: None,
             interpolate: false,
         };
-        let (_, _, rgba) = decode_image_rgba(&image).expect("decodes");
+        let (_, _, rgba) = decode_image_rgba(&image, 0).expect("decodes");
         assert_eq!(rgba, vec![0, 0, 0, 255, 255, 255, 255, 255]);
     }
 
@@ -5883,7 +5912,7 @@ mod tests {
             icc: None,
             interpolate: false,
         };
-        let (_, _, rgba) = decode_image_rgba(&image).expect("decodes");
+        let (_, _, rgba) = decode_image_rgba(&image, 0).expect("decodes");
         assert_eq!(rgba, vec![255, 0, 0, 0, 0, 255, 0, 255]);
     }
 
@@ -5925,7 +5954,7 @@ mod tests {
             icc: None,
             interpolate: false,
         };
-        let pixmap = decode_image(&image).expect("decodes");
+        let pixmap = decode_image(&image, 0).expect("decodes");
         assert_eq!(pixmap.data()[3], 255);
     }
 
@@ -5949,7 +5978,7 @@ mod tests {
             icc: None,
             interpolate: false,
         };
-        let (_, _, rgba) = decode_image_rgba(&image).expect("decodes");
+        let (_, _, rgba) = decode_image_rgba(&image, 0).expect("decodes");
         assert_eq!(rgba, vec![0, 0, 0, 0, 0, 255, 0, 255]);
     }
 
@@ -6174,7 +6203,7 @@ mod tests {
             vec![200, 100, 50],
             Some(Arc::new(mask)),
         );
-        let pixmap = decode_image(&image).unwrap();
+        let pixmap = decode_image(&image, 0).unwrap();
         let pixel = &pixmap.data()[..4];
         // tiny-skia expects premultiplied RGBA: with the /SMask alpha at 128
         // the colour channels must fold down or compositing reads garbage.
@@ -6210,6 +6239,7 @@ mod tests {
             matrix: [1.0, 0.0, 0.0, 1.0, 0.0, 0.0],
             tint: None,
             ink: None,
+            intent: 0,
             alpha: 1.0,
             blend: crate::BlendMode::Normal,
         };
@@ -6280,6 +6310,7 @@ mod tests {
             matrix: [1.0, 0.0, 0.0, 1.0, 0.0, 0.0],
             tint: None,
             ink: None,
+            intent: 0,
             alpha: 1.0,
             blend: crate::BlendMode::Normal,
         };
@@ -6913,6 +6944,7 @@ mod tests {
                     matrix: [32.0, 0.0, 0.0, 32.0, 10.0, 423.0],
                     tint: None,
                     ink: None,
+                    intent: 0,
                     alpha: 1.0,
                     blend: crate::BlendMode::Normal,
                 }],
@@ -7153,6 +7185,7 @@ mod tests {
                         matrix: [10.0, 0.0, 0.0, 20.0, 0.0, 0.0],
                         tint: None,
                         ink: None,
+                        intent: 0,
                         alpha: 1.0,
                         blend: crate::BlendMode::Normal,
                     },
@@ -7468,6 +7501,7 @@ mod tests {
                 page_rect([0.0, 0.0, 0.0, 1.0], crate::BlendMode::Difference),
             ],
             icc: None,
+            intent: 0,
         }]);
         let [r, g, b] = crate::cmyk::to_rgb(255, 0, 255, 0);
         assert_eq!(tinted[..3], [r, g, b], "{tinted:?}");
@@ -7489,6 +7523,7 @@ mod tests {
                 cmy: vec![page_rect([1.0, 1.0, 1.0, 1.0], crate::BlendMode::Normal)],
                 k: vec![page_rect([0.0, 0.0, 0.0, 1.0], crate::BlendMode::Normal)],
                 icc,
+                intent: 0,
             }])
         };
         let device = group(None);
@@ -7710,13 +7745,13 @@ mod tests {
         };
         // (64 - 0) * 255 / 128 = 128; premultiplied by the 50% mask = 64.
         // Without /Matte the premultiplied value would be 32.
-        let unmatted = decode_image(&image(64, Some(Arc::new(vec![0.0, 0.0, 0.0])))).unwrap();
+        let unmatted = decode_image(&image(64, Some(Arc::new(vec![0.0, 0.0, 0.0]))), 0).unwrap();
         assert_eq!(unmatted.data()[0], 64);
         assert_eq!(unmatted.data()[3], 128);
 
         // (200 - 127.5) * 255 / 128 + 127.5 = 272, clamped to 255 and
         // premultiplied to 128.
-        let clamped = decode_image(&image(200, Some(Arc::new(vec![0.5, 0.5, 0.5])))).unwrap();
+        let clamped = decode_image(&image(200, Some(Arc::new(vec![0.5, 0.5, 0.5]))), 0).unwrap();
         assert_eq!(clamped.data()[0], 128);
     }
     #[test]
@@ -7748,11 +7783,11 @@ mod tests {
             icc: None,
             interpolate: false,
         };
-        let capped = super::with_image_decode_cap(Some(8), || decode_image(&image))
+        let capped = super::with_image_decode_cap(Some(8), || decode_image(&image, 0))
             .expect("capped decode");
         assert_eq!((capped.width(), capped.height()), (8, 8));
         // Uncapped: the full 64x64 decode.
-        let full = super::with_image_decode_cap(None, || decode_image(&image))
+        let full = super::with_image_decode_cap(None, || decode_image(&image, 0))
             .expect("full decode");
         assert_eq!((full.width(), full.height()), (64, 64));
         // The invariant that matters: a capped decode is the downsample of
@@ -7790,9 +7825,9 @@ mod tests {
             icc: None,
             interpolate: false,
         };
-        assert!(super::decode_image(&image).is_none());
+        assert!(super::decode_image(&image, 0).is_none());
         // Same via the capped path: the budget dominates the downsample.
-        assert!(super::with_image_decode_cap(Some(8), || decode_image(&image)).is_none());
+        assert!(super::with_image_decode_cap(Some(8), || decode_image(&image, 0)).is_none());
 
         // Pixel-area cap: 4096x4096 = 16.7M px (67MB RGBA passes the byte
         // check) must still be rejected before allocation.
@@ -7803,7 +7838,7 @@ mod tests {
             data: Arc::new(vec![0u8; 16]),
             ..image
         };
-        assert!(super::decode_image(&image).is_none());
+        assert!(super::decode_image(&image, 0).is_none());
     }
 
     #[test]
@@ -7941,6 +7976,7 @@ mod tests {
                 matrix: [0.0, -40.0, 40.0, 0.0, 60.0, 140.0],
                 tint: None,
                 ink: None,
+                intent: 0,
                 alpha: 1.0,
                 blend: crate::BlendMode::Normal,
             }],
@@ -8024,9 +8060,9 @@ mod jpx_cmyk_tests {
             icc: None,
             interpolate: false,
         };
-        let cmy = decode_image_cmyk_ink(&image, InkPass::Cmy, None).expect("cmy pass");
+        let cmy = decode_image_cmyk_ink(&image, InkPass::Cmy, None, 0).expect("cmy pass");
         assert_eq!(&cmy.data()[..4], &[255, 0, 255, 255]);
-        let k = decode_image_cmyk_ink(&image, InkPass::K, None).expect("k pass");
+        let k = decode_image_cmyk_ink(&image, InkPass::K, None, 0).expect("k pass");
         assert_eq!(&k.data()[..4], &[255, 255, 255, 255]);
     }
 }

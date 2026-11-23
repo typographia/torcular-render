@@ -259,8 +259,8 @@ pub struct ShadingData {
     /// buffers follow identical subdivision and coverage.
     pub cmyk_pixels: Option<Arc<Vec<u8>>>,
     /// The `/ICCBased` profile behind the shading's colour space, if any.
-    /// The ink passes repaint `cmyk_stops`/`cmyk_pixels` only when this is
-    /// the group's own profile; a different profile would need a PCS link.
+    /// When it differs from the group's profile the interpreter links the
+    /// samples through the PCS before painting an ink pass.
     pub icc: Option<Arc<IccProfile>>,
 }
 
@@ -440,6 +440,9 @@ pub enum DrawOp {
         /// a DeviceCMYK image can carry one; the renderer complements its
         /// samples instead of converting them to RGB.
         ink: Option<InkPass>,
+        /// The rendering intent ("ri") in force at Do; selects the ICC LUT
+        /// when the image carries a CMYK /ICCBased profile.
+        intent: u8,
         alpha: f32,
         blend: BlendMode,
     },
@@ -502,6 +505,9 @@ pub enum DrawOp {
         /// The `/ICCBased` profile behind a CMYK group /CS, if any.  The
         /// combined tints convert through it instead of the device table.
         icc: Option<Arc<IccProfile>>,
+        /// The rendering intent in force where the group's form was invoked;
+        /// selects the ICC LUT used to combine the two passes.
+        intent: u8,
     },
     /// A soft-masked group.  `mask` is a display list rendered to a mask.
     SoftMask {
@@ -798,6 +804,7 @@ mod tests {
                 matrix: [0.0, 1.0, -1.0, 0.0, 0.0, 0.0],
                 tint: None,
                 ink: None,
+                intent: 0,
                 alpha: 1.0,
                 blend: BlendMode::Normal,
             });
