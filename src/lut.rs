@@ -50,6 +50,10 @@ pub(crate) struct Clut {
     pub(crate) grid: Vec<usize>,
     pub(crate) output_channels: usize,
     pub(crate) data: Samples,
+    /// lcms switches an output LUT with a Lab PCS to trilinear interpolation
+    /// (cmsio1.c:518-534, 620-624); the default for every other table is
+    /// tetrahedral for three inputs.
+    pub(crate) trilinear: bool,
 }
 
 /// CLUT samples: the integer tags store normalised [0, 1] values in the range
@@ -78,6 +82,16 @@ pub(crate) struct Matrix {
 }
 
 impl Lut {
+    /// Switches the CLUT stages to trilinear interpolation, as lcms does for
+    /// output LUTs indexed by Lab (cmsio1.c:518-534).
+    pub(crate) fn use_trilinear_clut(&mut self) {
+        for stage in &mut self.stages {
+            if let Stage::Clut(clut) = stage {
+                clut.trilinear = true;
+            }
+        }
+    }
+
     /// Runs the stage sequence on a normalised input vector.
     pub(crate) fn eval(&self, input: &[f32]) -> Vec<f32> {
         let mut value = input.to_vec();
@@ -195,6 +209,7 @@ impl Clut {
         // blend of two tetrahedral slices for four inputs
         // (cmsintrp.c TetrahedralInterpFloat / Eval4InputsFloat).
         match channels {
+            3 if self.trilinear => self.eval_multilinear(input, &strides),
             3 => self.eval_tetra3(input, &self.grid, &strides, 0),
             4 => {
                 let last = (self.grid[0] - 1) as f32;
@@ -634,6 +649,7 @@ fn read_clut_u8(
         grid: grid.to_vec(),
         output_channels,
         data: Samples::U16(entries),
+        trilinear: false,
     })
 }
 
@@ -656,11 +672,14 @@ fn read_clut_u16(
         grid: grid.to_vec(),
         output_channels,
         data: Samples::U16(entries),
+        trilinear: false,
     })
 }
 
 /// Parses the mAB/mBA CLUT element: 16 grid bytes, a precision byte, three
-/// reserved bytes, then the data (lcms cmstypes.c ReadCLUT).
+/// reserved bytes, then the data (lcms cmstypes.c ReadCLUT).  ICC.1 10.10
+/// defines only 1- and 2-byte precision; lcms aborts the tag read for any
+/// other value (cmstypes.c:2641-2666), and so does this parser.
 fn read_clut_element(
     data: &[u8],
     offset: usize,
@@ -707,6 +726,7 @@ fn read_clut_element(
         grid,
         output_channels,
         data: Samples::U16(entries),
+        trilinear: false,
     })
 }
 
@@ -882,6 +902,7 @@ fn read_mpe_clut(data: &[u8], offset: usize) -> Option<Clut> {
         grid,
         output_channels,
         data: Samples::F32(entries),
+        trilinear: false,
     })
 }
 
@@ -1243,7 +1264,7 @@ fn detect_black_point(
     // A v2 output CMYK profile discounts ink limiting with a perceptual
     // round trip (cmssamp.c:151-186 and 313-317).
     if intent == 1 && class == b"prtr" && device == DeviceKind::Cmyk {
-        return perceptual_black_roundtrip(a2b, a2b_float, b2a, b2a_float);
+        return perceptual_black_roundtrip(version, a2b, a2b_float, b2a, b2a_float);
     }
     // BlackPointAsDarkerColorant (cmssamp.c:64-147).
     let Some(lut) = tagged_lut(a2b, a2b_float, usize::from(intent)) else {
@@ -1264,29 +1285,287 @@ fn detect_black_point(
     lab_d50_to_xyz([lightness, lab[1], lab[2]])
 }
 
+/// lcms `cmsDetectDestinationBlackPoint` (cmssamp.c:399-596) for intents
+/// 0/1/2, in D50 XYZ.  This is Adobe's published black point compensation
+/// algorithm: a Lab ramp is pushed through the profile round trip and the
+/// black point is either the initial guess (when the mid range is straight)
+/// or the vertex of a least-squares quadratic fitted to the shadow ramp.
+pub(crate) fn detect_destination_black_points(
+    device: DeviceKind,
+    version: u32,
+    class: &[u8; 4],
+    a2b: &[Option<Lut>; 3],
+    a2b_float: &[Option<Lut>; 4],
+    b2a: &[Option<Lut>; 3],
+    b2a_float: &[Option<Lut>; 4],
+) -> [[f32; 3]; 3] {
+    // Device-links, abstract and named-colour profiles have no black point
+    // (cmssamp.c:414-421).
+    if class == b"link" || class == b"abst" || class == b"nmcl" {
+        return [[0.0; 3]; 3];
+    }
+    let mut points = [[0.0f32; 3]; 3];
+    for (intent, slot) in points.iter_mut().enumerate() {
+        *slot = detect_destination_black_point(
+            device,
+            version,
+            class,
+            a2b,
+            a2b_float,
+            b2a,
+            b2a_float,
+            intent as u8,
+        );
+    }
+    points
+}
+
+fn detect_destination_black_point(
+    device: DeviceKind,
+    version: u32,
+    class: &[u8; 4],
+    a2b: &[Option<Lut>; 3],
+    a2b_float: &[Option<Lut>; 4],
+    b2a: &[Option<Lut>; 3],
+    b2a_float: &[Option<Lut>; 4],
+    intent: u8,
+) -> [f32; 3] {
+    if intent > 2 {
+        return [0.0; 3];
+    }
+    // v4 perceptual and saturation carry the fixed perceptual black
+    // (cmssamp.c:434-449).
+    if version >= 0x0400_0000 && (intent == 0 || intent == 2) {
+        return PERCEPTUAL_BLACK;
+    }
+    // The Adobe branch only runs for a usable output CLUT.  lcms checks the
+    // lut16/lut8 B2A tag for *this* intent with no perceptual fallback
+    // (cmsio1.c:858 via cmsIsCLUT); otherwise the point is handled as an
+    // input-side profile (cmssamp.c:451-457).
+    if !matches!(b2a.get(usize::from(intent)), Some(Some(_))) {
+        return detect_black_point(
+            device, version, class, a2b, a2b_float, b2a, b2a_float, intent,
+        );
+    }
+    // First guess: relative colorimetric starts from the source black point,
+    // perceptual and saturation start from Lab zero (cmssamp.c:459-479).
+    let initial = if intent == 1 {
+        xyz_d50_to_lab(detect_black_point(
+            device, version, class, a2b, a2b_float, b2a, b2a_float, 1,
+        ))
+    } else {
+        [0.0; 3]
+    };
+    let astar = initial[1].clamp(-50.0, 50.0);
+    let bstar = initial[2].clamp(-50.0, 50.0);
+    let mut in_ramp = [0.0f64; 256];
+    let mut out_ramp = [0.0f64; 256];
+    for (l, slot) in out_ramp.iter_mut().enumerate() {
+        let lab = [l as f32 * 100.0 / 255.0, astar, bstar];
+        let Some(back) = roundtrip_lab(version, a2b, a2b_float, b2a, b2a_float, intent, lab) else {
+            return [0.0; 3];
+        };
+        in_ramp[l] = f64::from(lab[0]);
+        *slot = f64::from(back[0]);
+    }
+    // Make the round-trip curve monotonic (cmssamp.c:509-511).
+    for l in (1..255).rev() {
+        out_ramp[l] = out_ramp[l].min(out_ramp[l + 1]);
+    }
+    if !(out_ramp[0] < out_ramp[255]) {
+        return [0.0; 3];
+    }
+    let min_l = out_ramp[0];
+    let max_l = out_ramp[255];
+    // Test for a straight mid range, relative colorimetric only
+    // (cmssamp.c:525-547).  A straight round trip means the initial guess
+    // already is the destination black point.
+    if intent == 1 {
+        let mut straight = true;
+        for l in 0..256 {
+            let low_end = in_ramp[l] <= min_l + 0.2 * (max_l - min_l);
+            let close = (in_ramp[l] - out_ramp[l]).abs() < 4.0;
+            if !(low_end || close) {
+                straight = false;
+                break;
+            }
+        }
+        if straight {
+            return lab_d50_to_xyz(initial);
+        }
+    }
+    // Fit a quadratic to the shadow section and take its vertex
+    // (cmssamp.c:549-596).
+    let span = max_l - min_l;
+    let (lo, hi) = if intent == 1 {
+        (0.1, 0.5)
+    } else {
+        (0.03, 0.25)
+    };
+    let mut xs = Vec::new();
+    let mut ys = Vec::new();
+    for l in 0..256 {
+        let y = (out_ramp[l] - min_l) / span;
+        if y >= lo && y < hi {
+            xs.push(in_ramp[l]);
+            ys.push(y);
+        }
+    }
+    if xs.len() < 3 {
+        return [0.0; 3];
+    }
+    let lightness = root_of_least_squares_quadratic(&xs, &ys);
+    lab_d50_to_xyz([lightness as f32, initial[1], initial[2]])
+}
+
+/// lcms `BlackPointUsingPerceptualBlack` (cmssamp.c:151-186): the
+/// perceptual round trip of device black, clipped to L* 50 and neutralised.
 fn perceptual_black_roundtrip(
+    version: u32,
     a2b: &[Option<Lut>; 3],
     a2b_float: &[Option<Lut>; 4],
     b2a: &[Option<Lut>; 3],
     b2a_float: &[Option<Lut>; 4],
 ) -> [f32; 3] {
-    // lcms needs the perceptual table in the input direction and both the
-    // perceptual and relative tables for the round trip (cmssamp.c:157-168).
-    if tagged_lut(a2b, a2b_float, 0).is_none() {
-        return [0.0; 3];
-    }
-    let (Some(out), Some(input)) = (
-        reverse_lut(b2a, b2a_float, 0),
-        forward_lut(a2b, a2b_float, 1),
-    ) else {
-        return [0.0; 3];
-    };
-    let device = out.eval(&out.encode_pcs([0.0, 0.0, 0.0]));
-    let Some(lab) = input.decode_pcs(&input.eval(&device)) else {
-        return [0.0; 3];
+    let lab = roundtrip_lab(version, a2b, a2b_float, b2a, b2a_float, 0, [0.0; 3]);
+    let lab = match lab {
+        Some(lab) => lab,
+        None => return [0.0; 3],
     };
     // Clip to a plausible black and force it neutral (cmssamp.c:173-175).
     lab_d50_to_xyz([lab[0].min(50.0), 0.0, 0.0])
+}
+
+/// A PCS Lab round trip through a profile, i.e. lcms `CreateRoundtripXForm`
+/// (cmssamp.c:41-62): Lab4 -> B2A(intent) -> A2B(relative) -> Lab4.
+///
+/// The Lab4 profile at both ends quantises through the v4 16-bit Lab
+/// encoding, where a*=0 is 0x8080 rather than 0x8000 (cmspcs.c:306-316);
+/// `lab4_encode` reproduces that before the table sees the value.
+fn roundtrip_lab(
+    version: u32,
+    a2b: &[Option<Lut>; 3],
+    a2b_float: &[Option<Lut>; 4],
+    b2a: &[Option<Lut>; 3],
+    b2a_float: &[Option<Lut>; 4],
+    intent: u8,
+    lab: [f32; 3],
+) -> Option<[f32; 3]> {
+    let out = reverse_lut(b2a, b2a_float, intent)?;
+    let input = forward_lut(a2b, a2b_float, 1)?;
+    let lab = lab4_encode(lab);
+    // _cmsLinkProfiles forces BPC on v4 profiles in perceptual and saturation
+    // (cmscnvrt.c:1129-1134).  In the round trip the source profile is the
+    // Lab4 abstract identity (black point zero) and the destination is this
+    // profile's fixed v4 perceptual black.
+    let lab = if version >= 0x0400_0000 && (intent == 0 || intent == 2) {
+        compensate_black(lab, [0.0; 3], PERCEPTUAL_BLACK)
+    } else {
+        lab
+    };
+    let device = out.eval(&out.encode_pcs(lab));
+    input.decode_pcs(&input.eval(&device))
+}
+
+/// The 16-bit v4 Lab encoding used by lcms `cmsFloat2LabEncoded`
+/// (cmspcs.c:306-316): L is L*655.35, a/b are (ab+128)*257, each rounded and
+/// saturated.  The float Lab2XYZ stage reads the packed codes back as
+/// `code/65535*255-128` (cmslut.c:959-966), so an exact a*=0 comes back as
+/// the small nonzero 32896/65535*255-128.
+fn lab4_encode(lab: [f32; 3]) -> [f32; 3] {
+    let lightness = quick_saturate_word(f64::from(lab[0].clamp(0.0, 100.0)) * 655.35);
+    let astar = quick_saturate_word((f64::from(lab[1].clamp(-128.0, 127.0)) + 128.0) * 257.0);
+    let bstar = quick_saturate_word((f64::from(lab[2].clamp(-128.0, 127.0)) + 128.0) * 257.0);
+    [
+        f64::from(lightness) / 65535.0 * 100.0,
+        f64::from(astar) / 65535.0 * 255.0 - 128.0,
+        f64::from(bstar) / 65535.0 * 255.0 - 128.0,
+    ]
+    .map(|value| value as f32)
+}
+
+/// lcms `_cmsQuickSaturateWord` (lcms2_internal.h:188-195).
+fn quick_saturate_word(value: f64) -> u16 {
+    let value = value + 0.5;
+    if value <= 0.0 {
+        return 0;
+    }
+    if value >= 65535.0 {
+        return 0xFFFF;
+    }
+    value.floor() as u16
+}
+
+/// lcms `RootOfLeastSquaresFitQuadraticCurve` (cmssamp.c:329-395).
+fn root_of_least_squares_quadratic(x: &[f64], y: &[f64]) -> f64 {
+    if x.len() < 4 || x.len() != y.len() {
+        return 0.0;
+    }
+    let (mut sum_x, mut sum_x2, mut sum_x3, mut sum_x4) = (0.0, 0.0, 0.0, 0.0);
+    let (mut sum_y, mut sum_yx, mut sum_yx2) = (0.0, 0.0, 0.0);
+    for (xn, yn) in x.iter().zip(y.iter()) {
+        sum_x += xn;
+        sum_x2 += xn * xn;
+        sum_x3 += xn * xn * xn;
+        sum_x4 += xn * xn * xn * xn;
+        sum_y += yn;
+        sum_yx += yn * xn;
+        sum_yx2 += yn * xn * xn;
+    }
+    let n = x.len() as f64;
+    let matrix = [
+        [n, sum_x, sum_x2],
+        [sum_x, sum_x2, sum_x3],
+        [sum_x2, sum_x3, sum_x4],
+    ];
+    let Some(solution) = solve3(matrix, [sum_y, sum_yx, sum_yx2]) else {
+        return 0.0;
+    };
+    let (c, b, a) = (solution[0], solution[1], solution[2]);
+    if a.abs() < 1.0e-10 {
+        if b.abs() < 1.0e-10 {
+            return 0.0;
+        }
+        return (-c / b).clamp(0.0, 50.0);
+    }
+    let discriminant = b * b - 4.0 * a * c;
+    if discriminant <= 0.0 {
+        return 0.0;
+    }
+    ((-b + discriminant.sqrt()) / (2.0 * a)).clamp(0.0, 50.0)
+}
+
+/// Solves a 3x3 system the way `_cmsMAT3solve` does (cmsmtrx.c:129-166).
+fn solve3(matrix: [[f64; 3]; 3], rhs: [f64; 3]) -> Option<[f64; 3]> {
+    let c0 = matrix[1][1] * matrix[2][2] - matrix[1][2] * matrix[2][1];
+    let c1 = -matrix[1][0] * matrix[2][2] + matrix[1][2] * matrix[2][0];
+    let c2 = matrix[1][0] * matrix[2][1] - matrix[1][1] * matrix[2][0];
+    let det = matrix[0][0] * c0 + matrix[0][1] * c1 + matrix[0][2] * c2;
+    if det.abs() < 1.0e-4 {
+        return None;
+    }
+    let inverse = [
+        [
+            c0 / det,
+            (matrix[0][2] * matrix[2][1] - matrix[0][1] * matrix[2][2]) / det,
+            (matrix[0][1] * matrix[1][2] - matrix[0][2] * matrix[1][1]) / det,
+        ],
+        [
+            c1 / det,
+            (matrix[0][0] * matrix[2][2] - matrix[0][2] * matrix[2][0]) / det,
+            (matrix[0][2] * matrix[1][0] - matrix[0][0] * matrix[1][2]) / det,
+        ],
+        [
+            c2 / det,
+            (matrix[0][1] * matrix[2][0] - matrix[0][0] * matrix[2][1]) / det,
+            (matrix[0][0] * matrix[1][1] - matrix[0][1] * matrix[1][0]) / det,
+        ],
+    ];
+    Some([
+        inverse[0][0] * rhs[0] + inverse[0][1] * rhs[1] + inverse[0][2] * rhs[2],
+        inverse[1][0] * rhs[0] + inverse[1][1] * rhs[1] + inverse[1][2] * rhs[2],
+        inverse[2][0] * rhs[0] + inverse[2][1] * rhs[1] + inverse[2][2] * rhs[2],
+    ])
 }
 
 pub(crate) fn find_tag<'a>(data: &'a [u8], wanted: &[u8; 4]) -> Option<&'a [u8]> {

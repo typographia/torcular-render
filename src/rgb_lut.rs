@@ -5,8 +5,9 @@
 //! channels; [crate::icc::IccTransform] stays the matrix/TRC path.
 
 use crate::icc::lut::{
-    absolute_to_relative, compensate_black, detect_black_points, forward_lut, media_white_point,
-    parse_lut, quantize, read_u32, relative_to_absolute, reverse_lut, DeviceKind, Lut,
+    absolute_to_relative, compensate_black, detect_black_points, detect_destination_black_points,
+    forward_lut, media_white_point, parse_lut, quantize, read_u32, relative_to_absolute,
+    reverse_lut, DeviceKind, Lut,
 };
 use crate::icc::{lab_d50_to_srgb_f32, srgb_bytes};
 
@@ -17,15 +18,19 @@ pub struct RgbLutTransform {
     a2b: [Option<Lut>; 3],
     b2a: [Option<Lut>; 3],
     /// DToB0..DToB3 / BToD0..BToD3: lcms prefers these over the integer
-    /// tables when present (cmsio1.c:341-347); mpet floats only, a
-    /// lutAtoBType CLUT with byte precision 3 is rejected like lcms does
-    /// (cmstypes.c:2641-2666).
+    /// tables when present (cmsio1.c:341-347); mpet floats only.  A
+    /// lutAtoBType CLUT with a byte precision other than the 1/2 that ICC.1
+    /// 10.10 defines is rejected like lcms does (cmstypes.c:2641-2666).
     a2b_float: [Option<Lut>; 4],
     b2a_float: [Option<Lut>; 4],
     white: [f32; 3],
-    /// Detected black point (D50 XYZ) for intents 0/1/2, as cmsDetectBlackPoint
-    /// computes it; the bkpt tag is not used by lcms' default build.
+    /// Detected source black point (D50 XYZ) for intents 0/1/2, as
+    /// cmsDetectBlackPoint computes it; the bkpt tag is not used by lcms'
+    /// default build.
     black: [[f32; 3]; 3],
+    /// Destination black point (D50 XYZ) for intents 0/1/2, as
+    /// cmsDetectDestinationBlackPoint computes it.
+    dest_black: [[f32; 3]; 3],
 }
 
 impl RgbLutTransform {
@@ -72,11 +77,16 @@ impl RgbLutTransform {
                 b"B2D3" => (false, 3, true),
                 _ => continue,
             };
-            let Some(lut) = parse_lut(tag, pcs_lab) else {
+            let Some(mut lut) = parse_lut(tag, pcs_lab) else {
                 continue;
             };
             if lut.input_channels != 3 || lut.output_channels != 3 {
                 continue;
+            }
+            // A lut-based output table with a Lab PCS is evaluated with
+            // trilinear interpolation in lcms (cmsio1.c:620-624).
+            if !forward && pcs_lab && !lut.pcs_float {
+                lut.use_trilinear_clut();
             }
             if float {
                 if forward {
@@ -97,10 +107,21 @@ impl RgbLutTransform {
         {
             return None;
         }
+        let version = read_u32(data, 8)?;
+        let class = data.get(12..16)?.try_into().ok()?;
         let black = detect_black_points(
             DeviceKind::Rgb,
-            read_u32(data, 8)?,
-            data.get(12..16)?.try_into().ok()?,
+            version,
+            class,
+            &a2b,
+            &a2b_float,
+            &b2a,
+            &b2a_float,
+        );
+        let dest_black = detect_destination_black_points(
+            DeviceKind::Rgb,
+            version,
+            class,
             &a2b,
             &a2b_float,
             &b2a,
@@ -113,6 +134,7 @@ impl RgbLutTransform {
             b2a_float,
             white: media_white_point(data),
             black,
+            dest_black,
         })
     }
 
@@ -192,7 +214,7 @@ impl RgbLutTransform {
         let lab = if intent == 3 {
             relative_to_absolute(lab, self.white)
         } else if bpc {
-            compensate_black(lab, [0.0; 3], self.black_for(intent))
+            compensate_black(lab, [0.0; 3], self.dest_black_for(intent))
         } else {
             lab
         };
@@ -224,9 +246,15 @@ impl RgbLutTransform {
         })
     }
 
-    /// The detected black point for an intent (cmssamp.c:238-321).
+    /// The detected source black point for an intent (cmssamp.c:238-321).
     fn black_for(&self, intent: u8) -> [f32; 3] {
         self.black[usize::from(intent.min(2))]
+    }
+
+    /// The detected destination black point for an intent
+    /// (cmsDetectDestinationBlackPoint, cmssamp.c:399-596).
+    fn dest_black_for(&self, intent: u8) -> [f32; 3] {
+        self.dest_black[usize::from(intent.min(2))]
     }
 
     fn forward_lut(&self, intent: u8) -> Option<&Lut> {
