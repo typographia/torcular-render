@@ -1,0 +1,1167 @@
+//! Generic ICC LUT pipeline shared by the CMYK and RGB transform types.
+//!
+//! Four tag types carry a device <-> PCS mapping: lut8Type (mft1), lut16Type
+//! (mft2), lutAtoBType (mAB) and lutBtoAType (mBA).  ICC v4 float tags
+//! (DToB0..3 / BToD0..3) are multiProcessElementType (mpet) pipelines.  This
+//! module parses all of them and evaluates the stage sequence
+//!
+//!   mft1/mft2: input tables -> CLUT -> (matrix, XYZ only) -> output tables
+//!   mAB:       A curves -> CLUT -> M curves -> (matrix, XYZ only) -> B curves
+//!   mBA:       B curves -> (matrix, XYZ only) -> M curves -> CLUT -> A curves
+//!   mpet:      curve set / CLUT / matrix elements in the order they appear
+//!
+//! and decodes the PCS using the fixed-point rules in lcms cmspcs.c.  The
+//! matrix is only honoured for an XYZ PCS, as the ICC specification defines
+//! it for XYZ only (ICC.1 10.10/10.11).
+
+use crate::icc::{lab_d50_to_xyz, xyz_d50_to_lab, IccCurve, D50_WHITE};
+
+/// One parsed LUT, as an ordered list of stages followed by a PCS encoding.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct Lut {
+    pub(crate) input_channels: usize,
+    pub(crate) output_channels: usize,
+    pub(crate) stages: Vec<Stage>,
+    /// Normalised code 1.0 equals this value: 65280 (0xFF00) for lut8 Lab/PCS
+    /// so that an 8-bit value expands as v << 8, 65535 otherwise.
+    pub(crate) code_scale: f32,
+    /// True for mAB/mBA, whose Lab PCS uses the v4 encoding.
+    pub(crate) lab_v4: bool,
+    pub(crate) pcs_lab: bool,
+    /// True for an mpet (float) tag: the pipeline already works in the real
+    /// Lab (0..100, +-128) or XYZ units of the ICC float PCS, so the fixed
+    /// point decode/encode is skipped (lcms _cmsReadFloatInputTag adds the
+    /// NormalizeFromLabFloat stage, cmsio1.c:265-300).
+    pub(crate) pcs_float: bool,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) enum Stage {
+    Curves(Vec<IccCurve>),
+    /// Curve set from an mpet element; each curve is a segmented curve.
+    MpeCurves(Vec<SegmentedCurve>),
+    Clut(Clut),
+    Matrix(Matrix),
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct Clut {
+    /// Grid points per input channel.
+    pub(crate) grid: Vec<usize>,
+    pub(crate) output_channels: usize,
+    pub(crate) data: Samples,
+}
+
+/// CLUT samples: the integer tags store normalised [0, 1] values in the range
+/// of their precision, the mpet float CLUT stores real float32 values.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) enum Samples {
+    /// Entries normalised to 0..=65535, output channel last.
+    U16(Vec<u16>),
+    /// Entries as stored, output channel last.
+    F32(Vec<f32>),
+}
+
+impl Samples {
+    fn get(&self, index: usize) -> f32 {
+        match self {
+            Self::U16(values) => f32::from(values[index]) / 65535.0,
+            Self::F32(values) => values[index],
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct Matrix {
+    pub(crate) m: [[f32; 3]; 3],
+    pub(crate) off: [f32; 3],
+}
+
+impl Lut {
+    /// Runs the stage sequence on a normalised input vector.
+    pub(crate) fn eval(&self, input: &[f32]) -> Vec<f32> {
+        let mut value = input.to_vec();
+        for stage in &self.stages {
+            match stage {
+                Stage::Curves(curves) => {
+                    for (channel, curve) in curves.iter().enumerate() {
+                        if let Some(slot) = value.get_mut(channel) {
+                            *slot = curve.eval(*slot).clamp(0.0, 1.0);
+                        }
+                    }
+                }
+                Stage::MpeCurves(curves) => {
+                    for (channel, curve) in curves.iter().enumerate() {
+                        if let Some(slot) = value.get_mut(channel) {
+                            *slot = curve.eval(*slot);
+                        }
+                    }
+                }
+                Stage::Clut(clut) => value = clut.eval(&value),
+                Stage::Matrix(matrix) => {
+                    let xyz = [
+                        value.first().copied().unwrap_or(0.0),
+                        value.get(1).copied().unwrap_or(0.0),
+                        value.get(2).copied().unwrap_or(0.0),
+                    ];
+                    value = matrix.apply(xyz).to_vec();
+                }
+            }
+        }
+        value
+    }
+
+    /// Normalised pipeline output -> PCS Lab (L 0..100, a/b -128..127).
+    pub(crate) fn decode_pcs(&self, output: &[f32]) -> Option<[f32; 3]> {
+        let channel = |index: usize| output.get(index).copied().unwrap_or(0.0);
+        if self.pcs_float {
+            // Float PCS: Lab is L* 0..100 / a*b* +-128 (lcms calls this the
+            // "normal Lab range", cmslut.c:1064-1088); XYZ is real XYZ.
+            return if self.pcs_lab {
+                Some([channel(0), channel(1), channel(2)])
+            } else {
+                Some(xyz_d50_to_lab([channel(0), channel(1), channel(2)]))
+            };
+        }
+        let code = |index: usize| channel(index) * self.code_scale;
+        if self.pcs_lab {
+            let (lightness, astar, bstar) = if self.lab_v4 {
+                (
+                    code(0) / 655.35,
+                    code(1) / 257.0 - 128.0,
+                    code(2) / 257.0 - 128.0,
+                )
+            } else {
+                (
+                    code(0) / 652.8,
+                    code(1) / 256.0 - 128.0,
+                    code(2) / 256.0 - 128.0,
+                )
+            };
+            Some([lightness, astar, bstar])
+        } else {
+            // XYZ PCS: 0..=65535 spans 0..=MAX_ENCODEABLE_XYZ (1 + 32767/32768),
+            // i.e. v / 32768 (lcms cmspcs.c XYZ2float).
+            let xyz = [code(0) / 32768.0, code(1) / 32768.0, code(2) / 32768.0];
+            Some(xyz_d50_to_lab(xyz))
+        }
+    }
+
+    /// PCS Lab -> normalised pipeline input.
+    pub(crate) fn encode_pcs(&self, lab: [f32; 3]) -> Vec<f32> {
+        if self.pcs_float {
+            return if self.pcs_lab {
+                lab.to_vec()
+            } else {
+                lab_d50_to_xyz(lab).to_vec()
+            };
+        }
+        let code = if self.pcs_lab {
+            if self.lab_v4 {
+                [
+                    lab[0] * 655.35,
+                    (lab[1] + 128.0) * 257.0,
+                    (lab[2] + 128.0) * 257.0,
+                ]
+            } else {
+                [
+                    lab[0] * 652.8,
+                    (lab[1] + 128.0) * 256.0,
+                    (lab[2] + 128.0) * 256.0,
+                ]
+            }
+        } else {
+            let xyz = lab_d50_to_xyz(lab);
+            [xyz[0] * 32768.0, xyz[1] * 32768.0, xyz[2] * 32768.0]
+        };
+        code.iter()
+            .map(|value| value.clamp(0.0, 65535.0) / self.code_scale)
+            .collect()
+    }
+}
+
+impl Clut {
+    pub(crate) fn eval(&self, input: &[f32]) -> Vec<f32> {
+        let channels = self.grid.len();
+        // First input channel is the most significant, output channel last.
+        let mut strides = vec![0usize; channels];
+        if channels > 0 {
+            strides[channels - 1] = self.output_channels;
+            for channel in (0..channels - 1).rev() {
+                strides[channel] = strides[channel + 1] * self.grid[channel + 1];
+            }
+        }
+        // lcms uses tetrahedral interpolation for three inputs and a linear
+        // blend of two tetrahedral slices for four inputs
+        // (cmsintrp.c TetrahedralInterpFloat / Eval4InputsFloat).
+        match channels {
+            3 => self.eval_tetra3(input, &self.grid, &strides, 0),
+            4 => {
+                let last = (self.grid[0] - 1) as f32;
+                let position = input[0].clamp(0.0, 1.0) * last;
+                let low = (position.floor() as usize).min(self.grid[0] - 1);
+                let rest = position - low as f32;
+                let high = if position >= last { low } else { low + 1 };
+                let first = self.eval_tetra3(
+                    &input[1..],
+                    &self.grid[1..],
+                    &strides[1..],
+                    low * strides[0],
+                );
+                let second = self.eval_tetra3(
+                    &input[1..],
+                    &self.grid[1..],
+                    &strides[1..],
+                    high * strides[0],
+                );
+                first
+                    .iter()
+                    .zip(second.iter())
+                    .map(|(y0, y1)| y0 + (y1 - y0) * rest)
+                    .collect()
+            }
+            _ => self.eval_multilinear(input, &strides),
+        }
+    }
+
+    /// Tetrahedral interpolation over the last three input channels, with a
+    /// constant offset selecting the plane of the leading channel.
+    fn eval_tetra3(
+        &self,
+        input: &[f32],
+        grid: &[usize],
+        strides: &[usize],
+        plane: usize,
+    ) -> Vec<f32> {
+        let mut base = [0usize; 3];
+        let mut fraction = [0.0f32; 3];
+        for channel in 0..3 {
+            let value = input.get(channel).copied().unwrap_or(0.0).clamp(0.0, 1.0);
+            let position = value * (grid[channel] - 1) as f32;
+            let low = (position.floor() as usize).min(grid[channel] - 1);
+            base[channel] = low;
+            fraction[channel] = position - low as f32;
+        }
+        let index_of = |dx: usize, dy: usize, dz: usize| -> usize {
+            plane
+                + (base[0] + dx).min(grid[0] - 1) * strides[0]
+                + (base[1] + dy).min(grid[1] - 1) * strides[1]
+                + (base[2] + dz).min(grid[2] - 1) * strides[2]
+        };
+        let mut out = vec![0.0f32; self.output_channels];
+        for (output, slot) in out.iter_mut().enumerate() {
+            let sample =
+                |dx: usize, dy: usize, dz: usize| self.data.get(index_of(dx, dy, dz) + output);
+            let c0 = sample(0, 0, 0);
+            let (c1, c2, c3) = if fraction[0] >= fraction[1] && fraction[1] >= fraction[2] {
+                (
+                    sample(1, 0, 0) - c0,
+                    sample(1, 1, 0) - sample(1, 0, 0),
+                    sample(1, 1, 1) - sample(1, 1, 0),
+                )
+            } else if fraction[0] >= fraction[2] && fraction[2] >= fraction[1] {
+                (
+                    sample(1, 0, 0) - c0,
+                    sample(1, 1, 1) - sample(1, 0, 1),
+                    sample(1, 0, 1) - sample(1, 0, 0),
+                )
+            } else if fraction[2] >= fraction[0] && fraction[0] >= fraction[1] {
+                (
+                    sample(1, 0, 1) - sample(0, 0, 1),
+                    sample(1, 1, 1) - sample(1, 0, 1),
+                    sample(0, 0, 1) - c0,
+                )
+            } else if fraction[1] >= fraction[0] && fraction[0] >= fraction[2] {
+                (
+                    sample(1, 1, 0) - sample(0, 1, 0),
+                    sample(0, 1, 0) - c0,
+                    sample(1, 1, 1) - sample(1, 1, 0),
+                )
+            } else if fraction[1] >= fraction[2] && fraction[2] >= fraction[0] {
+                (
+                    sample(1, 1, 1) - sample(0, 1, 1),
+                    sample(0, 1, 0) - c0,
+                    sample(0, 1, 1) - sample(0, 1, 0),
+                )
+            } else if fraction[2] >= fraction[1] && fraction[1] >= fraction[0] {
+                (
+                    sample(1, 1, 1) - sample(0, 1, 1),
+                    sample(0, 1, 1) - sample(0, 0, 1),
+                    sample(0, 0, 1) - c0,
+                )
+            } else {
+                (0.0, 0.0, 0.0)
+            };
+            *slot = c0 + c1 * fraction[0] + c2 * fraction[1] + c3 * fraction[2];
+        }
+        out
+    }
+
+    /// Multilinear interpolation, used for the 1- and 2-channel tables that
+    /// do not occur in CMYK profiles but keep the parser total.
+    fn eval_multilinear(&self, input: &[f32], strides: &[usize]) -> Vec<f32> {
+        let channels = self.grid.len();
+        let mut base = [0usize; 4];
+        let mut fraction = [0.0f32; 4];
+        for channel in 0..channels.min(4) {
+            let position = input.get(channel).copied().unwrap_or(0.0).clamp(0.0, 1.0)
+                * (self.grid[channel] - 1) as f32;
+            let low = (position.floor() as usize).min(self.grid[channel] - 1);
+            base[channel] = low;
+            fraction[channel] = position - low as f32;
+        }
+        let mut out = vec![0.0f32; self.output_channels];
+        let corners = 1usize << channels;
+        for corner in 0..corners {
+            let mut weight = 1.0f32;
+            let mut index = 0usize;
+            for channel in 0..channels {
+                let high = (corner >> channel) & 1;
+                let coordinate = (base[channel] + high).min(self.grid[channel] - 1);
+                weight *= if high == 1 {
+                    fraction[channel]
+                } else {
+                    1.0 - fraction[channel]
+                };
+                index += coordinate * strides[channel];
+            }
+            if weight == 0.0 {
+                continue;
+            }
+            for (output, slot) in out.iter_mut().enumerate() {
+                *slot += weight * self.data.get(index + output);
+            }
+        }
+        out
+    }
+}
+
+impl Matrix {
+    fn apply(&self, xyz: [f32; 3]) -> [f32; 3] {
+        let mut out = self.off;
+        for (row, slot) in out.iter_mut().enumerate() {
+            *slot += self.m[row][0] * xyz[0] + self.m[row][1] * xyz[1] + self.m[row][2] * xyz[2];
+        }
+        out
+    }
+}
+
+fn matrix_is_identity(matrix: &Matrix) -> bool {
+    if matrix.off.iter().any(|value| value.abs() > 1.0e-6) {
+        return false;
+    }
+    for (row, values) in matrix.m.iter().enumerate() {
+        for (column, value) in values.iter().enumerate() {
+            let expected = if row == column { 1.0 } else { 0.0 };
+            if (*value - expected).abs() > 1.0e-6 {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+/// Parses any LUT-bearing tag: the four integer types plus mpet.
+pub(crate) fn parse_lut(tag: &[u8], pcs_lab: bool) -> Option<Lut> {
+    match tag.get(0..4)? {
+        b"mft1" => parse_mft1(tag, pcs_lab),
+        b"mft2" => parse_mft2(tag, pcs_lab),
+        b"mAB " => parse_mab(tag, pcs_lab),
+        b"mBA " => parse_mba(tag, pcs_lab),
+        b"mpet" => parse_mpet(tag, pcs_lab),
+        _ => None,
+    }
+}
+
+fn parse_mft1(tag: &[u8], pcs_lab: bool) -> Option<Lut> {
+    let input_channels = usize::from(*tag.get(8)?);
+    let output_channels = usize::from(*tag.get(9)?);
+    let grid = usize::from(*tag.get(10)?);
+    if !(2..=255).contains(&grid) || !valid_channels(input_channels, output_channels) {
+        return None;
+    }
+    // lut8Type's 3x3 matrix is inserted before the input tables and only when
+    // the table takes three channels (lcms Type_LUT8_Read); a 4-channel CMYK
+    // A2B table ignores it.
+    let matrix = read_matrix_9(tag, 12)?;
+    let mut stages = Vec::new();
+    if input_channels == 3 && !matrix_is_identity(&matrix) {
+        stages.push(Stage::Matrix(matrix));
+    }
+    let mut cursor = 48usize;
+    let mut input_curves = Vec::with_capacity(input_channels);
+    for _ in 0..input_channels {
+        let table = read_u8_table(tag, &mut cursor, 256)?;
+        input_curves.push(IccCurve::Table(table));
+    }
+    stages.push(Stage::Curves(input_curves));
+    let clut = read_clut_u8(
+        tag,
+        &mut cursor,
+        &vec![grid; input_channels],
+        output_channels,
+    )?;
+    stages.push(Stage::Clut(clut));
+    let mut output_curves = Vec::with_capacity(output_channels);
+    for _ in 0..output_channels {
+        let table = read_u8_table(tag, &mut cursor, 256)?;
+        output_curves.push(IccCurve::Table(table));
+    }
+    stages.push(Stage::Curves(output_curves));
+    Some(Lut {
+        input_channels,
+        output_channels,
+        stages,
+        code_scale: 65_280.0,
+        lab_v4: false,
+        pcs_lab,
+        pcs_float: false,
+    })
+}
+
+fn parse_mft2(tag: &[u8], pcs_lab: bool) -> Option<Lut> {
+    let input_channels = usize::from(*tag.get(8)?);
+    let output_channels = usize::from(*tag.get(9)?);
+    if !valid_channels(input_channels, output_channels) {
+        return None;
+    }
+    // lut16Type layout is fixed across ICC versions (lcms cmstypes.c
+    // Type_LUT16_Read):  u8 grid at 10, pad at 11, a 3x3 matrix at 12,
+    // input/output entry counts at 48/50, then input tables -> CLUT ->
+    // output tables.
+    let grid = usize::from(*tag.get(10)?);
+    if !(2..=255).contains(&grid) {
+        return None;
+    }
+    let input_entries = usize::from(read_u16(tag, 48)?);
+    let output_entries = usize::from(read_u16(tag, 50)?);
+    if input_entries < 2 || output_entries < 2 || input_entries > 0x7FFF || output_entries > 0x7FFF
+    {
+        return None;
+    }
+    // The matrix is only inserted (before the input tables) when the table
+    // has three input channels, matching lcms; a 4-channel A2B ignores it.
+    let matrix = read_matrix_9(tag, 12)?;
+    let mut stages = Vec::new();
+    if input_channels == 3 && !matrix_is_identity(&matrix) {
+        stages.push(Stage::Matrix(matrix));
+    }
+    let mut cursor = 52usize;
+    let mut input_curves = Vec::with_capacity(input_channels);
+    for _ in 0..input_channels {
+        let table = read_u16_table(tag, &mut cursor, input_entries)?;
+        input_curves.push(IccCurve::Table(table));
+    }
+    stages.push(Stage::Curves(input_curves));
+    let clut = read_clut_u16(
+        tag,
+        &mut cursor,
+        &vec![grid; input_channels],
+        output_channels,
+    )?;
+    stages.push(Stage::Clut(clut));
+    let mut output_curves = Vec::with_capacity(output_channels);
+    for _ in 0..output_channels {
+        let table = read_u16_table(tag, &mut cursor, output_entries)?;
+        output_curves.push(IccCurve::Table(table));
+    }
+    stages.push(Stage::Curves(output_curves));
+    Some(Lut {
+        input_channels,
+        output_channels,
+        stages,
+        code_scale: 65535.0,
+        // lut16Type always uses the legacy 16-bit Lab encoding; lcms appends
+        // LabV2ToV4 for every lut16Type with a Lab PCS regardless of the
+        // profile version (cmsio1.c:375-383).
+        lab_v4: false,
+        pcs_lab,
+        pcs_float: false,
+    })
+}
+
+fn parse_mab(tag: &[u8], pcs_lab: bool) -> Option<Lut> {
+    let input_channels = usize::from(*tag.get(8)?);
+    let output_channels = usize::from(*tag.get(9)?);
+    if !valid_channels(input_channels, output_channels) {
+        return None;
+    }
+    let offset_b = read_u32(tag, 12)? as usize;
+    let offset_matrix = read_u32(tag, 16)? as usize;
+    let offset_m = read_u32(tag, 20)? as usize;
+    let offset_c = read_u32(tag, 24)? as usize;
+    let offset_a = read_u32(tag, 28)? as usize;
+    let mut stages = Vec::new();
+    if offset_a != 0 {
+        stages.push(Stage::Curves(read_curve_set(
+            tag,
+            offset_a,
+            input_channels,
+        )?));
+    }
+    if offset_c != 0 {
+        stages.push(Stage::Clut(read_clut_element(
+            tag,
+            offset_c,
+            input_channels,
+            output_channels,
+        )?));
+    }
+    if offset_m != 0 {
+        stages.push(Stage::Curves(read_curve_set(
+            tag,
+            offset_m,
+            output_channels,
+        )?));
+    }
+    if offset_matrix != 0 {
+        stages.push(Stage::Matrix(read_matrix_12(tag, offset_matrix)?));
+    }
+    if offset_b != 0 {
+        stages.push(Stage::Curves(read_curve_set(
+            tag,
+            offset_b,
+            output_channels,
+        )?));
+    }
+    Some(Lut {
+        input_channels,
+        output_channels,
+        stages,
+        code_scale: 65535.0,
+        lab_v4: true,
+        pcs_lab,
+        pcs_float: false,
+    })
+}
+
+fn parse_mba(tag: &[u8], pcs_lab: bool) -> Option<Lut> {
+    let input_channels = usize::from(*tag.get(8)?);
+    let output_channels = usize::from(*tag.get(9)?);
+    if !valid_channels(input_channels, output_channels) {
+        return None;
+    }
+    let offset_b = read_u32(tag, 12)? as usize;
+    let offset_matrix = read_u32(tag, 16)? as usize;
+    let offset_m = read_u32(tag, 20)? as usize;
+    let offset_c = read_u32(tag, 24)? as usize;
+    let offset_a = read_u32(tag, 28)? as usize;
+    let mut stages = Vec::new();
+    if offset_b != 0 {
+        stages.push(Stage::Curves(read_curve_set(
+            tag,
+            offset_b,
+            input_channels,
+        )?));
+    }
+    if offset_matrix != 0 {
+        stages.push(Stage::Matrix(read_matrix_12(tag, offset_matrix)?));
+    }
+    if offset_m != 0 {
+        stages.push(Stage::Curves(read_curve_set(
+            tag,
+            offset_m,
+            input_channels,
+        )?));
+    }
+    if offset_c != 0 {
+        stages.push(Stage::Clut(read_clut_element(
+            tag,
+            offset_c,
+            input_channels,
+            output_channels,
+        )?));
+    }
+    if offset_a != 0 {
+        stages.push(Stage::Curves(read_curve_set(
+            tag,
+            offset_a,
+            output_channels,
+        )?));
+    }
+    Some(Lut {
+        input_channels,
+        output_channels,
+        stages,
+        code_scale: 65535.0,
+        lab_v4: true,
+        pcs_lab,
+        pcs_float: false,
+    })
+}
+
+fn valid_channels(input: usize, output: usize) -> bool {
+    (1..=4).contains(&input) && (1..=4).contains(&output)
+}
+
+fn read_u8_table(data: &[u8], cursor: &mut usize, entries: usize) -> Option<Vec<f32>> {
+    let mut table = Vec::with_capacity(entries);
+    for _ in 0..entries {
+        let value = *data.get(*cursor)?;
+        *cursor += 1;
+        table.push(f32::from(value) / 255.0);
+    }
+    Some(table)
+}
+
+fn read_u16_table(data: &[u8], cursor: &mut usize, entries: usize) -> Option<Vec<f32>> {
+    let mut table = Vec::with_capacity(entries);
+    for _ in 0..entries {
+        let value = read_u16(data, *cursor)?;
+        *cursor += 2;
+        table.push(f32::from(value) / 65535.0);
+    }
+    Some(table)
+}
+
+fn read_clut_u8(
+    data: &[u8],
+    cursor: &mut usize,
+    grid: &[usize],
+    output_channels: usize,
+) -> Option<Clut> {
+    let total = product(grid)?.checked_mul(output_channels)?;
+    if total > data.len().checked_sub(*cursor)? {
+        return None;
+    }
+    let mut entries = Vec::with_capacity(total);
+    for _ in 0..total {
+        let value = u16::from(*data.get(*cursor)?) * 257;
+        *cursor += 1;
+        entries.push(value);
+    }
+    Some(Clut {
+        grid: grid.to_vec(),
+        output_channels,
+        data: Samples::U16(entries),
+    })
+}
+
+fn read_clut_u16(
+    data: &[u8],
+    cursor: &mut usize,
+    grid: &[usize],
+    output_channels: usize,
+) -> Option<Clut> {
+    let total = product(grid)?.checked_mul(output_channels)?;
+    if total.checked_mul(2)? > data.len().checked_sub(*cursor)? {
+        return None;
+    }
+    let mut entries = Vec::with_capacity(total);
+    for _ in 0..total {
+        entries.push(read_u16(data, *cursor)?);
+        *cursor += 2;
+    }
+    Some(Clut {
+        grid: grid.to_vec(),
+        output_channels,
+        data: Samples::U16(entries),
+    })
+}
+
+/// Parses the mAB/mBA CLUT element: 16 grid bytes, a precision byte, three
+/// reserved bytes, then the data (lcms cmstypes.c ReadCLUT).
+fn read_clut_element(
+    data: &[u8],
+    offset: usize,
+    input_channels: usize,
+    output_channels: usize,
+) -> Option<Clut> {
+    let mut grid = Vec::with_capacity(input_channels);
+    for channel in 0..input_channels {
+        let points = usize::from(*data.get(offset + channel)?);
+        if points < 2 {
+            return None;
+        }
+        grid.push(points);
+    }
+    let precision = *data.get(offset + 16)?;
+    let mut cursor = offset + 20;
+    let total = product(&grid)?.checked_mul(output_channels)?;
+    let entry_bytes = match precision {
+        1 => 1,
+        2 => 2,
+        _ => return None,
+    };
+    if total.checked_mul(entry_bytes)? > data.len().checked_sub(cursor)? {
+        return None;
+    }
+    let mut entries = Vec::with_capacity(total);
+    match precision {
+        1 => {
+            for _ in 0..total {
+                let value = u16::from(*data.get(cursor)?) * 257;
+                cursor += 1;
+                entries.push(value);
+            }
+        }
+        2 => {
+            for _ in 0..total {
+                entries.push(read_u16(data, cursor)?);
+                cursor += 2;
+            }
+        }
+        _ => return None,
+    }
+    Some(Clut {
+        grid,
+        output_channels,
+        data: Samples::U16(entries),
+    })
+}
+
+fn read_curve_set(data: &[u8], offset: usize, count: usize) -> Option<Vec<IccCurve>> {
+    let mut cursor = offset;
+    let mut curves = Vec::with_capacity(count);
+    for _ in 0..count {
+        let curve = IccCurve::parse_at(data, cursor)?;
+        let length = curve_element_length(data, cursor)?;
+        curves.push(curve);
+        cursor = cursor.checked_add(length)?;
+        cursor = (cursor + 3) & !3;
+    }
+    Some(curves)
+}
+
+fn curve_element_length(data: &[u8], offset: usize) -> Option<usize> {
+    match data.get(offset..offset + 4)? {
+        b"curv" => {
+            let count = read_u32(data, offset + 8)? as usize;
+            Some(12 + count * 2)
+        }
+        b"para" => {
+            let kind = read_u16(data, offset + 8)? as usize;
+            let params = *[1usize, 3, 4, 5, 7].get(kind)?;
+            Some(12 + params * 4)
+        }
+        _ => None,
+    }
+}
+
+fn read_matrix_9(data: &[u8], offset: usize) -> Option<Matrix> {
+    let mut m = [[0.0f32; 3]; 3];
+    for (index, slot) in m.iter_mut().enumerate() {
+        for (column, value) in slot.iter_mut().enumerate() {
+            *value = read_i32(data, offset + (index * 3 + column) * 4)? as f32 / 65536.0;
+        }
+    }
+    Some(Matrix { m, off: [0.0; 3] })
+}
+
+/// mAB/mBA matrix element: nine s15Fixed16 coefficients then three offsets.
+fn read_matrix_12(data: &[u8], offset: usize) -> Option<Matrix> {
+    let mut matrix = read_matrix_9(data, offset)?;
+    for (index, slot) in matrix.off.iter_mut().enumerate() {
+        *slot = read_i32(data, offset + 36 + index * 4)? as f32 / 65536.0;
+    }
+    Some(matrix)
+}
+
+/// Reads an ICC position table (ICC.1 4.3): count (offset, size) pairs of
+/// two u32 each, starting at table_start; offsets are relative to base and
+/// must address data inside the tag (lcms ReadPositionTable, cmstypes.c:219).
+fn read_positions(
+    data: &[u8],
+    base: usize,
+    table_start: usize,
+    count: usize,
+) -> Option<Vec<(usize, usize)>> {
+    let mut entries = Vec::with_capacity(count);
+    for index in 0..count {
+        let at = table_start + index * 8;
+        let offset = read_u32(data, at)? as usize;
+        let size = read_u32(data, at + 4)? as usize;
+        let start = base.checked_add(offset)?;
+        data.get(start..start.checked_add(size)?)?;
+        entries.push((start, size));
+    }
+    Some(entries)
+}
+
+/// Parses a multiProcessElementType tag (DToB0..3 / BToD0..3).
+///
+/// Layout follows lcms Type_MPE_Read (cmstypes.c:4778): u16 input channels,
+/// u16 output channels, u32 element count, a position table of 16-byte
+/// entries, then the elements.  bACS/eACS elements are ignored, as lcms does.
+fn parse_mpet(tag: &[u8], pcs_lab: bool) -> Option<Lut> {
+    if tag.get(0..4)? != b"mpet" {
+        return None;
+    }
+    let input_channels = usize::from(read_u16(tag, 8)?);
+    let output_channels = usize::from(read_u16(tag, 10)?);
+    if !(1..=15).contains(&input_channels) || !(1..=15).contains(&output_channels) {
+        return None;
+    }
+    let count = read_u32(tag, 12)? as usize;
+    let positions = read_positions(tag, 0, 16, count)?;
+    let mut stages = Vec::new();
+    for (offset, _size) in positions {
+        match tag.get(offset..offset + 4)? {
+            b"cvst" => stages.push(Stage::MpeCurves(read_mpe_curves(tag, offset)?)),
+            b"matf" => stages.push(Stage::Matrix(read_mpe_matrix(tag, offset)?)),
+            b"clut" => stages.push(Stage::Clut(read_mpe_clut(tag, offset)?)),
+            // bACS/eACS are curve-pair elements described as "ignore" by
+            // lcms SupportedMPEtypes (cmstypes.c:4715-4720).
+            b"bACS" | b"eACS" => {}
+            _ => return None,
+        }
+    }
+    Some(Lut {
+        input_channels,
+        output_channels,
+        stages,
+        code_scale: 1.0,
+        lab_v4: true,
+        pcs_lab,
+        pcs_float: true,
+    })
+}
+
+fn read_mpe_curves(data: &[u8], offset: usize) -> Option<Vec<SegmentedCurve>> {
+    let input_channels = usize::from(read_u16(data, offset + 8)?);
+    let output_channels = usize::from(read_u16(data, offset + 10)?);
+    if input_channels != output_channels || input_channels == 0 {
+        return None;
+    }
+    let positions = read_positions(data, offset, offset + 12, input_channels)?;
+    positions
+        .into_iter()
+        .map(|(curve_offset, _)| read_segmented_curve(data, curve_offset))
+        .collect()
+}
+
+fn read_mpe_matrix(data: &[u8], offset: usize) -> Option<Matrix> {
+    let input_channels = usize::from(read_u16(data, offset + 8)?);
+    let output_channels = usize::from(read_u16(data, offset + 10)?);
+    if input_channels != 3 || output_channels != 3 {
+        return None;
+    }
+    let mut m = [[0.0f32; 3]; 3];
+    let mut cursor = offset + 12;
+    for row in &mut m {
+        for value in row.iter_mut() {
+            *value = read_f32(data, cursor)?;
+            cursor += 4;
+        }
+    }
+    let mut off = [0.0f32; 3];
+    for slot in off.iter_mut() {
+        *slot = read_f32(data, cursor)?;
+        cursor += 4;
+    }
+    Some(Matrix { m, off })
+}
+
+fn read_mpe_clut(data: &[u8], offset: usize) -> Option<Clut> {
+    let input_channels = usize::from(read_u16(data, offset + 8)?);
+    let output_channels = usize::from(read_u16(data, offset + 10)?);
+    if input_channels == 0 || output_channels == 0 || input_channels > 15 {
+        return None;
+    }
+    let mut grid = Vec::with_capacity(input_channels);
+    for channel in 0..input_channels {
+        let points = usize::from(*data.get(offset + 12 + channel)?);
+        if points < 2 {
+            return None;
+        }
+        grid.push(points);
+    }
+    // An mpet CLUT is always float32; lcms MPEclut reads the entries
+    // directly after the 16 dimension bytes (cmstypes.c:4629-4665).
+    let mut cursor = offset + 28;
+    let total = product(&grid)?.checked_mul(output_channels)?;
+    if total.checked_mul(4)? > data.len().checked_sub(cursor)? {
+        return None;
+    }
+    let mut entries = Vec::with_capacity(total);
+    for _ in 0..total {
+        entries.push(read_f32(data, cursor)?);
+        cursor += 4;
+    }
+    Some(Clut {
+        grid,
+        output_channels,
+        data: Samples::F32(entries),
+    })
+}
+
+/// One segment of an ICC segmented curve (curveSegmentType, "curf").
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct CurveSegment {
+    /// -inf for the first segment, +inf for the last; the segment covers
+    /// (x0, x1] like lcms EvalSegmentedFn (cmsgamma.c:725-758).
+    x0: f32,
+    x1: f32,
+    kind: SegmentKind,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+enum SegmentKind {
+    /// Formula segment; params are the ICC parf function parameters.  lcms
+    /// maps parf type 0..=2 onto curve types 6..=8 (cmstypes.c:4285).
+    Formula { params: Vec<f32> },
+    /// Sampled segment: points split the (x0, x1] range evenly.
+    Sampled(Vec<f32>),
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct SegmentedCurve {
+    segments: Vec<CurveSegment>,
+}
+
+impl SegmentedCurve {
+    pub(crate) fn eval(&self, x: f32) -> f32 {
+        for segment in self.segments.iter().rev() {
+            if x > segment.x0 && x <= segment.x1 {
+                return segment.eval(x);
+            }
+        }
+        f32::NEG_INFINITY
+    }
+}
+
+impl CurveSegment {
+    fn eval(&self, x: f32) -> f32 {
+        match &self.kind {
+            SegmentKind::Sampled(points) => {
+                let span = self.x1 - self.x0;
+                let position = if span.is_infinite() || span == 0.0 {
+                    0.0
+                } else {
+                    (x - self.x0) / span
+                };
+                let last = points.len().saturating_sub(1);
+                let scaled = position.clamp(0.0, 1.0) * last as f32;
+                let low = (scaled.floor() as usize).min(last.saturating_sub(1));
+                let fraction = scaled - low as f32;
+                points[low] * (1.0 - fraction) + points[low + 1] * fraction
+            }
+            SegmentKind::Formula { params } => eval_formula(params, x),
+        }
+    }
+}
+
+/// lcms EvalSegmentedFn formula cases 6..=8 (cmsgamma.c:593-650).
+fn eval_formula(params: &[f32], x: f32) -> f32 {
+    let get = |index: usize| params.get(index).copied().unwrap_or(0.0);
+    match params.len() {
+        // parf type 0: Y = (aX + b)^g + c
+        4 => {
+            let (gamma, a, b, c) = (get(0), get(1), get(2), get(3));
+            let base = a * x + b;
+            if gamma == 1.0 {
+                base + c
+            } else if base < 0.0 {
+                c
+            } else {
+                base.powf(gamma) + c
+            }
+        }
+        // parf type 1: Y = a * log10(b * X^g + c) + d
+        5 => {
+            let (gamma, a, b, c, d) = (get(0), get(1), get(2), get(3), get(4));
+            let inner = b * x.powf(gamma) + c;
+            if inner <= 0.0 {
+                d
+            } else {
+                a * inner.log10() + d
+            }
+        }
+        _ => x,
+    }
+}
+
+fn read_segmented_curve(data: &[u8], offset: usize) -> Option<SegmentedCurve> {
+    if data.get(offset..offset + 4)? != b"curf" {
+        return None;
+    }
+    let n_segments = usize::from(read_u16(data, offset + 8)?);
+    if n_segments == 0 {
+        return None;
+    }
+    let mut cursor = offset + 12;
+    let mut breaks = Vec::with_capacity(n_segments.saturating_sub(1));
+    for _ in 0..n_segments.saturating_sub(1) {
+        breaks.push(read_f32(data, cursor)?);
+        cursor += 4;
+    }
+    let mut segments = Vec::with_capacity(n_segments);
+    for index in 0..n_segments {
+        let x0 = if index == 0 {
+            f32::NEG_INFINITY
+        } else {
+            breaks[index - 1]
+        };
+        let x1 = if index + 1 == n_segments {
+            f32::INFINITY
+        } else {
+            breaks[index]
+        };
+        let signature = data.get(cursor..cursor + 4)?;
+        let kind = match signature {
+            b"parf" => {
+                let kind = usize::from(read_u16(data, cursor + 8)?);
+                let count = *[4usize, 5, 5].get(kind)?;
+                let mut params = Vec::with_capacity(count);
+                for param in 0..count {
+                    params.push(read_f32(data, cursor + 12 + param * 4)?);
+                }
+                SegmentKind::Formula { params }
+            }
+            b"samf" => {
+                let count = read_u32(data, cursor + 8)? as usize;
+                if count == 0 {
+                    return None;
+                }
+                // lcms gives the first sampled point an implicit value of 0
+                // and reads Count floats after it (cmstypes.c:4298-4315).
+                let mut points = Vec::with_capacity(count + 1);
+                points.push(0.0);
+                for point in 0..count {
+                    points.push(read_f32(data, cursor + 12 + point * 4)?);
+                }
+                SegmentKind::Sampled(points)
+            }
+            _ => return None,
+        };
+        let advance = match &kind {
+            SegmentKind::Formula { params } => 12 + params.len() * 4,
+            SegmentKind::Sampled(points) => 12 + points.len() * 4,
+        };
+        segments.push(CurveSegment { x0, x1, kind });
+        cursor += advance;
+    }
+    Some(SegmentedCurve { segments })
+}
+
+fn product(values: &[usize]) -> Option<usize> {
+    let mut total = 1usize;
+    for value in values {
+        total = total.checked_mul(*value)?;
+    }
+    Some(total)
+}
+
+pub(crate) fn read_u16(data: &[u8], offset: usize) -> Option<u16> {
+    Some(u16::from_be_bytes(
+        data.get(offset..offset + 2)?.try_into().ok()?,
+    ))
+}
+
+pub(crate) fn read_u32(data: &[u8], offset: usize) -> Option<u32> {
+    Some(u32::from_be_bytes(
+        data.get(offset..offset + 4)?.try_into().ok()?,
+    ))
+}
+
+pub(crate) fn read_i32(data: &[u8], offset: usize) -> Option<i32> {
+    Some(i32::from_be_bytes(
+        data.get(offset..offset + 4)?.try_into().ok()?,
+    ))
+}
+
+fn read_f32(data: &[u8], offset: usize) -> Option<f32> {
+    Some(f32::from_be_bytes(
+        data.get(offset..offset + 4)?.try_into().ok()?,
+    ))
+}
+
+// ---------------------------------------------------------------------------
+// Intent helpers shared by the CMYK and RGB LUT transforms.
+// ---------------------------------------------------------------------------
+
+/// True for the absolute colorimetric rendering intent (PDF /RI 3).
+pub(crate) fn is_absolute(intent: u8) -> bool {
+    intent == 3
+}
+
+/// Quantises a normalised pipeline output to a byte.
+pub(crate) fn quantize(value: f32) -> u8 {
+    (value * 255.0).round().clamp(0.0, 255.0) as u8
+}
+
+/// lcms ComputeConversion for INTENT_ABSOLUTE_COLORIMETRIC with the default
+/// adaptation state 1.0: a diagonal scaling by mediaWhite/D50 applied in XYZ
+/// (cmscnvrt.c:250-269).  The destination here is the D50 PCS profile.
+pub(crate) fn absolute_to_relative(lab: [f32; 3], white: [f32; 3]) -> [f32; 3] {
+    let mut xyz = lab_d50_to_xyz(lab);
+    for (channel, value) in xyz.iter_mut().enumerate() {
+        *value *= white[channel] / D50_WHITE[channel];
+    }
+    xyz_d50_to_lab(xyz)
+}
+
+/// Inverse of absolute_to_relative for a PCS -> device direction.
+pub(crate) fn relative_to_absolute(lab: [f32; 3], white: [f32; 3]) -> [f32; 3] {
+    let mut xyz = lab_d50_to_xyz(lab);
+    for (channel, value) in xyz.iter_mut().enumerate() {
+        *value *= D50_WHITE[channel] / white[channel];
+    }
+    xyz_d50_to_lab(xyz)
+}
+
+/// lcms ComputeBlackPointCompensation (cmscnvrt.c:169-199): a diagonal
+/// matrix plus offset in XYZ such that bpin maps to bpout and D50 stays put.
+pub(crate) fn compensate_black(lab: [f32; 3], black_in: [f32; 3], black_out: [f32; 3]) -> [f32; 3] {
+    let mut xyz = lab_d50_to_xyz(lab);
+    for (channel, value) in xyz.iter_mut().enumerate() {
+        let span = black_in[channel] - D50_WHITE[channel];
+        if span == 0.0 {
+            continue;
+        }
+        let scale = (black_out[channel] - D50_WHITE[channel]) / span;
+        let offset = -D50_WHITE[channel] * (black_out[channel] - black_in[channel]) / span;
+        *value = scale * *value + offset;
+    }
+    xyz_d50_to_lab(xyz)
+}
+
+/// Reads wtpt with the lcms display-profile fix: a missing tag is D50, and a
+/// v2 display profile is forced to D50 (cmsio1.c:62-90).
+pub(crate) fn media_white_point(data: &[u8]) -> [f32; 3] {
+    match find_tag(data, b"wtpt") {
+        Some(tag) => {
+            let version = read_u32(data, 8).unwrap_or(0);
+            if version < 0x0400_0000 && data.get(12..16) == Some(b"mntr") {
+                D50_WHITE
+            } else {
+                parse_xyz(tag).unwrap_or(D50_WHITE)
+            }
+        }
+        None => D50_WHITE,
+    }
+}
+
+/// Reads bkpt.  lcms' default build never consults this tag
+/// (CMS_USE_PROFILE_BLACK_POINT_TAG is off, cmssamp.c:277); the transforms
+/// follow the brief: use the tag when present and zero otherwise.
+pub(crate) fn media_black_point(data: &[u8]) -> [f32; 3] {
+    find_tag(data, b"bkpt")
+        .and_then(parse_xyz)
+        .unwrap_or([0.0; 3])
+}
+
+pub(crate) fn find_tag<'a>(data: &'a [u8], wanted: &[u8; 4]) -> Option<&'a [u8]> {
+    let tags = read_u32(data, 128)? as usize;
+    for index in 0..tags {
+        let entry = 132 + index * 12;
+        if data.get(entry..entry + 4)? != wanted {
+            continue;
+        }
+        let offset = read_u32(data, entry + 4)? as usize;
+        let size = read_u32(data, entry + 8)? as usize;
+        return data.get(offset..offset.checked_add(size)?);
+    }
+    None
+}
+
+fn parse_xyz(tag: &[u8]) -> Option<[f32; 3]> {
+    if tag.get(..4)? != b"XYZ " {
+        return None;
+    }
+    Some([
+        read_i32(tag, 8)? as f32 / 65_536.0,
+        read_i32(tag, 12)? as f32 / 65_536.0,
+        read_i32(tag, 16)? as f32 / 65_536.0,
+    ])
+}

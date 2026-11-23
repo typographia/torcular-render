@@ -5,6 +5,13 @@
 //! uses for those profiles, so applying it here reproduces pdfium's colour
 //! management without linking a C library.
 
+#[path = "lut.rs"]
+pub(crate) mod lut;
+#[path = "rgb_lut.rs"]
+pub mod rgb_lut;
+
+pub use rgb_lut::RgbLutTransform;
+
 /// D50-adapted linear sRGB matrix (Bradford adaptation), as used by lcms.
 #[allow(clippy::excessive_precision)]
 const D50_TO_SRGB: [[f32; 3]; 3] = [
@@ -719,6 +726,11 @@ impl GrayTransform {
         srgb_bytes(xyz_d50_to_srgb_f32(self.xyz(gray)))
     }
 
+    /// kTRC -> linear Y -> D50 XYZ -> Lab (v4 scale).
+    pub fn to_pcs(&self, gray: u8) -> [f32; 3] {
+        xyz_d50_to_lab(self.xyz(gray))
+    }
+
     /// Same conversion from a 0..1 sample, without the 8-bit round trip.
     pub fn apply_f32(&self, gray: f32) -> [u8; 3] {
         srgb_bytes(xyz_d50_to_srgb_f32(self.xyz_f32(gray)))
@@ -727,11 +739,6 @@ impl GrayTransform {
     /// 0..1 gray -> PCS Lab (v4 scale).
     pub fn to_pcs_f32(&self, gray: f32) -> [f32; 3] {
         xyz_d50_to_lab(self.xyz_f32(gray))
-    }
-
-    /// kTRC -> linear Y -> D50 XYZ -> Lab (v4 scale).
-    pub fn to_pcs(&self, gray: u8) -> [f32; 3] {
-        xyz_d50_to_lab(self.xyz(gray))
     }
 
     /// Lab (v4 scale) -> D50 XYZ -> Y -> inverse kTRC -> gray byte.
