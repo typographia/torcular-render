@@ -129,6 +129,149 @@ impl CmykIccTransform {
     }
 }
 
+impl CmykIccTransform {
+    /// Device CMYK (0..1 floats) -> PCS Lab without quantising to bytes.
+    pub fn to_pcs_f32(&self, input: &[f32], intent: u8) -> Option<[f32; 3]> {
+        let lut = pick(&self.a2b, intent)?;
+        lut.decode_pcs(&lut.eval(input))
+    }
+
+    /// Device CMYK (0..1 floats) -> sRGB.  Falls back to the device formula
+    /// when the profile has no forward table.
+    pub fn apply_f32(&self, input: &[f32], intent: u8) -> [u8; 3] {
+        match self.to_pcs_f32(input, intent) {
+            Some(lab) => crate::icc::srgb_bytes(crate::icc::lab_d50_to_srgb_f32(lab)),
+            None => {
+                let sample = |index: usize| {
+                    (input.get(index).copied().unwrap_or(0.0).clamp(0.0, 1.0) * 255.0).round() as u8
+                };
+                crate::cmyk::to_rgb(sample(0), sample(1), sample(2), sample(3))
+            }
+        }
+    }
+}
+
+/// A three-channel LUT profile (an `RGB ` device space with A2B/B2A tags).
+///
+/// Matrix/TRC RGB profiles stay on `icc::IccTransform`; this covers the
+/// v4 display/print profiles that describe their conversion as a LUT.
+#[derive(Clone, Debug, PartialEq)]
+pub struct RgbLutTransform {
+    a2b: [Option<Lut>; 3],
+    b2a: [Option<Lut>; 3],
+}
+
+impl RgbLutTransform {
+    pub fn parse(data: &[u8]) -> Option<Self> {
+        if data.len() < 132 || &data[16..20] != b"RGB " {
+            return None;
+        }
+        let pcs_lab = match data.get(20..24)? {
+            b"Lab " => true,
+            b"XYZ " => false,
+            _ => return None,
+        };
+        let tags = read_u32(data, 128)? as usize;
+        if 132usize.checked_add(tags.checked_mul(12)?)? > data.len() {
+            return None;
+        }
+        let mut a2b: [Option<Lut>; 3] = [None, None, None];
+        let mut b2a: [Option<Lut>; 3] = [None, None, None];
+        for index in 0..tags {
+            let entry = 132 + index * 12;
+            let signature = data.get(entry..entry + 4)?;
+            let offset = read_u32(data, entry + 4)? as usize;
+            let size = read_u32(data, entry + 8)? as usize;
+            let end = offset.checked_add(size)?;
+            let tag = data.get(offset..end)?;
+            let (forward, intent) = match signature {
+                b"A2B0" => (true, 0usize),
+                b"A2B1" => (true, 1),
+                b"A2B2" => (true, 2),
+                b"B2A0" => (false, 0),
+                b"B2A1" => (false, 1),
+                b"B2A2" => (false, 2),
+                _ => continue,
+            };
+            if let Some(lut) = parse_lut(tag, pcs_lab) {
+                if forward {
+                    a2b[intent] = Some(lut);
+                } else {
+                    b2a[intent] = Some(lut);
+                }
+            }
+        }
+        if a2b.iter().all(Option::is_none) && b2a.iter().all(Option::is_none) {
+            return None;
+        }
+        Some(Self { a2b, b2a })
+    }
+
+    pub fn has_forward(&self) -> bool {
+        self.a2b.iter().any(Option::is_some)
+    }
+
+    pub fn has_reverse(&self) -> bool {
+        self.b2a.iter().any(Option::is_some)
+    }
+
+    /// Device RGB -> sRGB using intent 0 (perceptual).
+    pub fn apply(&self, rgb: [u8; 3]) -> [u8; 3] {
+        self.apply_with_intent(rgb, 0)
+    }
+
+    pub fn apply_with_intent(&self, rgb: [u8; 3], intent: u8) -> [u8; 3] {
+        match self.to_pcs(rgb, intent) {
+            Some(lab) => crate::icc::srgb_bytes(crate::icc::lab_d50_to_srgb_f32(lab)),
+            // No forward table: the device RGB values are already sRGB.
+            None => rgb,
+        }
+    }
+
+    pub fn apply_f32(&self, input: &[f32], intent: u8) -> [u8; 3] {
+        match self.to_pcs_f32(input, intent) {
+            Some(lab) => crate::icc::srgb_bytes(crate::icc::lab_d50_to_srgb_f32(lab)),
+            None => {
+                let sample = |index: usize| {
+                    (input.get(index).copied().unwrap_or(0.0).clamp(0.0, 1.0) * 255.0).round() as u8
+                };
+                [sample(0), sample(1), sample(2)]
+            }
+        }
+    }
+
+    pub fn to_pcs(&self, rgb: [u8; 3], intent: u8) -> Option<[f32; 3]> {
+        self.to_pcs_f32(
+            &[
+                f32::from(rgb[0]) / 255.0,
+                f32::from(rgb[1]) / 255.0,
+                f32::from(rgb[2]) / 255.0,
+            ],
+            intent,
+        )
+    }
+
+    /// Device RGB (0..1 floats) -> PCS Lab without quantising to bytes.
+    pub fn to_pcs_f32(&self, input: &[f32], intent: u8) -> Option<[f32; 3]> {
+        let lut = pick(&self.a2b, intent)?;
+        lut.decode_pcs(&lut.eval(input))
+    }
+
+    /// PCS Lab -> device RGB.  None when the profile has no B2A table.
+    pub fn from_pcs(&self, lab: [f32; 3], intent: u8) -> Option<[u8; 3]> {
+        let lut = pick(&self.b2a, intent)?;
+        let output = lut.eval(&lut.encode_pcs(lab));
+        if output.len() < 3 {
+            return None;
+        }
+        Some([
+            quantize(output[0]),
+            quantize(output[1]),
+            quantize(output[2]),
+        ])
+    }
+}
+
 fn quantize(value: f32) -> u8 {
     (value * 255.0).round().clamp(0.0, 255.0) as u8
 }
@@ -1277,6 +1420,83 @@ mod tests {
                     delta.abs() <= 4,
                     "Lab {lab:?} -> {device:?}, lcms {expected:?}"
                 );
+            }
+        }
+    }
+
+    fn mft2_constant_rgb(lab: [f32; 3]) -> Vec<u8> {
+        let mut tag = Vec::new();
+        tag.extend_from_slice(b"mft2");
+        tag.extend_from_slice(&[0u8; 4]);
+        tag.push(3);
+        tag.push(3);
+        tag.push(2);
+        tag.push(0);
+        for index in 0..9 {
+            let value = if index % 4 == 0 { 1.0 } else { 0.0 };
+            tag.extend_from_slice(&fixed(value));
+        }
+        tag.extend_from_slice(&2u16.to_be_bytes());
+        tag.extend_from_slice(&2u16.to_be_bytes());
+        for _ in 0..3 {
+            tag.extend_from_slice(&0u16.to_be_bytes());
+            tag.extend_from_slice(&65535u16.to_be_bytes());
+        }
+        let codes = [
+            (lab[0] * 652.8).round() as u16,
+            ((lab[1] + 128.0) * 256.0).round() as u16,
+            ((lab[2] + 128.0) * 256.0).round() as u16,
+        ];
+        for _ in 0..8 {
+            for code in codes {
+                tag.extend_from_slice(&code.to_be_bytes());
+            }
+        }
+        for _ in 0..3 {
+            tag.extend_from_slice(&0u16.to_be_bytes());
+            tag.extend_from_slice(&65535u16.to_be_bytes());
+        }
+        tag
+    }
+
+    #[test]
+    fn rgb_lut_maps_through_its_clut_and_f32_path() {
+        // Every CLUT cell maps to the same Lab, so any RGB reaches the same
+        // colour and the u8 and f32 entry points must agree.
+        let profile = build_profile(
+            0x0400_0000,
+            b"RGB ",
+            b"Lab ",
+            &[(b"A2B0", mft2_constant_rgb([50.0, 0.0, 0.0]))],
+        );
+        let transform = RgbLutTransform::parse(&profile).expect("parse rgb lut");
+        assert!(transform.has_forward());
+        assert!(!transform.has_reverse());
+        let pcs = transform.to_pcs([255, 0, 0], 0).expect("pcs");
+        assert!((pcs[0] - 50.0).abs() < 0.1, "{pcs:?}");
+        assert!(pcs[1].abs() < 0.1 && pcs[2].abs() < 0.1, "{pcs:?}");
+        let want = crate::icc::srgb_bytes(crate::icc::lab_d50_to_srgb_f32(pcs));
+        assert_eq!(transform.apply([255, 0, 0]), want);
+        assert_eq!(transform.apply_f32(&[1.0, 0.0, 0.0], 0), want);
+        // The CLUT is constant, so a black input reaches the same place.
+        assert_eq!(transform.to_pcs([0, 0, 0], 0), Some(pcs));
+    }
+
+    #[test]
+    fn cmyk_f32_input_matches_the_byte_path() {
+        let Ok(data) = std::fs::read(
+            "/usr/share/ghostscript/10.06.0/iccprofiles/default_cmyk.icc",
+        ) else {
+            return;
+        };
+        let transform = CmykIccTransform::parse(&data).expect("parse default_cmyk");
+        for cmyk in [[0u8, 0, 0, 0], [0, 255, 0, 0], [128, 64, 32, 16], [0, 0, 0, 255]] {
+            let float = cmyk.map(|value| f32::from(value) / 255.0);
+            assert_eq!(transform.apply_f32(&float, 0), transform.apply(cmyk));
+            let lab_byte = transform.to_pcs(cmyk, 1).expect("pcs");
+            let lab_float = transform.to_pcs_f32(&float, 1).expect("pcs f32");
+            for channel in 0..3 {
+                assert!((lab_byte[channel] - lab_float[channel]).abs() < 1.0e-4);
             }
         }
     }

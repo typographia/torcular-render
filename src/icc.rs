@@ -719,6 +719,16 @@ impl GrayTransform {
         srgb_bytes(xyz_d50_to_srgb_f32(self.xyz(gray)))
     }
 
+    /// Same conversion from a 0..1 sample, without the 8-bit round trip.
+    pub fn apply_f32(&self, gray: f32) -> [u8; 3] {
+        srgb_bytes(xyz_d50_to_srgb_f32(self.xyz_f32(gray)))
+    }
+
+    /// 0..1 gray -> PCS Lab (v4 scale).
+    pub fn to_pcs_f32(&self, gray: f32) -> [f32; 3] {
+        xyz_d50_to_lab(self.xyz_f32(gray))
+    }
+
     /// kTRC -> linear Y -> D50 XYZ -> Lab (v4 scale).
     pub fn to_pcs(&self, gray: u8) -> [f32; 3] {
         xyz_d50_to_lab(self.xyz(gray))
@@ -749,7 +759,11 @@ impl GrayTransform {
     }
 
     fn xyz(&self, gray: u8) -> [f32; 3] {
-        let y = self.curve.eval(f32::from(gray) / 255.0);
+        self.xyz_f32(f32::from(gray) / 255.0)
+    }
+
+    fn xyz_f32(&self, gray: f32) -> [f32; 3] {
+        let y = self.curve.eval(gray.clamp(0.0, 1.0));
         [D50_WHITE[0] * y, D50_WHITE[1] * y, D50_WHITE[2] * y]
     }
 }
