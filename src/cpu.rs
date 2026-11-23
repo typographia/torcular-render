@@ -3963,6 +3963,18 @@ fn decode_image_rgba(image: &ImageData, intent: u8, bpc: bool) -> Option<(u32, u
             pixel[2] = (rgb[2] * 255.0).round().clamp(0.0, 255.0) as u8;
         }
     }
+    // A gray image carries the profile's kTRC here.  The 16-bit raw path
+    // applied it while decoding to keep the extra precision; every other
+    // path (8-bit raw, DCT, JPX) applies it once, after decode.
+    let gray_applied_inside = image.filter == ImageFilter::Raw && image.bits_per_component > 8;
+    if image.color_space == ImageColorSpace::Gray && !gray_applied_inside {
+        if let Some(IccProfile::Gray(profile)) = image.icc.as_deref() {
+            for pixel in rgba.as_chunks_mut::<4>().0 {
+                let rgb = profile.apply(pixel[0]);
+                pixel[..3].copy_from_slice(&rgb);
+            }
+        }
+    }
     if let Some(IccProfile::Rgb(profile)) = image.icc.as_deref() {
         for pixel in rgba.as_chunks_mut::<4>().0 {
             let rgb = profile.apply_with_options([pixel[0], pixel[1], pixel[2]], intent, bpc);
@@ -5330,6 +5342,42 @@ mod tests {
             let got = &pixmap.data()[index * 4..index * 4 + 4];
             assert_eq!(got, want, "palette tint {index}");
         }
+    }
+
+    #[test]
+    fn an_eight_bit_gray_image_applies_its_icc_curve_once() {
+        let Ok(data) = std::fs::read(
+            "/usr/share/ghostscript/10.06.0/iccprofiles/default_gray.icc",
+        ) else {
+            return;
+        };
+        let profile = crate::icc::GrayTransform::parse(&data).expect("parse default_gray");
+        let image = |bits: u8, samples: Vec<u8>| ImageData {
+            lab: false,
+            width: 1,
+            height: 1,
+            bits_per_component: bits,
+            color_space: ImageColorSpace::Gray,
+            filter: ImageFilter::Raw,
+            data: std::sync::Arc::new(samples),
+            palette: None,
+            cmyk_palette: None,
+            cmyk_palette_icc: None,
+            mask_ranges: None,
+            decode: None,
+            image_mask: false,
+            smask: None,
+            mask_image: None,
+            matte: None,
+            icc: Some(std::sync::Arc::new(crate::IccProfile::Gray(profile.clone()))),
+            interpolate: false,
+        };
+        let (_, _, byte) = decode_image_rgba(&image(8, vec![128]), 0, false).expect("8-bit");
+        assert_eq!(&byte[..3], &profile.apply(128));
+        // 0x8000/0xFFFF, not a byte round trip: the 16-bit path must not be
+        // transformed a second time by the final gray hook.
+        let (_, _, wide) = decode_image_rgba(&image(16, vec![0x80, 0x00]), 0, false).expect("16-bit");
+        assert_eq!(&wide[..3], &profile.apply_f32(32768.0 / 65535.0));
     }
 
     #[test]
