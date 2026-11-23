@@ -54,12 +54,65 @@ pub enum ImageFilter {
     },
 }
 
+/// A three-channel `/ICCBased` profile: a matrix/TRC shaper or a LUT.
+/// lcms prefers the LUT tags when a profile carries both, so a parsed LUT
+/// wins over the colorant/curve path.
+#[derive(Clone, Debug, PartialEq)]
+pub enum RgbProfile {
+    Matrix(icc::IccTransform),
+    Lut(cmyk_icc::RgbLutTransform),
+}
+
+impl RgbProfile {
+    pub fn apply(&self, rgb: [u8; 3]) -> [u8; 3] {
+        match self {
+            Self::Matrix(profile) => profile.apply(rgb),
+            Self::Lut(profile) => profile.apply(rgb),
+        }
+    }
+
+    pub fn apply_with_intent(&self, rgb: [u8; 3], intent: u8) -> [u8; 3] {
+        match self {
+            // A matrix/TRC shaper has no per-intent tables.
+            Self::Matrix(profile) => profile.apply(rgb),
+            Self::Lut(profile) => profile.apply_with_intent(rgb, intent),
+        }
+    }
+
+    pub fn apply_f32(&self, input: &[f32], intent: u8) -> [u8; 3] {
+        match self {
+            Self::Matrix(profile) => {
+                let sample = |index: usize| {
+                    (input.get(index).copied().unwrap_or(0.0).clamp(0.0, 1.0) * 255.0).round() as u8
+                };
+                profile.apply([sample(0), sample(1), sample(2)])
+            }
+            Self::Lut(profile) => profile.apply_f32(input, intent),
+        }
+    }
+
+    pub fn apply_rgba(&self, rgba: &mut [u8], intent: u8) {
+        match self {
+            Self::Matrix(profile) => profile.apply_rgba(rgba),
+            Self::Lut(profile) => {
+                for pixel in rgba.chunks_exact_mut(4) {
+                    let rgb =
+                        profile.apply_with_intent([pixel[0], pixel[1], pixel[2]], intent);
+                    pixel[0] = rgb[0];
+                    pixel[1] = rgb[1];
+                    pixel[2] = rgb[2];
+                }
+            }
+        }
+    }
+}
+
 /// A parsed `/ICCBased` profile.  The stream's `/N` selects the variant
-/// (ISO 32000-1 Table 67): three channels is a matrix/TRC RGB profile, four
-/// is a CMYK LUT profile.
+/// (ISO 32000-1 Table 67): one channel is a gray kTRC profile, three is an
+/// RGB shaper/LUT, four is a CMYK LUT.
 #[derive(Clone, Debug, PartialEq)]
 pub enum IccProfile {
-    Rgb(icc::IccTransform),
+    Rgb(RgbProfile),
     Cmyk(cmyk_icc::CmykIccTransform),
     Gray(icc::GrayTransform),
 }
@@ -72,7 +125,14 @@ impl IccProfile {
     pub fn parse(data: &[u8]) -> Option<Self> {
         match data.get(16..20)? {
             b"GRAY" => icc::GrayTransform::parse(data).map(Self::Gray),
-            b"RGB " => icc::IccTransform::parse(data).map(Self::Rgb),
+            b"RGB " => {
+                if let Some(lut) = cmyk_icc::RgbLutTransform::parse(data) {
+                    if lut.has_forward() {
+                        return Some(Self::Rgb(RgbProfile::Lut(lut)));
+                    }
+                }
+                icc::IccTransform::parse(data).map(|profile| Self::Rgb(RgbProfile::Matrix(profile)))
+            }
             b"CMYK" => cmyk_icc::CmykIccTransform::parse(data).map(Self::Cmyk),
             _ => None,
         }

@@ -3902,8 +3902,8 @@ fn decode_image_rgba(image: &ImageData, intent: u8) -> Option<(u32, u32, Vec<u8>
             pixel[2] = (rgb[2] * 255.0).round().clamp(0.0, 255.0) as u8;
         }
     }
-    if let Some(IccProfile::Rgb(icc)) = image.icc.as_deref() {
-        icc.apply_rgba(&mut rgba);
+    if let Some(IccProfile::Rgb(profile)) = image.icc.as_deref() {
+        profile.apply_rgba(&mut rgba, intent);
     }
     Some((width, height, rgba))
 }
