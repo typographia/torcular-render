@@ -368,6 +368,15 @@ pub struct ImageData {
     /// A CMYK group whose own profile differs links each palette tint through
     /// the PCS instead of assuming the device CMYK space.
     pub cmyk_palette_icc: Option<Arc<IccProfile>>,
+    /// The ICC profile behind an `/Indexed` image's RGB (or gray) base space.
+    /// `palette` holds the parse-time conversion under intent 0 / BPC off;
+    /// `palette_src` keeps the source components so the renderer converts a
+    /// palette entry under the paint-time intent/BPC instead.
+    pub palette_icc: Option<Arc<IccProfile>>,
+    /// The source components behind `palette`, four bytes per entry in the
+    /// base profile's colour space.  Only an intent/BPC-sensitive base space
+    /// fills this.
+    pub palette_src: Option<Arc<Vec<[u8; 4]>>>,
     /// `/Mask` colour-key ranges, alternating minimum and maximum.
     pub mask_ranges: Option<Arc<Vec<i64>>>,
     /// `/Decode` array mapping raw samples to component values.  Defaults
@@ -512,23 +521,29 @@ pub struct ShadingData {
     /// When it differs from the group's profile the interpreter links the
     /// samples through the PCS before painting an ink pass.
     pub icc: Option<Arc<IccProfile>>,
-    /// Source components behind `stops` for an axial/radial shading whose
-    /// conversion depends on the rendering intent or BPC (an ICC LUT space,
-    /// possibly reached through Indexed/Separation/DeviceN).  The stops are
-    /// re-converted at paint time when the state differs from the parse-time
-    /// intent 0 / BPC off.  Mesh and sampled shadings leave this `None`.
+    /// Source components behind `stops` (axial/radial) or `pixels`
+    /// (type 1 and mesh) for a shading whose conversion depends on the
+    /// rendering intent or BPC (an ICC LUT space, possibly reached through
+    /// Indexed/Separation/DeviceN).  The samples are re-converted at paint
+    /// time when the state differs from the parse-time intent 0 / BPC off.
     pub source: Option<ShadingSource>,
 }
 
-/// The intent/BPC-sensitive source of a shading's gradient samples.
+/// The intent/BPC-sensitive source of a shading's samples.
 #[derive(Clone, Debug, PartialEq)]
 pub struct ShadingSource {
     /// The ICC profile the components belong to.
     pub profile: Arc<IccProfile>,
-    /// One padded component quadruple per stop, in source order.
+    /// One padded component quadruple per stop, in source order.  Empty for
+    /// a sampled or mesh shading.
     pub stops: Arc<Vec<[f32; 4]>>,
     /// `/Background` in the same components.
     pub background: Option<[f32; 4]>,
+    /// Four source bytes per pixel for a type 1 or mesh shading, in the row
+    /// order of [ShadingKind::Sampled::pixels].  `None` for an axial/radial
+    /// shading and when a texture exceeds the source-retention limit (its
+    /// pixels then stay at the parse-time conversion).
+    pub pixels: Option<Arc<Vec<u8>>>,
 }
 
 impl ShadingData {
@@ -1086,6 +1101,8 @@ mod tests {
             palette: None,
             cmyk_palette: None,
             cmyk_palette_icc: None,
+            palette_icc: None,
+            palette_src: None,
             mask_ranges: None,
             decode: None,
             image_mask: false,

@@ -2777,6 +2777,10 @@ struct ImageCacheKey {
     /// The profile behind an Indexed image's CMYK base: two images with the
     /// same palette tints but different profiles decode differently.
     cmyk_palette_icc: usize,
+    /// The profile and source components behind an Indexed image's RGB base:
+    /// the palette is re-converted per intent/BPC.
+    palette_icc: usize,
+    palette_src: usize,
     masks: usize,
     decode: usize,
     smask: usize,
@@ -2962,6 +2966,8 @@ fn image_cache_key(
             .as_ref()
             .map_or(0, |value| Arc::as_ptr(value) as *const u8 as usize),
         cmyk_palette_icc: arc_addr(image.cmyk_palette_icc.as_ref()),
+        palette_icc: arc_addr(image.palette_icc.as_ref()),
+        palette_src: arc_addr(image.palette_src.as_ref()),
         masks: image
             .mask_ranges
             .as_ref()
@@ -4584,11 +4590,7 @@ fn matte_rgb(image: &ImageData, matte: &[f32], intent: u8, bpc: Bpc) -> [f32; 3]
             // The single component is the palette index (pdf.js
             // IndexedCS.getRgbItem, colorspace.js:495-508).
             let index = matte.first().copied().unwrap_or(0.0).round().max(0.0) as usize;
-            let palette = image.palette.as_deref();
-            let entry = palette
-                .and_then(|palette| palette.get(index))
-                .copied()
-                .unwrap_or([0, 0, 0]);
+            let entry = indexed_rgb(image, index, intent, bpc);
             [
                 f32::from(entry[0]),
                 f32::from(entry[1]),
@@ -4645,6 +4647,28 @@ fn decoded_index(image: &ImageData, sample: u32, maximum: u32, palette_len: usiz
 /// with an image whose palette was patched at paint time (and with the ink
 /// passes, which link the same tints).
 fn indexed_rgb(image: &ImageData, index: usize, intent: u8, bpc: Bpc) -> [u8; 3] {
+    // An Indexed image whose RGB base is an /ICCBased profile keeps the source
+    // components, so the entry converts under the paint-time intent/BPC
+    // instead of the parse-time intent 0 / BPC off baked into `palette`.
+    if let (Some(source), Some(profile)) =
+        (image.palette_src.as_deref(), image.palette_icc.as_deref())
+    {
+        if let Some(entry) = source.get(index) {
+            let components = [
+                f32::from(entry[0]) / 255.0,
+                f32::from(entry[1]) / 255.0,
+                f32::from(entry[2]) / 255.0,
+                f32::from(entry[3]) / 255.0,
+            ];
+            if let Some(rgb) = profile.convert_components(&components, intent, bpc) {
+                return [
+                    (rgb[0].clamp(0.0, 1.0) * 255.0).round() as u8,
+                    (rgb[1].clamp(0.0, 1.0) * 255.0).round() as u8,
+                    (rgb[2].clamp(0.0, 1.0) * 255.0).round() as u8,
+                ];
+            }
+        }
+    }
     if let (Some(palette), Some(IccProfile::Cmyk(profile))) = (
         image.cmyk_palette.as_deref(),
         image.cmyk_palette_icc.as_deref(),
@@ -4681,6 +4705,14 @@ fn decode_raw_image_rgba(image: &ImageData, intent: u8, bpc: Bpc) -> Option<(u32
         return decode_raw_image_rgba_8(image, width, height, components, intent, bpc);
     }
     let maximum = (1u32 << bits) - 1;
+    // One conversion per palette entry per decode; the per-pixel reads below
+    // then only index the table.
+    let indexed_lut = (image.color_space == ImageColorSpace::Indexed).then(|| {
+        let palette_len = image.palette.as_deref().map_or(1, Vec::len);
+        (0..palette_len)
+            .map(|index| indexed_rgb(image, index, intent, bpc))
+            .collect::<Vec<[u8; 3]>>()
+    });
     let mut rgba = Vec::with_capacity(width * height * 4);
     for y in 0..height {
         let row_start = y * row_bytes * 8;
@@ -4708,10 +4740,13 @@ fn decode_raw_image_rgba(image: &ImageData, intent: u8, bpc: Bpc) -> Option<(u32
             }
             match image.color_space {
                 ImageColorSpace::Indexed => {
-                    let palette = image.palette.as_deref();
-                    let palette_len = palette.map_or(1, Vec::len);
+                    let palette_len = image.palette.as_deref().map_or(1, Vec::len);
                     let index = decoded_index(image, samples[0], maximum, palette_len);
-                    let entry = indexed_rgb(image, index, intent, bpc);
+                    let entry = indexed_lut
+                        .as_ref()
+                        .and_then(|lut| lut.get(index))
+                        .copied()
+                        .unwrap_or([0, 0, 0]);
                     rgba.extend_from_slice(&[entry[0], entry[1], entry[2], 255]);
                 }
                 ImageColorSpace::Gray => {
@@ -5440,6 +5475,8 @@ mod tests {
             palette: None,
             cmyk_palette: None,
             cmyk_palette_icc: None,
+            palette_icc: None,
+            palette_src: None,
             mask_ranges: None,
             decode: None,
             image_mask: false,
@@ -5493,6 +5530,8 @@ mod tests {
             palette: None,
             cmyk_palette: None,
             cmyk_palette_icc: None,
+            palette_icc: None,
+            palette_src: None,
             mask_ranges: None,
             decode: None,
             image_mask: false,
@@ -5565,6 +5604,8 @@ mod tests {
             palette: None,
             cmyk_palette: None,
             cmyk_palette_icc: None,
+            palette_icc: None,
+            palette_src: None,
             mask_ranges: None,
             decode: None,
             image_mask: false,
@@ -5663,6 +5704,8 @@ mod tests {
             palette: None,
             cmyk_palette: None,
             cmyk_palette_icc: None,
+            palette_icc: None,
+            palette_src: None,
             mask_ranges: None,
             decode: None,
             image_mask: false,
@@ -5790,16 +5833,20 @@ mod tests {
     }
 
     /// A v2 RGB LUT profile whose A2B0 maps the first channel to a ramp of
-    /// PCS L*, with a/b fixed at 0.
+    /// PCS L*, with a/b fixed at 0.  A2B1 is the inverse ramp so a relative
+    /// colorimetric conversion differs from the perceptual one.
     fn rgb_lut_profile() -> Vec<u8> {
         let mut clut = Vec::new();
+        let mut relative = Vec::new();
         for cell in 0..8usize {
             let level = ((cell / 4) * 255) as u8;
             clut.extend_from_slice(&[level, 128, 128]);
+            relative.extend_from_slice(&[255 - level, 128, 128]);
         }
-        let tags: [(&[u8; 4], Vec<u8>); 2] = [
+        let tags: [(&[u8; 4], Vec<u8>); 3] = [
             (b"wtpt", xyz_tag([0.9505, 1.0, 1.089])),
             (b"A2B0", mft1_rgb_tag(2, &clut)),
+            (b"A2B1", mft1_rgb_tag(2, &relative)),
         ];
         let mut data = vec![0u8; 132];
         data[8..12].copy_from_slice(&0x0210_0000u32.to_be_bytes());
@@ -6126,6 +6173,8 @@ mod tests {
             palette: None,
             cmyk_palette: None,
             cmyk_palette_icc: None,
+            palette_icc: None,
+            palette_src: None,
             mask_ranges: None,
             decode: None,
             image_mask: false,
@@ -6208,6 +6257,8 @@ mod tests {
             palette: None,
             cmyk_palette: Some(Arc::new(tints.clone())),
             cmyk_palette_icc: Some(Arc::new(crate::IccProfile::Cmyk(source.clone()))),
+            palette_icc: None,
+            palette_src: None,
             mask_ranges: None,
             decode: None,
             image_mask: false,
@@ -6255,6 +6306,8 @@ mod tests {
             palette: None,
             cmyk_palette: None,
             cmyk_palette_icc: None,
+            palette_icc: None,
+            palette_src: None,
             mask_ranges: None,
             decode: None,
             image_mask: false,
@@ -6291,6 +6344,8 @@ mod tests {
             palette: None,
             cmyk_palette: None,
             cmyk_palette_icc: None,
+            palette_icc: None,
+            palette_src: None,
             mask_ranges: None,
             decode: None,
             image_mask: false,
@@ -6328,6 +6383,8 @@ mod tests {
             palette: None,
             cmyk_palette: None,
             cmyk_palette_icc: None,
+            palette_icc: None,
+            palette_src: None,
             mask_ranges: None,
             decode: None,
             image_mask: false,
@@ -6445,6 +6502,8 @@ mod tests {
             palette: None,
             cmyk_palette: None,
             cmyk_palette_icc: None,
+            palette_icc: None,
+            palette_src: None,
             mask_ranges: None,
             decode: None,
             image_mask: false,
@@ -6694,6 +6753,8 @@ mod tests {
             palette: None,
             cmyk_palette: None,
             cmyk_palette_icc: None,
+            palette_icc: None,
+            palette_src: None,
             mask_ranges: None,
             decode: None,
             image_mask: false,
@@ -6746,6 +6807,8 @@ mod tests {
             palette: None,
             cmyk_palette: None,
             cmyk_palette_icc: None,
+            palette_icc: None,
+            palette_src: None,
             mask_ranges: None,
             decode: None,
             image_mask: false,
@@ -6778,6 +6841,8 @@ mod tests {
             palette: None,
             cmyk_palette: None,
             cmyk_palette_icc: None,
+            palette_icc: None,
+            palette_src: None,
             mask_ranges: None,
             decode: None,
             image_mask: false,
@@ -6836,6 +6901,8 @@ mod tests {
             palette: None,
             cmyk_palette: None,
             cmyk_palette_icc: None,
+            palette_icc: None,
+            palette_src: None,
             mask_ranges: None,
             decode: None,
             image_mask: true,
@@ -6874,6 +6941,8 @@ mod tests {
             palette: None,
             cmyk_palette: None,
             cmyk_palette_icc: None,
+            palette_icc: None,
+            palette_src: None,
             mask_ranges: None,
             decode: None,
             image_mask: true,
@@ -6940,6 +7009,8 @@ mod tests {
             palette: None,
             cmyk_palette: None,
             cmyk_palette_icc: None,
+            palette_icc: None,
+            palette_src: None,
             mask_ranges: None,
             decode: Some(Arc::new(vec![1.0, 0.0])),
             image_mask: false,
@@ -6981,6 +7052,8 @@ mod tests {
             palette: None,
             cmyk_palette: None,
             cmyk_palette_icc: None,
+            palette_icc: None,
+            palette_src: None,
             mask_ranges: None,
             decode: None,
             image_mask: true,
@@ -7015,6 +7088,8 @@ mod tests {
             palette: None,
             cmyk_palette: None,
             cmyk_palette_icc: None,
+            palette_icc: None,
+            palette_src: None,
             mask_ranges: None,
             decode: None,
             image_mask: true,
@@ -7076,6 +7151,8 @@ mod tests {
             palette: None,
             cmyk_palette: None,
             cmyk_palette_icc: None,
+            palette_icc: None,
+            palette_src: None,
             mask_ranges: None,
             decode: None,
             image_mask: true,
@@ -7128,6 +7205,8 @@ mod tests {
             palette: None,
             cmyk_palette: None,
             cmyk_palette_icc: None,
+            palette_icc: None,
+            palette_src: None,
             mask_ranges: None,
             decode: Some(Arc::new(vec![1.0, 0.0])),
             image_mask: false,
@@ -7153,6 +7232,8 @@ mod tests {
             palette: Some(Arc::new(vec![[255, 0, 0], [0, 255, 0]])),
             cmyk_palette: None,
             cmyk_palette_icc: None,
+            palette_icc: None,
+            palette_src: None,
             mask_ranges: Some(Arc::new(vec![0, 0])),
             decode: None,
             image_mask: false,
@@ -7164,6 +7245,91 @@ mod tests {
         };
         let (_, _, rgba) = decode_image_rgba(&image, 0, OFF).expect("decodes");
         assert_eq!(rgba, vec![255, 0, 0, 0, 0, 255, 0, 255]);
+    }
+
+    /// An /Indexed image whose base is an ICC RGB LUT keeps the source
+    /// components, so the palette converts under the paint-time intent rather
+    /// than reusing the parse-time intent 0 / BPC off bytes.
+    #[test]
+    fn an_indexed_icc_rgb_palette_converts_under_the_intent() {
+        let profile = Arc::new(crate::IccProfile::Rgb(crate::RgbProfile::Lut(
+            crate::cmyk_icc::RgbLutTransform::parse(&rgb_lut_profile()).expect("rgb lut"),
+        )));
+        let sources = Arc::new(vec![[0u8, 0, 0, 0], [255, 0, 0, 0], [0, 255, 0, 0]]);
+        let convert = |source: [u8; 4], intent: u8| -> [u8; 3] {
+            let rgb = profile
+                .convert_components(
+                    &[
+                        f32::from(source[0]) / 255.0,
+                        f32::from(source[1]) / 255.0,
+                        f32::from(source[2]) / 255.0,
+                        f32::from(source[3]) / 255.0,
+                    ],
+                    intent,
+                    OFF,
+                )
+                .expect("convert");
+            [
+                (rgb[0].clamp(0.0, 1.0) * 255.0).round() as u8,
+                (rgb[1].clamp(0.0, 1.0) * 255.0).round() as u8,
+                (rgb[2].clamp(0.0, 1.0) * 255.0).round() as u8,
+            ]
+        };
+        let baked = sources
+            .iter()
+            .map(|source| convert(*source, 0))
+            .collect::<Vec<_>>();
+        let image = ImageData {
+            lab: false,
+            width: 3,
+            height: 1,
+            bits_per_component: 8,
+            color_space: ImageColorSpace::Indexed,
+            filter: ImageFilter::Raw,
+            data: Arc::new(vec![0, 1, 2]),
+            palette: Some(Arc::new(baked.clone())),
+            cmyk_palette: None,
+            cmyk_palette_icc: None,
+            palette_icc: Some(Arc::clone(&profile)),
+            palette_src: Some(Arc::clone(&sources)),
+            mask_ranges: None,
+            decode: None,
+            image_mask: false,
+            smask: None,
+            mask_image: None,
+            matte: None,
+            icc: None,
+            interpolate: false,
+        };
+        let (_, _, baked_rgba) = decode_image_rgba(&image, 0, OFF).expect("intent 0");
+        let (_, _, relative_rgba) = decode_image_rgba(&image, 1, OFF).expect("intent 1");
+        assert_eq!(
+            &baked_rgba[..3],
+            &baked[0],
+            "intent 0 keeps the baked palette"
+        );
+        assert_ne!(relative_rgba, baked_rgba, "the relative table differs");
+        for (index, source) in sources.iter().enumerate() {
+            assert_eq!(
+                &relative_rgba[index * 4..index * 4 + 3],
+                &convert(*source, 1)
+            );
+        }
+        // Without an ICC base the palette is used as stored for every intent.
+        let mut plain = image.clone();
+        plain.palette_icc = None;
+        plain.palette_src = None;
+        let (_, _, plain_default) = decode_image_rgba(&plain, 0, OFF).expect("plain");
+        let (_, _, plain_relative) = decode_image_rgba(&plain, 1, OFF).expect("plain");
+        assert_eq!(plain_default, plain_relative);
+        assert_eq!(&plain_default[..3], &baked[0]);
+        // The cache key must distinguish the retained source palette.
+        let mut other = image.clone();
+        other.palette_src = Some(Arc::new(vec![[9, 9, 9, 9]; 3]));
+        assert!(
+            image_cache_key(&image, None, 0, 0, OFF) != image_cache_key(&other, None, 0, 0, OFF),
+            "the source palette must split the cache entry"
+        );
     }
 
     #[test]
@@ -7178,6 +7344,8 @@ mod tests {
             palette: None,
             cmyk_palette: None,
             cmyk_palette_icc: None,
+            palette_icc: None,
+            palette_src: None,
             mask_ranges: None,
             decode: None,
             image_mask: false,
@@ -7198,6 +7366,8 @@ mod tests {
             palette: None,
             cmyk_palette: None,
             cmyk_palette_icc: None,
+            palette_icc: None,
+            palette_src: None,
             mask_ranges: Some(Arc::new(vec![0, 0])),
             decode: None,
             image_mask: false,
@@ -7222,6 +7392,8 @@ mod tests {
             palette: Some(Arc::new(vec![[0, 0, 0], [0, 255, 0]])),
             cmyk_palette: None,
             cmyk_palette_icc: None,
+            palette_icc: None,
+            palette_src: None,
             mask_ranges: Some(Arc::new(vec![0, 0, 0, 0, 0, 0])),
             decode: None,
             image_mask: false,
@@ -7442,6 +7614,8 @@ mod tests {
                 palette: None,
                 cmyk_palette: None,
                 cmyk_palette_icc: None,
+                palette_icc: None,
+                palette_src: None,
                 mask_ranges: None,
                 decode: None,
                 image_mask: false,
@@ -7479,6 +7653,8 @@ mod tests {
             palette: None,
             cmyk_palette: None,
             cmyk_palette_icc: None,
+            palette_icc: None,
+            palette_src: None,
             mask_ranges: None,
             decode: None,
             image_mask: false,
@@ -7530,6 +7706,8 @@ mod tests {
             palette: None,
             cmyk_palette: None,
             cmyk_palette_icc: None,
+            palette_icc: None,
+            palette_src: None,
             mask_ranges: None,
             decode: None,
             image_mask: false,
@@ -7550,6 +7728,8 @@ mod tests {
             palette: None,
             cmyk_palette: None,
             cmyk_palette_icc: None,
+            palette_icc: None,
+            palette_src: None,
             mask_ranges: None,
             decode: None,
             image_mask: false,
@@ -8187,6 +8367,8 @@ mod tests {
             palette: None,
             cmyk_palette: None,
             cmyk_palette_icc: None,
+            palette_icc: None,
+            palette_src: None,
             mask_ranges: None,
             decode: None,
             image_mask: false,
@@ -8366,6 +8548,8 @@ mod tests {
                     palette: None,
                     cmyk_palette: None,
                     cmyk_palette_icc: None,
+                    palette_icc: None,
+                    palette_src: None,
                     mask_ranges: None,
                     decode: None,
                     image_mask: false,
@@ -8389,6 +8573,8 @@ mod tests {
                 palette: None,
                 cmyk_palette: None,
                 cmyk_palette_icc: None,
+                palette_icc: None,
+                palette_src: None,
                 mask_ranges: None,
                 decode: None,
                 image_mask: false,
@@ -8987,6 +9173,8 @@ mod tests {
             palette: None,
             cmyk_palette: None,
             cmyk_palette_icc: None,
+            palette_icc: None,
+            palette_src: None,
             mask_ranges: None,
             decode: None,
             image_mask: false,
@@ -9007,6 +9195,8 @@ mod tests {
             palette: None,
             cmyk_palette: None,
             cmyk_palette_icc: None,
+            palette_icc: None,
+            palette_src: None,
             mask_ranges: None,
             decode: None,
             image_mask: false,
@@ -9047,6 +9237,8 @@ mod tests {
             palette: None,
             cmyk_palette: None,
             cmyk_palette_icc: None,
+            palette_icc: None,
+            palette_src: None,
             mask_ranges: None,
             decode: None,
             smask: None,
@@ -9090,6 +9282,8 @@ mod tests {
             palette: None,
             cmyk_palette: None,
             cmyk_palette_icc: None,
+            palette_icc: None,
+            palette_src: None,
             mask_ranges: None,
             decode: None,
             smask: None,
@@ -9133,6 +9327,8 @@ mod tests {
             palette: None,
             cmyk_palette: None,
             cmyk_palette_icc: None,
+            palette_icc: None,
+            palette_src: None,
             mask_ranges: None,
             decode: None,
             image_mask: false,
@@ -9153,6 +9349,8 @@ mod tests {
             palette: None,
             cmyk_palette: None,
             cmyk_palette_icc: None,
+            palette_icc: None,
+            palette_src: None,
             mask_ranges: None,
             decode: None,
             image_mask: false,
@@ -9183,6 +9381,8 @@ mod tests {
             palette: None,
             cmyk_palette: None,
             cmyk_palette_icc: None,
+            palette_icc: None,
+            palette_src: None,
             mask_ranges: None,
             decode: None,
             image_mask: false,
@@ -9203,6 +9403,8 @@ mod tests {
             palette: None,
             cmyk_palette: None,
             cmyk_palette_icc: None,
+            palette_icc: None,
+            palette_src: None,
             mask_ranges: None,
             decode: None,
             image_mask: false,
@@ -9238,6 +9440,8 @@ mod tests {
             palette: None,
             cmyk_palette: None,
             cmyk_palette_icc: None,
+            palette_icc: None,
+            palette_src: None,
             mask_ranges: None,
             decode: None,
             image_mask: false,
@@ -9332,6 +9536,8 @@ mod jpx_cmyk_tests {
             palette: None,
             cmyk_palette: None,
             cmyk_palette_icc: None,
+            palette_icc: None,
+            palette_src: None,
             mask_ranges: None,
             decode: None,
             image_mask: false,
