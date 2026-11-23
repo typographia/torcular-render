@@ -10,6 +10,7 @@ use crate::icc::lut::{
     reverse_lut, DeviceKind, Lut,
 };
 use crate::icc::{lab_d50_to_srgb_f32, srgb_bytes};
+use crate::Bpc;
 
 /// A parsed RGB LUT profile: A2B (device -> PCS) and B2A (PCS -> device)
 /// tables per intent, plus the float mpet tables of ICC v4.
@@ -31,6 +32,8 @@ pub struct RgbLutTransform {
     /// Destination black point (D50 XYZ) for intents 0/1/2, as
     /// cmsDetectDestinationBlackPoint computes it.
     dest_black: [[f32; 3]; 3],
+    /// Encoded ICC version; lcms forces BPC for v4 under intent 0/2.
+    version: u32,
 }
 
 impl RgbLutTransform {
@@ -135,6 +138,7 @@ impl RgbLutTransform {
             white: media_white_point(data),
             black,
             dest_black,
+            version,
         })
     }
 
@@ -148,20 +152,27 @@ impl RgbLutTransform {
         self.b2a.iter().any(Option::is_some) || self.b2a_float.iter().any(Option::is_some)
     }
 
-    /// Device RGB -> sRGB using intent 0 (perceptual).
+    /// Device RGB -> sRGB using intent 0 (perceptual) and the Bpc default
+    /// policy.
     pub fn apply(&self, rgb: [u8; 3]) -> [u8; 3] {
         self.apply_with_intent(rgb, 0)
     }
 
-    /// Device RGB -> sRGB using the selected rendering intent.
+    /// Device RGB -> sRGB using the selected rendering intent and the Bpc
+    /// default policy.
     pub fn apply_with_intent(&self, rgb: [u8; 3], intent: u8) -> [u8; 3] {
-        self.apply_with_options(rgb, intent, false)
+        self.apply_with_policy(rgb, intent, Bpc::Default)
     }
 
-    /// Device RGB -> sRGB with optional black point compensation
+    /// Device RGB -> sRGB with an explicit black point compensation flag
     /// (cmsFLAGS_BLACKPOINTCOMPENSATION; the destination is sRGB/D50 with a
     /// zero black point, the source uses the detected black point).
     pub fn apply_with_options(&self, rgb: [u8; 3], intent: u8, bpc: bool) -> [u8; 3] {
+        self.apply_with_policy(rgb, intent, Bpc::from_flag(bpc))
+    }
+
+    /// Device RGB -> sRGB under a Bpc policy.
+    pub fn apply_with_policy(&self, rgb: [u8; 3], intent: u8, bpc: Bpc) -> [u8; 3] {
         let input = [
             f32::from(rgb[0]) / 255.0,
             f32::from(rgb[1]) / 255.0,
@@ -173,47 +184,65 @@ impl RgbLutTransform {
         }
     }
 
-    /// Device RGB -> PCS Lab (L 0..100, a/b -128..127).
+    /// Device RGB -> PCS Lab (L 0..100, a/b -128..127) with the Bpc default
+    /// policy.
     pub fn to_pcs(&self, rgb: [u8; 3], intent: u8) -> Option<[f32; 3]> {
+        self.to_pcs_with_policy(rgb, intent, Bpc::Default)
+    }
+
+    /// Device RGB -> PCS Lab under a Bpc policy.
+    pub fn to_pcs_with_policy(&self, rgb: [u8; 3], intent: u8, bpc: Bpc) -> Option<[f32; 3]> {
         let input = [
             f32::from(rgb[0]) / 255.0,
             f32::from(rgb[1]) / 255.0,
             f32::from(rgb[2]) / 255.0,
         ];
-        self.pcs_from_f32(&input, intent, false)
+        self.pcs_from_f32(&input, intent, bpc)
     }
 
     /// Device RGB (channels normalised to 0..1) -> PCS Lab without an 8-bit
     /// round trip.  Extra input entries are ignored.
     pub fn to_pcs_f32(&self, rgb: &[f32], intent: u8) -> Option<[f32; 3]> {
-        self.pcs_from_f32(rgb, intent, false)
+        self.pcs_from_f32(rgb, intent, Bpc::Default)
     }
 
-    /// Device RGB (channels normalised to 0..1) -> sRGB bytes.
+    /// Device RGB (channels normalised to 0..1) -> sRGB bytes with the Bpc
+    /// default policy.
     pub fn apply_f32(&self, rgb: &[f32], intent: u8) -> [u8; 3] {
-        self.apply_f32_with_options(rgb, intent, false)
+        self.apply_f32_with_policy(rgb, intent, Bpc::Default)
     }
 
     /// Float-input counterpart of [apply_with_options](Self::apply_with_options).
     pub fn apply_f32_with_options(&self, rgb: &[f32], intent: u8, bpc: bool) -> [u8; 3] {
+        self.apply_f32_with_policy(rgb, intent, Bpc::from_flag(bpc))
+    }
+
+    /// Float-input counterpart of [apply_with_policy].
+    pub fn apply_f32_with_policy(&self, rgb: &[f32], intent: u8, bpc: Bpc) -> [u8; 3] {
         match self.pcs_from_f32(rgb, intent, bpc) {
             Some(lab) => srgb_bytes(lab_d50_to_srgb_f32(lab)),
             None => [0, 0, 0],
         }
     }
 
-    /// PCS Lab -> device RGB.  None when the profile has no B2A table.
+    /// PCS Lab -> device RGB.  None when the profile has no B2A table.  Uses
+    /// the Bpc default policy.
     pub fn from_pcs(&self, lab: [f32; 3], intent: u8) -> Option<[u8; 3]> {
-        self.from_pcs_with_options(lab, intent, false)
+        self.from_pcs_with_policy(lab, intent, Bpc::Default)
     }
 
-    /// PCS Lab -> device RGB with optional black point compensation.  The
-    /// source is the D50 PCS (black point zero), the destination profile.
+    /// PCS Lab -> device RGB with an explicit black point compensation flag.
+    /// The source is the D50 PCS (black point zero), the destination profile.
     pub fn from_pcs_with_options(&self, lab: [f32; 3], intent: u8, bpc: bool) -> Option<[u8; 3]> {
+        self.from_pcs_with_policy(lab, intent, Bpc::from_flag(bpc))
+    }
+
+    /// PCS Lab -> device RGB under a Bpc policy.
+    pub fn from_pcs_with_policy(&self, lab: [f32; 3], intent: u8, bpc: Bpc) -> Option<[u8; 3]> {
         let lut = self.reverse_lut(intent)?;
         let lab = if intent == 3 {
             relative_to_absolute(lab, self.white)
-        } else if bpc {
+        } else if bpc.enabled(self.version, intent) {
             compensate_black(lab, [0.0; 3], self.dest_black_for(intent))
         } else {
             lab
@@ -230,7 +259,7 @@ impl RgbLutTransform {
         ])
     }
 
-    fn pcs_from_f32(&self, rgb: &[f32], intent: u8, bpc: bool) -> Option<[f32; 3]> {
+    fn pcs_from_f32(&self, rgb: &[f32], intent: u8, bpc: Bpc) -> Option<[f32; 3]> {
         if rgb.len() < 3 {
             return None;
         }
@@ -239,7 +268,7 @@ impl RgbLutTransform {
         let lab = lut.decode_pcs(&output)?;
         Some(if intent == 3 {
             absolute_to_relative(lab, self.white)
-        } else if bpc {
+        } else if bpc.enabled(self.version, intent) {
             compensate_black(lab, self.black_for(intent), [0.0; 3])
         } else {
             lab
@@ -607,14 +636,24 @@ mod tests {
         //   0 -> 0.00000000, 128/255 -> 50.19608140, 1 -> 100.00000000
         let transform = RgbLutTransform::parse(&v2_profile()).expect("parse v2");
         assert!(transform.has_forward() && !transform.has_reverse());
-        approx(transform.to_pcs([0, 0, 0], 0).unwrap(), [0.0; 3], 0.01);
         approx(
-            transform.to_pcs([128, 0, 0], 0).unwrap(),
+            transform
+                .to_pcs_with_policy([0, 0, 0], 0, Bpc::Off)
+                .unwrap(),
+            [0.0; 3],
+            0.01,
+        );
+        approx(
+            transform
+                .to_pcs_with_policy([128, 0, 0], 0, Bpc::Off)
+                .unwrap(),
             [50.196_081, 0.0, 0.0],
             0.01,
         );
         approx(
-            transform.to_pcs([255, 0, 0], 0).unwrap(),
+            transform
+                .to_pcs_with_policy([255, 0, 0], 0, Bpc::Off)
+                .unwrap(),
             [100.0, 0.0, 0.0],
             0.01,
         );
@@ -626,13 +665,17 @@ mod tests {
     fn rgb_intent_selects_a2b_table() {
         let transform = RgbLutTransform::parse(&v4_profile()).expect("parse v4");
         approx(
-            transform.to_pcs([255, 0, 0], 0).unwrap(),
+            transform
+                .to_pcs_with_policy([255, 0, 0], 0, Bpc::Off)
+                .unwrap(),
             [100.0, 0.0, 0.0],
             0.01,
         );
         // A2B1 is the constant mid-grey table (lcms: 50.19608140).
         approx(
-            transform.to_pcs([255, 0, 0], 1).unwrap(),
+            transform
+                .to_pcs_with_policy([255, 0, 0], 1, Bpc::Off)
+                .unwrap(),
             [50.196_081, 0.0, 0.0],
             0.01,
         );
@@ -644,17 +687,23 @@ mod tests {
         // -128, -128], 1 -> [100, -128, -128].
         let transform = RgbLutTransform::parse(&mab_profile()).expect("parse mAB");
         approx(
-            transform.to_pcs([0, 0, 0], 0).unwrap(),
+            transform
+                .to_pcs_with_policy([0, 0, 0], 0, Bpc::Off)
+                .unwrap(),
             [0.0, -128.0, -128.0],
             0.01,
         );
         approx(
-            transform.to_pcs([128, 0, 0], 0).unwrap(),
+            transform
+                .to_pcs_with_policy([128, 0, 0], 0, Bpc::Off)
+                .unwrap(),
             [50.196_081, -128.0, -128.0],
             0.01,
         );
         approx(
-            transform.to_pcs([255, 0, 0], 0).unwrap(),
+            transform
+                .to_pcs_with_policy([255, 0, 0], 0, Bpc::Off)
+                .unwrap(),
             [100.0, -128.0, -128.0],
             0.01,
         );
@@ -667,32 +716,50 @@ mod tests {
         // 1 -> L*=100, a/b ~ 0 (tests/../tmp profile, evalin_ref).
         let transform = RgbLutTransform::parse(&mpet_profile()).expect("parse mpet");
         assert!(transform.has_forward());
-        approx(transform.to_pcs([0, 0, 0], 0).unwrap(), [0.0; 3], 0.01);
         approx(
-            transform.to_pcs([128, 0, 0], 0).unwrap(),
+            transform
+                .to_pcs_with_policy([0, 0, 0], 0, Bpc::Off)
+                .unwrap(),
+            [0.0; 3],
+            0.01,
+        );
+        approx(
+            transform
+                .to_pcs_with_policy([128, 0, 0], 0, Bpc::Off)
+                .unwrap(),
             [50.196_081, 0.0, 0.0],
             0.05,
         );
         approx(
-            transform.to_pcs([255, 0, 0], 0).unwrap(),
+            transform
+                .to_pcs_with_policy([255, 0, 0], 0, Bpc::Off)
+                .unwrap(),
             [100.0, 0.0, 0.0],
             0.01,
         );
         // lcms prefers the DToB0 float tag over any A2B table (cmsio1.c:341).
         // No DToB1/A2B1 exists, so other intents have no forward table.
-        assert!(transform.to_pcs([128, 0, 0], 1).is_none());
+        assert!(transform
+            .to_pcs_with_policy([128, 0, 0], 1, Bpc::Off)
+            .is_none());
     }
 
     #[test]
     fn rgb_mft2_xyz_matches_lcms() {
         // lcms XYZ output at 128/255: 0.48400879 0.50198367 0.41406250.
         let transform = RgbLutTransform::parse(&mft2_profile()).expect("parse mft2");
-        let xyz = crate::icc::lab_d50_to_xyz(transform.to_pcs([128, 0, 0], 1).unwrap());
+        let xyz = crate::icc::lab_d50_to_xyz(
+            transform
+                .to_pcs_with_policy([128, 0, 0], 1, Bpc::Off)
+                .unwrap(),
+        );
         approx(xyz, [0.484_008_8, 0.501_983_7, 0.414_062_5], 1.0e-3);
         // The lut16Type Lab/PCS path is not used here, but the RGB decode must
         // still produce the D50 white at the top grid point.
         approx(
-            transform.to_pcs([255, 0, 0], 1).unwrap(),
+            transform
+                .to_pcs_with_policy([255, 0, 0], 1, Bpc::Off)
+                .unwrap(),
             [100.0, 0.0, 0.0],
             0.05,
         );
@@ -706,12 +773,16 @@ mod tests {
         // and sRGB is 0.42855981 0.47308078 0.54165620.
         let transform = RgbLutTransform::parse(&v4_profile()).expect("parse v4");
         approx(
-            transform.to_pcs([128, 0, 0], 0).unwrap(),
+            transform
+                .to_pcs_with_policy([128, 0, 0], 0, Bpc::Off)
+                .unwrap(),
             [50.196_081, 0.0, 0.0],
             0.01,
         );
         approx(
-            transform.to_pcs([128, 0, 0], 3).unwrap(),
+            transform
+                .to_pcs_with_policy([128, 0, 0], 3, Bpc::Off)
+                .unwrap(),
             [50.196_081, -1.357_774, -11.071_534],
             0.01,
         );
@@ -724,8 +795,12 @@ mod tests {
         // (cmsio1.c:77-85), so absolute == relative even though wtpt is D65.
         let transform = RgbLutTransform::parse(&v2_profile()).expect("parse v2");
         approx(
-            transform.to_pcs([128, 0, 0], 3).unwrap(),
-            transform.to_pcs([128, 0, 0], 1).unwrap(),
+            transform
+                .to_pcs_with_policy([128, 0, 0], 3, Bpc::Off)
+                .unwrap(),
+            transform
+                .to_pcs_with_policy([128, 0, 0], 1, Bpc::Off)
+                .unwrap(),
             1.0e-3,
         );
     }
@@ -737,23 +812,32 @@ mod tests {
         // L* 50.196 encodes to the mid grid point of the 2x2x2 CLUT, whose
         // first channel is 128 and the other two are constant 128.
         assert_eq!(
-            transform.from_pcs([50.196_081, 0.0, 0.0], 0),
+            transform.from_pcs_with_policy([50.196_081, 0.0, 0.0], 0, Bpc::Off),
             Some([128, 128, 128])
         );
-        assert_eq!(transform.from_pcs([0.0, 0.0, 0.0], 0), Some([0, 128, 128]));
+        assert_eq!(
+            transform.from_pcs_with_policy([0.0, 0.0, 0.0], 0, Bpc::Off),
+            Some([0, 128, 128])
+        );
     }
 
     #[test]
     fn rgb_f32_path_skips_eight_bit_quantisation() {
         let transform = RgbLutTransform::parse(&v2_profile()).expect("parse v2");
-        let byte_lab = transform.to_pcs([255, 0, 0], 0).unwrap();
+        let byte_lab = transform
+            .to_pcs_with_policy([255, 0, 0], 0, Bpc::Off)
+            .unwrap();
         let float_lab = transform.to_pcs_f32(&[1.0, 0.0, 0.0], 0).unwrap();
         approx(float_lab, byte_lab, 1.0e-4);
         assert_eq!(transform.apply_f32(&[1.0, 0.0, 0.0], 0), [255, 255, 255]);
         // 0.25 lies between the two nearest 8-bit levels (63/255, 64/255).
         let quarter = transform.to_pcs_f32(&[0.25, 0.0, 0.0], 0).unwrap()[0];
-        let low = transform.to_pcs([63, 0, 0], 0).unwrap()[0];
-        let high = transform.to_pcs([64, 0, 0], 0).unwrap()[0];
+        let low = transform
+            .to_pcs_with_policy([63, 0, 0], 0, Bpc::Off)
+            .unwrap()[0];
+        let high = transform
+            .to_pcs_with_policy([64, 0, 0], 0, Bpc::Off)
+            .unwrap()[0];
         assert!(
             quarter > low && quarter < high,
             "{quarter} not in ({low}, {high})"
@@ -812,18 +896,22 @@ mod tests {
         };
         let transform = RgbLutTransform::parse(&data).expect("parse srgb_lab_pcs");
         approx(
-            transform.pcs_from_f32(&[0.0, 0.0, 0.0], 1, false).unwrap(),
+            transform
+                .pcs_from_f32(&[0.0, 0.0, 0.0], 1, Bpc::Off)
+                .unwrap(),
             [10.919_356, 0.019_463, -0.007_790],
             0.05,
         );
         approx(
-            transform.pcs_from_f32(&[0.0, 0.0, 0.0], 1, true).unwrap(),
+            transform
+                .pcs_from_f32(&[0.0, 0.0, 0.0], 1, Bpc::On)
+                .unwrap(),
             [0.0, 0.0, 0.0],
             0.05,
         );
         approx(
             transform
-                .pcs_from_f32(&[51.0 / 255.0, 102.0 / 255.0, 153.0 / 255.0], 1, true)
+                .pcs_from_f32(&[51.0 / 255.0, 102.0 / 255.0, 153.0 / 255.0], 1, Bpc::On)
                 .unwrap(),
             [41.522_050, -4.573_457, -33.491_897],
             0.1,

@@ -12,6 +12,7 @@ use crate::icc::lut::{
     relative_to_absolute, reverse_lut, DeviceKind, Lut,
 };
 use crate::icc::{lab_d50_to_srgb_f32, srgb_bytes};
+use crate::Bpc;
 
 /// The RGB LUT transform lives in its own module; re-exported here so the
 /// existing cmyk_icc::RgbLutTransform path keeps working.
@@ -42,6 +43,9 @@ pub struct CmykIccTransform {
     /// detector for the first profile in a link and this one for the last
     /// (cmscnvrt.c:391-392).
     dest_black: [[f32; 3]; 3],
+    /// Encoded ICC version (byte 8 of the header).  lcms forces BPC for a v4
+    /// profile under the perceptual/saturation intent (cmscnvrt.c:1119-1135).
+    version: u32,
 }
 
 impl CmykIccTransform {
@@ -151,20 +155,26 @@ impl CmykIccTransform {
             white: media_white_point(data),
             black,
             dest_black,
+            version,
         })
     }
 
-    /// Device CMYK -> sRGB using intent 0 (perceptual).
+    /// Device CMYK -> sRGB using intent 0 (perceptual) and the Bpc default
+    /// policy.
     pub fn apply(&self, cmyk: [u8; 4]) -> [u8; 3] {
         self.apply_with_intent(cmyk, 0)
     }
 
-    /// Device CMYK -> sRGB using the selected rendering intent.
+    /// Device CMYK -> sRGB using the selected rendering intent and the Bpc
+    /// default policy (a v4 profile under perceptual/saturation compensates,
+    /// matching lcms with flags=0).
     pub fn apply_with_intent(&self, cmyk: [u8; 4], intent: u8) -> [u8; 3] {
-        self.apply_with_options(cmyk, intent, false)
+        self.apply_with_policy(cmyk, intent, Bpc::Default)
     }
 
-    /// Device CMYK -> sRGB with optional black point compensation.
+    /// Device CMYK -> sRGB with an explicit black point compensation flag.
+    /// true is Bpc::On (unconditional), false is Bpc::Off, which suppresses
+    /// even the v4 perceptual force.
     ///
     /// BPC follows cmsFLAGS_BLACKPOINTCOMPENSATION: the source black point
     /// (detected with cmsDetectBlackPoint, not read from bkpt) is mapped onto
@@ -173,13 +183,18 @@ impl CmykIccTransform {
     /// (cmscnvrt.c:169-199).  lcms only applies it to non-absolute intents
     /// (cmscnvrt.c:386-399).
     pub fn apply_with_options(&self, cmyk: [u8; 4], intent: u8, bpc: bool) -> [u8; 3] {
+        self.apply_with_policy(cmyk, intent, Bpc::from_flag(bpc))
+    }
+
+    /// Device CMYK -> sRGB under a Bpc policy.
+    pub fn apply_with_policy(&self, cmyk: [u8; 4], intent: u8, bpc: Bpc) -> [u8; 3] {
         let input = [
             f32::from(cmyk[0]) / 255.0,
             f32::from(cmyk[1]) / 255.0,
             f32::from(cmyk[2]) / 255.0,
             f32::from(cmyk[3]) / 255.0,
         ];
-        match self.pcs_with_options(&input, intent, bpc) {
+        match self.pcs_with_policy(&input, intent, bpc) {
             Some(lab) => srgb_bytes(lab_d50_to_srgb_f32(lab)),
             // No forward (A2B) table: fall back to the device formula rather
             // than painting the image black.
@@ -187,27 +202,39 @@ impl CmykIccTransform {
         }
     }
 
-    /// Device CMYK -> PCS Lab (L 0..100, a/b -128..127).
+    /// Device CMYK -> PCS Lab (L 0..100, a/b -128..127) under the Bpc
+    /// default policy.
     pub fn to_pcs(&self, cmyk: [u8; 4], intent: u8) -> Option<[f32; 3]> {
+        self.to_pcs_with_policy(cmyk, intent, Bpc::Default)
+    }
+
+    /// Device CMYK -> PCS Lab under a Bpc policy.
+    pub fn to_pcs_with_policy(&self, cmyk: [u8; 4], intent: u8, bpc: Bpc) -> Option<[f32; 3]> {
         let input = [
             f32::from(cmyk[0]) / 255.0,
             f32::from(cmyk[1]) / 255.0,
             f32::from(cmyk[2]) / 255.0,
             f32::from(cmyk[3]) / 255.0,
         ];
-        self.to_pcs_f32(&input, intent)
+        self.to_pcs_f32_with_policy(&input, intent, bpc)
     }
 
     /// Device CMYK (channels normalised to 0..1) -> PCS Lab, without
-    /// quantising to 8 bits first.  Extra input entries are ignored.
+    /// quantising to 8 bits first.  Extra input entries are ignored.  Uses
+    /// the Bpc default policy.
     pub fn to_pcs_f32(&self, cmyk: &[f32], intent: u8) -> Option<[f32; 3]> {
-        self.pcs_with_options(cmyk, intent, false)
+        self.to_pcs_f32_with_policy(cmyk, intent, Bpc::Default)
     }
 
-    /// The PCS pipeline behind [to_pcs_f32] and [apply_with_options]: decode
+    /// Float-input counterpart of [to_pcs_with_policy].
+    pub fn to_pcs_f32_with_policy(&self, cmyk: &[f32], intent: u8, bpc: Bpc) -> Option<[f32; 3]> {
+        self.pcs_with_policy(cmyk, intent, bpc)
+    }
+
+    /// The PCS pipeline behind [to_pcs_f32] and [apply_with_policy]: decode
     /// the A2B output, apply the absolute white-point layer, then the optional
     /// black-point compensation.
-    fn pcs_with_options(&self, cmyk: &[f32], intent: u8, bpc: bool) -> Option<[f32; 3]> {
+    fn pcs_with_policy(&self, cmyk: &[f32], intent: u8, bpc: Bpc) -> Option<[f32; 3]> {
         if cmyk.len() < 4 {
             return None;
         }
@@ -215,7 +242,7 @@ impl CmykIccTransform {
         let lab = lut.decode_pcs(&lut.eval(&cmyk[..4]))?;
         Some(if is_absolute(intent) {
             absolute_to_relative(lab, self.white)
-        } else if bpc {
+        } else if bpc.enabled(self.version, intent) {
             compensate_black(lab, self.black_for(intent), [0.0; 3])
         } else {
             lab
@@ -233,16 +260,22 @@ impl CmykIccTransform {
         self.dest_black[usize::from(intent.min(2))]
     }
 
-    /// Device CMYK (channels normalised to 0..1) -> sRGB bytes.
+    /// Device CMYK (channels normalised to 0..1) -> sRGB bytes under the Bpc
+    /// default policy.
     pub fn apply_f32(&self, cmyk: &[f32], intent: u8) -> [u8; 3] {
-        self.apply_f32_with_options(cmyk, intent, false)
+        self.apply_f32_with_policy(cmyk, intent, Bpc::Default)
     }
 
     /// Float-input counterpart of [apply_with_options](Self::apply_with_options):
     /// keeps 16-bit samples out of the 8-bit round trip while applying the
     /// same absolute-intent and black-point rules.
     pub fn apply_f32_with_options(&self, cmyk: &[f32], intent: u8, bpc: bool) -> [u8; 3] {
-        match self.pcs_with_options(cmyk, intent, bpc) {
+        self.apply_f32_with_policy(cmyk, intent, Bpc::from_flag(bpc))
+    }
+
+    /// Float-input counterpart of [apply_with_policy].
+    pub fn apply_f32_with_policy(&self, cmyk: &[f32], intent: u8, bpc: Bpc) -> [u8; 3] {
+        match self.pcs_with_policy(cmyk, intent, bpc) {
             Some(lab) => srgb_bytes(lab_d50_to_srgb_f32(lab)),
             None => {
                 let values = [
@@ -258,18 +291,24 @@ impl CmykIccTransform {
     }
 
     /// PCS Lab -> device CMYK.  None when the profile has no B2A table.
+    /// Uses the Bpc default policy.
     pub fn from_pcs(&self, lab: [f32; 3], intent: u8) -> Option<[u8; 4]> {
-        self.from_pcs_with_options(lab, intent, false)
+        self.from_pcs_with_policy(lab, intent, Bpc::Default)
     }
 
-    /// PCS Lab -> device CMYK with optional black point compensation.  The
-    /// source is the D50 PCS, so its black point is zero; the destination is
-    /// this profile.
+    /// PCS Lab -> device CMYK with an explicit black point compensation flag.
+    /// The source is the D50 PCS, so its black point is zero; the destination
+    /// is this profile.
     pub fn from_pcs_with_options(&self, lab: [f32; 3], intent: u8, bpc: bool) -> Option<[u8; 4]> {
+        self.from_pcs_with_policy(lab, intent, Bpc::from_flag(bpc))
+    }
+
+    /// PCS Lab -> device CMYK under a Bpc policy.
+    pub fn from_pcs_with_policy(&self, lab: [f32; 3], intent: u8, bpc: Bpc) -> Option<[u8; 4]> {
         let lut = self.reverse_lut(intent)?;
         let lab = if is_absolute(intent) {
             relative_to_absolute(lab, self.white)
-        } else if bpc {
+        } else if bpc.enabled(self.version, intent) {
             compensate_black(lab, [0.0; 3], self.dest_black_for(intent))
         } else {
             lab
@@ -288,13 +327,13 @@ impl CmykIccTransform {
     }
 
     /// Links source device CMYK through the PCS into a destination device
-    /// CMYK: source A2B -> PCS -> destination B2A.
+    /// CMYK: source A2B -> PCS -> destination B2A.  Uses the Bpc default
+    /// policy.
     pub fn link(source: &Self, dest: &Self, cmyk: [u8; 4], intent: u8) -> Option<[u8; 4]> {
-        let lab = source.to_pcs(cmyk, intent)?;
-        dest.from_pcs(lab, intent)
+        Self::link_with_policy(source, dest, cmyk, intent, Bpc::Default)
     }
 
-    /// [link](Self::link) with optional black point compensation.
+    /// [link](Self::link) with an explicit black point compensation flag.
     ///
     /// BPC maps the source profile's black point onto the destination's
     /// before the reverse table runs, and lcms only applies it to
@@ -307,13 +346,34 @@ impl CmykIccTransform {
         intent: u8,
         bpc: bool,
     ) -> Option<[u8; 4]> {
-        let lab = source.to_pcs(cmyk, intent)?;
-        let lab = if bpc && !is_absolute(intent) {
+        Self::link_with_policy(source, dest, cmyk, intent, Bpc::from_flag(bpc))
+    }
+
+    /// [link](Self::link) under a Bpc policy.  Under [Bpc::Default] lcms
+    /// resolves the flag per profile in the chain (cmscnvrt.c:1119-1135), so
+    /// the link compensates when either endpoint is a v4 profile under a
+    /// perceptual/saturation intent.
+    pub fn link_with_policy(
+        source: &Self,
+        dest: &Self,
+        cmyk: [u8; 4],
+        intent: u8,
+        bpc: Bpc,
+    ) -> Option<[u8; 4]> {
+        let lab = source.to_pcs_with_policy(cmyk, intent, Bpc::Off)?;
+        let enabled = match bpc {
+            Bpc::Default => {
+                bpc.enabled(source.version, intent) || bpc.enabled(dest.version, intent)
+            }
+            Bpc::On => Bpc::On.enabled(source.version, intent),
+            Bpc::Off => false,
+        };
+        let lab = if enabled {
             compensate_black(lab, source.black_for(intent), dest.dest_black_for(intent))
         } else {
             lab
         };
-        dest.from_pcs(lab, intent)
+        dest.from_pcs_with_policy(lab, intent, Bpc::Off)
     }
 
     /// Whether the profile has any usable B2A table (PCS -> device), i.e.
@@ -536,8 +596,12 @@ mod tests {
                 assert!(delta.abs() <= 6, "{cmyk:?} -> {got:?}, lcms {expected:?}");
             }
         }
-        let lab = transform.to_pcs([0, 0, 0, 0], 0).expect("to_pcs");
-        let device = transform.from_pcs(lab, 0).expect("from_pcs");
+        let lab = transform
+            .to_pcs_with_policy([0, 0, 0, 0], 0, Bpc::Off)
+            .expect("to_pcs");
+        let device = transform
+            .from_pcs_with_policy(lab, 0, Bpc::Off)
+            .expect("from_pcs");
         assert!(device.iter().all(|value| *value <= 20), "{device:?}");
     }
 
@@ -548,17 +612,23 @@ mod tests {
         let profile = build_profile(0x0210_0000, b"CMYK", b"Lab ", &[(b"A2B0", tag)]);
         let transform = CmykIccTransform::parse(&profile).expect("parse mft1");
         approx(
-            transform.to_pcs([0, 0, 0, 0], 0).unwrap(),
+            transform
+                .to_pcs_with_policy([0, 0, 0, 0], 0, Bpc::Off)
+                .unwrap(),
             [0.0, 0.0, 0.0],
             0.6,
         );
         approx(
-            transform.to_pcs([128, 0, 0, 0], 0).unwrap(),
+            transform
+                .to_pcs_with_policy([128, 0, 0, 0], 0, Bpc::Off)
+                .unwrap(),
             [50.0, 0.0, 0.0],
             0.6,
         );
         approx(
-            transform.to_pcs([255, 255, 255, 255], 0).unwrap(),
+            transform
+                .to_pcs_with_policy([255, 255, 255, 255], 0, Bpc::Off)
+                .unwrap(),
             [100.0, 0.0, 0.0],
             0.6,
         );
@@ -571,7 +641,7 @@ mod tests {
         let profile = build_profile(0x0210_0000, b"CMYK", b"Lab ", &[(b"B2A0", tag)]);
         let transform = CmykIccTransform::parse(&profile).expect("parse mft1 B2A");
         assert_eq!(
-            transform.from_pcs([50.0, 0.0, 0.0], 0),
+            transform.from_pcs_with_policy([50.0, 0.0, 0.0], 0, Bpc::Off),
             Some([64, 128, 192, 255])
         );
     }
@@ -582,17 +652,23 @@ mod tests {
         let profile = build_profile(0x0430_0000, b"CMYK", b"Lab ", &[(b"A2B0", tag)]);
         let transform = CmykIccTransform::parse(&profile).expect("parse mAB");
         approx(
-            transform.to_pcs([0, 0, 0, 0], 0).unwrap(),
+            transform
+                .to_pcs_with_policy([0, 0, 0, 0], 0, Bpc::Off)
+                .unwrap(),
             [0.0, 0.0, 0.0],
             0.6,
         );
         approx(
-            transform.to_pcs([128, 0, 0, 0], 0).unwrap(),
+            transform
+                .to_pcs_with_policy([128, 0, 0, 0], 0, Bpc::Off)
+                .unwrap(),
             [50.0, 0.0, 0.0],
             0.6,
         );
         approx(
-            transform.to_pcs([255, 0, 0, 0], 0).unwrap(),
+            transform
+                .to_pcs_with_policy([255, 0, 0, 0], 0, Bpc::Off)
+                .unwrap(),
             [100.0, 0.0, 0.0],
             0.6,
         );
@@ -603,13 +679,17 @@ mod tests {
         let tag = mba_tag(3, 4, 3, &[0, 32768, 65535]);
         let profile = build_profile(0x0430_0000, b"CMYK", b"Lab ", &[(b"B2A0", tag)]);
         let transform = CmykIccTransform::parse(&profile).expect("parse mBA");
-        let black = transform.from_pcs([0.0, 0.0, 0.0], 0).unwrap();
+        let black = transform
+            .from_pcs_with_policy([0.0, 0.0, 0.0], 0, Bpc::Off)
+            .unwrap();
         assert!(black.iter().all(|value| *value <= 2), "{black:?}");
         assert_eq!(
-            transform.from_pcs([50.0, 0.0, 0.0], 0),
+            transform.from_pcs_with_policy([50.0, 0.0, 0.0], 0, Bpc::Off),
             Some([128, 128, 128, 128])
         );
-        let white = transform.from_pcs([100.0, 0.0, 0.0], 0).unwrap();
+        let white = transform
+            .from_pcs_with_policy([100.0, 0.0, 0.0], 0, Bpc::Off)
+            .unwrap();
         assert!(white.iter().all(|value| *value >= 253), "{white:?}");
     }
 
@@ -631,22 +711,30 @@ mod tests {
         );
         let transform = CmykIccTransform::parse(&profile).expect("parse intents");
         approx(
-            transform.to_pcs([10, 20, 30, 40], 0).unwrap(),
+            transform
+                .to_pcs_with_policy([10, 20, 30, 40], 0, Bpc::Off)
+                .unwrap(),
             [0.0, 0.0, 0.0],
             0.6,
         );
         approx(
-            transform.to_pcs([10, 20, 30, 40], 1).unwrap(),
+            transform
+                .to_pcs_with_policy([10, 20, 30, 40], 1, Bpc::Off)
+                .unwrap(),
             [50.196, 0.0, 0.0],
             0.6,
         );
         approx(
-            transform.to_pcs([10, 20, 30, 40], 2).unwrap(),
+            transform
+                .to_pcs_with_policy([10, 20, 30, 40], 2, Bpc::Off)
+                .unwrap(),
             [100.0, 0.0, 0.0],
             0.6,
         );
         approx(
-            transform.to_pcs([10, 20, 30, 40], 3).unwrap(),
+            transform
+                .to_pcs_with_policy([10, 20, 30, 40], 3, Bpc::Off)
+                .unwrap(),
             [50.196, 0.0, 0.0],
             0.6,
         );
@@ -659,7 +747,9 @@ mod tests {
         );
         let sparse = CmykIccTransform::parse(&sparse).expect("parse sparse");
         approx(
-            sparse.to_pcs([0, 0, 0, 0], 1).unwrap(),
+            sparse
+                .to_pcs_with_policy([0, 0, 0, 0], 1, Bpc::Off)
+                .unwrap(),
             [0.0, 0.0, 0.0],
             0.6,
         );
@@ -687,7 +777,10 @@ mod tests {
             CmykIccTransform::link(&source, &dest, [0, 0, 0, 0], 0),
             Some([64, 128, 192, 255])
         );
-        assert_eq!(source.from_pcs([50.0, 0.0, 0.0], 0), None);
+        assert_eq!(
+            source.from_pcs_with_policy([50.0, 0.0, 0.0], 0, Bpc::Off),
+            None
+        );
     }
 
     #[test]
@@ -701,7 +794,9 @@ mod tests {
         let tag = mft1_tag(4, 3, 2, &clut);
         let profile = build_profile(0x0210_0000, b"CMYK", b"XYZ ", &[(b"A2B0", tag)]);
         let transform = CmykIccTransform::parse(&profile).expect("parse XYZ");
-        let lab = transform.to_pcs([0, 0, 0, 0], 0).unwrap();
+        let lab = transform
+            .to_pcs_with_policy([0, 0, 0, 0], 0, Bpc::Off)
+            .unwrap();
         approx(lab, [100.0, 0.0, 0.0], 1.5);
     }
 
@@ -726,7 +821,7 @@ mod tests {
             ([51, 102, 153, 204], [10.8861, 30.8734, 17.3287]),
         ];
         for (cmyk, expected) in cases {
-            let lab = transform.to_pcs(cmyk, 0).unwrap();
+            let lab = transform.to_pcs_with_policy(cmyk, 0, Bpc::Off).unwrap();
             for channel in 0..3 {
                 assert!(
                     (lab[channel] - expected[channel]).abs() <= 1.0,
@@ -756,7 +851,9 @@ mod tests {
             ([20.0, 40.0, 60.0], [231, 248, 255, 0]),
         ];
         for (lab, expected) in cases {
-            let device = transform.from_pcs(lab, 0).expect("from_pcs");
+            let device = transform
+                .from_pcs_with_policy(lab, 0, Bpc::Off)
+                .expect("from_pcs");
             for channel in 0..4 {
                 let delta = i32::from(device[channel]) - i32::from(expected[channel]);
                 assert!(
@@ -773,7 +870,9 @@ mod tests {
         let profile = build_profile(0x0210_0000, b"CMYK", b"Lab ", &[(b"B2A0", tag)]);
         let transform = CmykIccTransform::parse(&profile).expect("parse reverse only");
         assert!(transform.has_reverse());
-        assert!(transform.to_pcs([10, 20, 30, 40], 0).is_none());
+        assert!(transform
+            .to_pcs_with_policy([10, 20, 30, 40], 0, Bpc::Off)
+            .is_none());
         assert_eq!(
             transform.apply([10, 20, 30, 40]),
             crate::cmyk::to_rgb(10, 20, 30, 40)
@@ -808,12 +907,16 @@ mod tests {
         };
         let transform = CmykIccTransform::parse(&data).expect("parse default_cmyk");
         approx(
-            transform.to_pcs([0, 0, 0, 0], 3).unwrap(),
+            transform
+                .to_pcs_with_policy([0, 0, 0, 0], 3, Bpc::Off)
+                .unwrap(),
             [88.730_562, -0.253_591, 3.646_110],
             0.01,
         );
         approx(
-            transform.to_pcs([128, 64, 32, 16], 3).unwrap(),
+            transform
+                .to_pcs_with_policy([128, 64, 32, 16], 3, Bpc::Off)
+                .unwrap(),
             [56.375_688, -6.396_478, -13.054_428],
             0.01,
         );
@@ -824,7 +927,9 @@ mod tests {
         // Relative colorimetric matches lcms (intent 1 A2B1):
         // 64.16360736 -6.89453247 -17.60546613.
         approx(
-            transform.to_pcs([128, 64, 32, 16], 1).unwrap(),
+            transform
+                .to_pcs_with_policy([128, 64, 32, 16], 1, Bpc::Off)
+                .unwrap(),
             [64.163_607, -6.894_532, -17.605_466],
             0.01,
         );
@@ -841,7 +946,7 @@ mod tests {
         let fractions = bytes.map(|value| f32::from(value) / 255.0);
         approx(
             transform.to_pcs_f32(&fractions, 1).unwrap(),
-            transform.to_pcs(bytes, 1).unwrap(),
+            transform.to_pcs_with_policy(bytes, 1, Bpc::Off).unwrap(),
             1.0e-5,
         );
         assert_eq!(
@@ -853,7 +958,7 @@ mod tests {
         let rounded = half.map(|value| (value * 255.0).round() as u8);
         assert_ne!(
             transform.to_pcs_f32(&half, 1).unwrap()[0],
-            transform.to_pcs(rounded, 1).unwrap()[0]
+            transform.to_pcs_with_policy(rounded, 1, Bpc::Off).unwrap()[0]
         );
         // 16-bit input: 0x8000/65535 differs from 128/255.
         approx(
@@ -887,12 +992,12 @@ mod tests {
         let transform = CmykIccTransform::parse(&profile).expect("parse bpc profile");
         let mid_grey = [0.0f32; 4];
         approx(
-            transform.pcs_with_options(&mid_grey, 1, false).unwrap(),
+            transform.pcs_with_policy(&mid_grey, 1, Bpc::Off).unwrap(),
             [50.196_081, 0.0, 0.0],
             0.05,
         );
         approx(
-            transform.pcs_with_options(&mid_grey, 1, true).unwrap(),
+            transform.pcs_with_policy(&mid_grey, 1, Bpc::On).unwrap(),
             [1.823_059, 0.000_084, 0.000_068],
             0.05,
         );
@@ -909,8 +1014,8 @@ mod tests {
         let profile = build_profile(0x0210_0000, b"CMYK", b"Lab ", &tags);
         let transform = CmykIccTransform::parse(&profile).expect("parse roundtrip-less");
         assert_eq!(
-            transform.pcs_with_options(&mid_grey, 1, true).unwrap(),
-            transform.pcs_with_options(&mid_grey, 1, false).unwrap()
+            transform.pcs_with_policy(&mid_grey, 1, Bpc::On).unwrap(),
+            transform.pcs_with_policy(&mid_grey, 1, Bpc::Off).unwrap()
         );
         // Public entry points keep bpc = false.
         assert_eq!(
@@ -931,13 +1036,13 @@ mod tests {
         let transform = CmykIccTransform::parse(&data).expect("parse default_cmyk");
         let mid = [128.0 / 255.0, 64.0 / 255.0, 32.0 / 255.0, 16.0 / 255.0];
         approx(
-            transform.pcs_with_options(&mid, 1, true).unwrap(),
+            transform.pcs_with_policy(&mid, 1, Bpc::On).unwrap(),
             [62.924_623, -7.283_328, -18.428_616],
             0.05,
         );
         approx(
             transform
-                .pcs_with_options(&[0.0, 0.0, 0.0, 1.0], 1, true)
+                .pcs_with_policy(&[0.0, 0.0, 0.0, 1.0], 1, Bpc::On)
                 .unwrap(),
             [12.264_426, 1.995_281, 0.110_475],
             0.05,
@@ -991,7 +1096,7 @@ mod tests {
         // inside the round trip (one code at 65307/65535).
         approx(
             transform
-                .pcs_with_options(&[0.0, 0.0, 0.0, 1.0], 1, true)
+                .pcs_with_policy(&[0.0, 0.0, 0.0, 1.0], 1, Bpc::On)
                 .unwrap(),
             [-3.125_784, -0.000_007_6, -0.000_007_6],
             0.05,
@@ -999,7 +1104,7 @@ mod tests {
         // Without BPC the A2B0 black is on zero.
         approx(
             transform
-                .pcs_with_options(&[0.0, 0.0, 0.0, 1.0], 1, false)
+                .pcs_with_policy(&[0.0, 0.0, 0.0, 1.0], 1, Bpc::Off)
                 .unwrap(),
             [0.0, 0.0, 0.0],
             0.01,
@@ -1008,14 +1113,14 @@ mod tests {
         // v4_mft2_xyz_profile_matches_lcms).
         let mid = [128.0 / 255.0, 64.0 / 255.0, 32.0 / 255.0, 16.0 / 255.0];
         approx(
-            transform.pcs_with_options(&mid, 1, false).unwrap(),
+            transform.pcs_with_policy(&mid, 1, Bpc::Off).unwrap(),
             [82.706_618, -16.556_282, -14.985_416],
             0.05,
         );
         // Absolute intent never applies BPC (cmscnvrt.c:1136-1137).
         assert_eq!(
-            transform.pcs_with_options(&mid, 3, true).unwrap(),
-            transform.pcs_with_options(&mid, 3, false).unwrap()
+            transform.pcs_with_policy(&mid, 3, Bpc::On).unwrap(),
+            transform.pcs_with_policy(&mid, 3, Bpc::Off).unwrap()
         );
     }
 
@@ -1159,11 +1264,87 @@ mod tests {
             &[(b"A2B0", bad_a2b), (b"B2A0", b2a)],
         );
         let transform = CmykIccTransform::parse(&profile).expect("parse reverse-only");
-        assert!(transform.to_pcs([0, 0, 0, 0], 0).is_none());
+        assert!(transform
+            .to_pcs_with_policy([0, 0, 0, 0], 0, Bpc::Off)
+            .is_none());
         assert!(transform.has_reverse());
         assert_eq!(
-            transform.from_pcs([50.0, 0.0, 0.0], 0),
+            transform.from_pcs_with_policy([50.0, 0.0, 0.0], 0, Bpc::Off),
             Some([64, 128, 192, 255])
         );
+    }
+
+    /// lcms forces BPC for a v4 profile under the perceptual/saturation
+    /// intent regardless of cmsFLAGS_BLACKPOINTCOMPENSATION
+    /// (cmscnvrt.c:1119-1135), and clears it for absolute; the policy default
+    /// has to reproduce that, while an explicit Off still wins.
+    #[test]
+    fn v4_default_policy_matches_the_lcms_force() {
+        let Ok(ps) = std::fs::read("/usr/share/color/icc/ghostscript/ps_cmyk.icc") else {
+            return;
+        };
+        let transform = CmykIccTransform::parse(&ps).expect("parse ps_cmyk");
+        let cmyk = [51, 102, 153, 204];
+        for intent in [0u8, 2] {
+            let default = transform.apply_with_policy(cmyk, intent, Bpc::Default);
+            assert_eq!(
+                default,
+                transform.apply_with_policy(cmyk, intent, Bpc::On),
+                "intent {intent} default is the forced BPC"
+            );
+            assert_ne!(
+                default,
+                transform.apply_with_policy(cmyk, intent, Bpc::Off),
+                "intent {intent} explicit Off disables the v4 force"
+            );
+        }
+        // Relative colorimetric is not forced; the default leaves it off,
+        // and absolute always clears it.
+        assert_eq!(
+            transform.apply_with_policy(cmyk, 1, Bpc::Default),
+            transform.apply_with_policy(cmyk, 1, Bpc::Off)
+        );
+        assert_eq!(
+            transform.apply_with_policy(cmyk, 3, Bpc::Default),
+            transform.apply_with_policy(cmyk, 3, Bpc::Off)
+        );
+    }
+
+    #[test]
+    fn v2_default_policy_does_not_compensate() {
+        let Ok(data) = std::fs::read("/usr/share/color/icc/ghostscript/default_cmyk.icc") else {
+            return;
+        };
+        let transform = CmykIccTransform::parse(&data).expect("parse default_cmyk");
+        let cmyk = [128, 64, 32, 16];
+        assert_eq!(
+            transform.apply_with_policy(cmyk, 1, Bpc::Default),
+            transform.apply_with_policy(cmyk, 1, Bpc::Off)
+        );
+    }
+
+    #[test]
+    fn link_default_policy_uses_either_endpoint() {
+        let (Ok(ps), Ok(def)) = (
+            std::fs::read("/usr/share/color/icc/ghostscript/ps_cmyk.icc"),
+            std::fs::read("/usr/share/color/icc/ghostscript/default_cmyk.icc"),
+        ) else {
+            return;
+        };
+        let ps = CmykIccTransform::parse(&ps).expect("parse ps_cmyk");
+        let def = CmykIccTransform::parse(&def).expect("parse default_cmyk");
+        let cmyk = [51, 102, 153, 204];
+        for (source, dest) in [(&ps, &def), (&def, &ps)] {
+            let default =
+                CmykIccTransform::link_with_policy(source, dest, cmyk, 0, Bpc::Default).unwrap();
+            assert_eq!(
+                default,
+                CmykIccTransform::link_with_policy(source, dest, cmyk, 0, Bpc::On).unwrap()
+            );
+            assert_ne!(
+                default,
+                CmykIccTransform::link_with_policy(source, dest, cmyk, 0, Bpc::Off).unwrap()
+            );
+        }
     }
 }

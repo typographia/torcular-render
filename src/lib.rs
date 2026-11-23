@@ -9,17 +9,80 @@ use std::sync::Arc;
 use torcular_layout::{Point, Rect};
 
 pub mod cmyk;
-pub mod cpu;
 pub mod cmyk_icc;
+pub mod cpu;
 pub mod icc;
 
 pub use cpu::{
     clear_image_cache, image_cache_budget, image_cache_bytes, prune_image_cache, render,
     render_tile, set_image_cache_budget, with_cancel_handle, with_image_cache_disabled,
     with_image_decode_cap, with_render_deadline, write_png, write_png_with_speed, CancelHandle,
-    RenderError,
-    Viewport,
+    RenderError, Viewport,
 };
+
+/// Black point compensation policy for an ICC conversion.
+///
+/// lcms' default build forces BPC on for a v4 profile under the perceptual or
+/// saturation intent (`_cmsLinkProfiles`, cmscnvrt.c:1119-1135); an explicit
+/// ExtGState flag still wins either way.  `Default` models the lcms behaviour
+/// and the other two model an explicit `/UseBlackPointCompensation` or
+/// `/UseBlackPtComp ON|OFF`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum Bpc {
+    /// Use the profile's version and the rendering intent to decide.
+    #[default]
+    Default,
+    /// Force black point compensation (a non-absolute intent still applies
+    /// the absolute white-point layer instead; lcms clears BPC for intent 3).
+    On,
+    /// Never compensate, even for a v4 profile under a perceptual intent.
+    Off,
+}
+
+impl Bpc {
+    /// The explicit flag forms of [Bpc]: `true` is [Bpc::On], `false` is
+    /// [Bpc::Off].
+    pub fn from_flag(flag: bool) -> Self {
+        if flag {
+            Self::On
+        } else {
+            Self::Off
+        }
+    }
+
+    /// Whether a conversion from a profile of `version` under `intent` uses
+    /// black point compensation.  Absolute (intent 3) always resolves false,
+    /// matching `_cmsLinkProfiles` clearing the flag there.
+    pub fn enabled(self, version: u32, intent: u8) -> bool {
+        if intent == 3 {
+            return false;
+        }
+        match self {
+            Self::Default => version >= 0x0400_0000 && (intent == 0 || intent == 2),
+            Self::On => true,
+            Self::Off => false,
+        }
+    }
+
+    /// A stable cache-key byte: 0 off, 1 on, 2 default.
+    pub fn key(self) -> u8 {
+        match self {
+            Self::Off => 0,
+            Self::On => 1,
+            Self::Default => 2,
+        }
+    }
+}
+
+impl From<Option<bool>> for Bpc {
+    fn from(flag: Option<bool>) -> Self {
+        match flag {
+            Some(true) => Self::On,
+            Some(false) => Self::Off,
+            None => Self::Default,
+        }
+    }
+}
 
 /// The colour space of an image XObject.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -82,9 +145,15 @@ impl RgbProfile {
     /// RGB -> sRGB with optional black point compensation.  A matrix/TRC
     /// shaper has no LUT and therefore no black point to compensate.
     pub fn apply_with_options(&self, rgb: [u8; 3], intent: u8, bpc: bool) -> [u8; 3] {
+        self.apply_with_policy(rgb, intent, Bpc::from_flag(bpc))
+    }
+
+    /// RGB -> sRGB with a [Bpc] policy.  A matrix/TRC shaper has no LUT and
+    /// therefore no black point to compensate.
+    pub fn apply_with_policy(&self, rgb: [u8; 3], intent: u8, bpc: Bpc) -> [u8; 3] {
         match self {
             Self::Matrix(profile) => profile.apply(rgb),
-            Self::Lut(profile) => profile.apply_with_options(rgb, intent, bpc),
+            Self::Lut(profile) => profile.apply_with_policy(rgb, intent, bpc),
         }
     }
 
@@ -105,8 +174,7 @@ impl RgbProfile {
             Self::Matrix(profile) => profile.apply_rgba(rgba),
             Self::Lut(profile) => {
                 for pixel in rgba.chunks_exact_mut(4) {
-                    let rgb =
-                        profile.apply_with_intent([pixel[0], pixel[1], pixel[2]], intent);
+                    let rgb = profile.apply_with_intent([pixel[0], pixel[1], pixel[2]], intent);
                     pixel[0] = rgb[0];
                     pixel[1] = rgb[1];
                     pixel[2] = rgb[2];
@@ -147,6 +215,47 @@ impl IccProfile {
             }
             b"CMYK" => cmyk_icc::CmykIccTransform::parse(data).map(Self::Cmyk),
             _ => None,
+        }
+    }
+
+    /// Converts device components of this profile's colour space to sRGB
+    /// (0..1 channels), honouring the rendering intent and the [Bpc] policy.
+    /// `None` for a transform that is not an ICC device->PCS profile.
+    pub fn convert_components(&self, components: &[f32], intent: u8, bpc: Bpc) -> Option<[f32; 4]> {
+        let channel = |index: usize| {
+            components
+                .get(index)
+                .copied()
+                .unwrap_or(0.0)
+                .clamp(0.0, 1.0)
+        };
+        let byte = |value: f32| (value * 255.0).round() as u8;
+        let rgba = |rgb: [u8; 3]| {
+            [
+                f32::from(rgb[0]) / 255.0,
+                f32::from(rgb[1]) / 255.0,
+                f32::from(rgb[2]) / 255.0,
+                1.0,
+            ]
+        };
+        match self {
+            Self::Gray(profile) => Some(rgba(profile.apply(byte(channel(0))))),
+            Self::Rgb(profile) => Some(rgba(profile.apply_with_policy(
+                [byte(channel(0)), byte(channel(1)), byte(channel(2))],
+                intent,
+                bpc,
+            ))),
+            Self::Cmyk(profile) => Some(rgba(profile.apply_with_policy(
+                [
+                    byte(channel(0)),
+                    byte(channel(1)),
+                    byte(channel(2)),
+                    byte(channel(3)),
+                ],
+                intent,
+                bpc,
+            ))),
+            Self::CalRgb(_) => None,
         }
     }
 }
@@ -371,6 +480,23 @@ pub struct ShadingData {
     /// When it differs from the group's profile the interpreter links the
     /// samples through the PCS before painting an ink pass.
     pub icc: Option<Arc<IccProfile>>,
+    /// Source components behind `stops` for an axial/radial shading whose
+    /// conversion depends on the rendering intent or BPC (an ICC LUT space,
+    /// possibly reached through Indexed/Separation/DeviceN).  The stops are
+    /// re-converted at paint time when the state differs from the parse-time
+    /// intent 0 / BPC off.  Mesh and sampled shadings leave this `None`.
+    pub source: Option<ShadingSource>,
+}
+
+/// The intent/BPC-sensitive source of a shading's gradient samples.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ShadingSource {
+    /// The ICC profile the components belong to.
+    pub profile: Arc<IccProfile>,
+    /// One padded component quadruple per stop, in source order.
+    pub stops: Arc<Vec<[f32; 4]>>,
+    /// `/Background` in the same components.
+    pub background: Option<[f32; 4]>,
 }
 
 impl ShadingData {
@@ -552,9 +678,10 @@ pub enum DrawOp {
         /// The rendering intent ("ri") in force at Do; selects the ICC LUT
         /// when the image carries a CMYK /ICCBased profile.
         intent: u8,
-        /// Black point compensation ("UseBlackPointCompensation") in force at
-        /// Do; applies to an /ICCBased image's conversion.
-        bpc: bool,
+        /// Black point compensation in force at Do: `None` is the lcms
+        /// default (v4 perceptual/saturation compensate), `Some` is an
+        /// explicit /UseBlackPointCompensation or /UseBlackPtComp.
+        bpc: Option<bool>,
         alpha: f32,
         blend: BlendMode,
     },
@@ -620,10 +747,10 @@ pub enum DrawOp {
         /// The rendering intent in force where the group's form was invoked;
         /// selects the ICC LUT used to combine the two passes.
         intent: u8,
-        /// ExtGState /UseBlackPointCompensation in force where the group's
-        /// form was invoked; applies to the ICC conversion of the combined
-        /// tints.
-        bpc: bool,
+        /// Black point compensation in force where the group's form was
+        /// invoked; `None` is the lcms default.  Applies to the ICC
+        /// conversion of the combined tints.
+        bpc: Option<bool>,
     },
     /// A soft-masked group.  `mask` is a display list rendered to a mask.
     SoftMask {
@@ -915,7 +1042,8 @@ mod tests {
 
     #[test]
     fn display_bytes_count_a_shared_image_once() {
-        let image = Arc::new(ImageData { lab: false,
+        let image = Arc::new(ImageData {
+            lab: false,
             mask_image: None,
             width: 1000,
             height: 250,
@@ -943,7 +1071,7 @@ mod tests {
                 tint: None,
                 ink: None,
                 intent: 0,
-                bpc: false,
+                bpc: None,
                 alpha: 1.0,
                 blend: BlendMode::Normal,
             });
