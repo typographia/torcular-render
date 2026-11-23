@@ -3975,6 +3975,18 @@ fn decode_image_rgba(image: &ImageData, intent: u8, bpc: bool) -> Option<(u32, u
             }
         }
     }
+    if let Some(IccProfile::CalRgb(transform)) = image.icc.as_deref() {
+        for pixel in rgba.as_chunks_mut::<4>().0 {
+            let rgb = transform.apply([
+                f32::from(pixel[0]) / 255.0,
+                f32::from(pixel[1]) / 255.0,
+                f32::from(pixel[2]) / 255.0,
+            ]);
+            pixel[0] = (rgb[0] * 255.0).round().clamp(0.0, 255.0) as u8;
+            pixel[1] = (rgb[1] * 255.0).round().clamp(0.0, 255.0) as u8;
+            pixel[2] = (rgb[2] * 255.0).round().clamp(0.0, 255.0) as u8;
+        }
+    }
     if let Some(IccProfile::Rgb(profile)) = image.icc.as_deref() {
         for pixel in rgba.as_chunks_mut::<4>().0 {
             let rgb = profile.apply_with_options([pixel[0], pixel[1], pixel[2]], intent, bpc);
@@ -5378,6 +5390,44 @@ mod tests {
         // transformed a second time by the final gray hook.
         let (_, _, wide) = decode_image_rgba(&image(16, vec![0x80, 0x00]), 0, false).expect("16-bit");
         assert_eq!(&wide[..3], &profile.apply_f32(32768.0 / 65535.0));
+    }
+
+    #[test]
+    fn a_calrgb_image_applies_its_shaper() {
+        let transform = crate::icc::ParametricRgb::cal_rgb(
+            [0.9505, 1.0, 1.089],
+            [1.0, 1.0, 1.0],
+            None,
+        )
+        .expect("cal rgb");
+        let image = ImageData {
+            lab: false,
+            width: 1,
+            height: 1,
+            bits_per_component: 8,
+            color_space: ImageColorSpace::Rgb,
+            filter: ImageFilter::Raw,
+            data: std::sync::Arc::new(vec![255, 0, 0]),
+            palette: None,
+            cmyk_palette: None,
+            cmyk_palette_icc: None,
+            mask_ranges: None,
+            decode: None,
+            image_mask: false,
+            smask: None,
+            mask_image: None,
+            matte: None,
+            icc: Some(std::sync::Arc::new(crate::IccProfile::CalRgb(
+                transform.clone(),
+            ))),
+            interpolate: false,
+        };
+        let (_, _, rgba) = decode_image_rgba(&image, 0, false).expect("decode");
+        let want = transform.apply([1.0, 0.0, 0.0]);
+        for channel in 0..3 {
+            let expected = (want[channel] * 255.0).round().clamp(0.0, 255.0) as u8;
+            assert_eq!(rgba[channel], expected);
+        }
     }
 
     #[test]

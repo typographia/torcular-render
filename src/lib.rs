@@ -124,6 +124,9 @@ pub enum IccProfile {
     Rgb(RgbProfile),
     Cmyk(cmyk_icc::CmykIccTransform),
     Gray(icc::GrayTransform),
+    /// A CIE-based `/CalRGB` shaper.  It is not an ICC profile, but it is a
+    /// parametric colour transform carried on the same image hook.
+    CalRgb(icc::ParametricRgb),
 }
 
 impl IccProfile {
