@@ -79,6 +79,15 @@ impl RgbProfile {
         }
     }
 
+    /// RGB -> sRGB with optional black point compensation.  A matrix/TRC
+    /// shaper has no LUT and therefore no black point to compensate.
+    pub fn apply_with_options(&self, rgb: [u8; 3], intent: u8, bpc: bool) -> [u8; 3] {
+        match self {
+            Self::Matrix(profile) => profile.apply(rgb),
+            Self::Lut(profile) => profile.apply_with_options(rgb, intent, bpc),
+        }
+    }
+
     pub fn apply_f32(&self, input: &[f32], intent: u8) -> [u8; 3] {
         match self {
             Self::Matrix(profile) => {
@@ -540,6 +549,9 @@ pub enum DrawOp {
         /// The rendering intent ("ri") in force at Do; selects the ICC LUT
         /// when the image carries a CMYK /ICCBased profile.
         intent: u8,
+        /// Black point compensation ("UseBlackPointCompensation") in force at
+        /// Do; applies to an /ICCBased image's conversion.
+        bpc: bool,
         alpha: f32,
         blend: BlendMode,
     },
@@ -605,6 +617,10 @@ pub enum DrawOp {
         /// The rendering intent in force where the group's form was invoked;
         /// selects the ICC LUT used to combine the two passes.
         intent: u8,
+        /// ExtGState /UseBlackPointCompensation in force where the group's
+        /// form was invoked; applies to the ICC conversion of the combined
+        /// tints.
+        bpc: bool,
     },
     /// A soft-masked group.  `mask` is a display list rendered to a mask.
     SoftMask {
@@ -914,6 +930,7 @@ mod tests {
                 tint: None,
                 ink: None,
                 intent: 0,
+                bpc: false,
                 alpha: 1.0,
                 blend: BlendMode::Normal,
             });

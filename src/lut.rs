@@ -1103,6 +1103,10 @@ pub(crate) fn relative_to_absolute(lab: [f32; 3], white: [f32; 3]) -> [f32; 3] {
 /// lcms ComputeBlackPointCompensation (cmscnvrt.c:169-199): a diagonal
 /// matrix plus offset in XYZ such that bpin maps to bpout and D50 stays put.
 pub(crate) fn compensate_black(lab: [f32; 3], black_in: [f32; 3], black_out: [f32; 3]) -> [f32; 3] {
+    // lcms skips the layer when both points are equal (cmscnvrt.c:395-398).
+    if black_in == black_out {
+        return lab;
+    }
     let mut xyz = lab_d50_to_xyz(lab);
     for (channel, value) in xyz.iter_mut().enumerate() {
         let span = black_in[channel] - D50_WHITE[channel];
@@ -1132,13 +1136,157 @@ pub(crate) fn media_white_point(data: &[u8]) -> [f32; 3] {
     }
 }
 
-/// Reads bkpt.  lcms' default build never consults this tag
-/// (CMS_USE_PROFILE_BLACK_POINT_TAG is off, cmssamp.c:277); the transforms
-/// follow the brief: use the tag when present and zero otherwise.
-pub(crate) fn media_black_point(data: &[u8]) -> [f32; 3] {
-    find_tag(data, b"bkpt")
-        .and_then(parse_xyz)
-        .unwrap_or([0.0; 3])
+/// The device whose channels feed a LUT transform; selects the black
+/// endpoint used by `BlackPointAsDarkerColorant` (cmspcs.c:707-756).
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum DeviceKind {
+    Cmyk,
+    Rgb,
+}
+
+/// The fixed v4 perceptual black lcms uses for the perceptual and saturation
+/// intents (include/lcms2.h:297-299).
+const PERCEPTUAL_BLACK: [f32; 3] = [0.00336, 0.0034731, 0.00287];
+
+/// The forward LUT for an intent: float tags win over the integer tables and
+/// a missing intent table falls back to perceptual (cmsio1.c:336-356,
+/// `_cmsReadInputLUT`).
+pub(crate) fn forward_lut<'a>(
+    a2b: &'a [Option<Lut>; 3],
+    float: &'a [Option<Lut>; 4],
+    intent: u8,
+) -> Option<&'a Lut> {
+    let index = if intent <= 3 { usize::from(intent) } else { 0 };
+    if let Some(lut) = float[index].as_ref() {
+        return Some(lut);
+    }
+    let table = if is_absolute(intent) { 1 } else { index };
+    a2b[table].as_ref().or(a2b[0].as_ref())
+}
+
+/// The reverse LUT for an intent (cmsio1.c:588-608, `_cmsReadOutputLUT`).
+pub(crate) fn reverse_lut<'a>(
+    b2a: &'a [Option<Lut>; 3],
+    float: &'a [Option<Lut>; 4],
+    intent: u8,
+) -> Option<&'a Lut> {
+    let index = if intent <= 3 { usize::from(intent) } else { 0 };
+    if let Some(lut) = float[index].as_ref() {
+        return Some(lut);
+    }
+    let table = if is_absolute(intent) { 1 } else { index };
+    b2a[table].as_ref().or(b2a[0].as_ref())
+}
+
+/// The table for an intent only when the profile carries that exact tag.
+/// `cmsIsIntentSupported` checks the tag before black-point detection, with
+/// no perceptual fallback (cmsio1.c:857-872).
+fn tagged_lut<'a>(
+    tables: &'a [Option<Lut>; 3],
+    float: &'a [Option<Lut>; 4],
+    intent: usize,
+) -> Option<&'a Lut> {
+    float[intent].as_ref().or(tables[intent].as_ref())
+}
+
+/// lcms `cmsDetectBlackPoint` (cmssamp.c:238-321) for intents 0/1/2, in D50
+/// XYZ.  The default build leaves `CMS_USE_PROFILE_BLACK_POINT_TAG` off
+/// (cmssamp.c:277), so the `bkpt` tag is never consulted: lcms detects the
+/// point from the profile, and that is what the BPC matrix consumes.
+pub(crate) fn detect_black_points(
+    device: DeviceKind,
+    version: u32,
+    class: &[u8; 4],
+    a2b: &[Option<Lut>; 3],
+    a2b_float: &[Option<Lut>; 4],
+    b2a: &[Option<Lut>; 3],
+    b2a_float: &[Option<Lut>; 4],
+) -> [[f32; 3]; 3] {
+    // Device-links, abstract and named-colour profiles have no black point
+    // (cmssamp.c:243-250).
+    if class == b"link" || class == b"abst" || class == b"nmcl" {
+        return [[0.0; 3]; 3];
+    }
+    let mut points = [[0.0f32; 3]; 3];
+    for (intent, slot) in points.iter_mut().enumerate() {
+        *slot = detect_black_point(
+            device,
+            version,
+            class,
+            a2b,
+            a2b_float,
+            b2a,
+            b2a_float,
+            intent as u8,
+        );
+    }
+    points
+}
+
+fn detect_black_point(
+    device: DeviceKind,
+    version: u32,
+    class: &[u8; 4],
+    a2b: &[Option<Lut>; 3],
+    a2b_float: &[Option<Lut>; 4],
+    b2a: &[Option<Lut>; 3],
+    b2a_float: &[Option<Lut>; 4],
+    intent: u8,
+) -> [f32; 3] {
+    // v4 perceptual and saturation use a fixed black point
+    // (cmssamp.c:261-274).  A matrix-shaper profile instead reports its
+    // darker colorant; these transforms are built from A2B/B2A tags, and a
+    // profile carrying both pairs is treated as LUT-only here.
+    if version >= 0x0400_0000 && (intent == 0 || intent == 2) {
+        return PERCEPTUAL_BLACK;
+    }
+    // A v2 output CMYK profile discounts ink limiting with a perceptual
+    // round trip (cmssamp.c:151-186 and 313-317).
+    if intent == 1 && class == b"prtr" && device == DeviceKind::Cmyk {
+        return perceptual_black_roundtrip(a2b, a2b_float, b2a, b2a_float);
+    }
+    // BlackPointAsDarkerColorant (cmssamp.c:64-147).
+    let Some(lut) = tagged_lut(a2b, a2b_float, usize::from(intent)) else {
+        return [0.0; 3];
+    };
+    let black: &[f32] = match device {
+        DeviceKind::Cmyk => &[1.0, 1.0, 1.0, 1.0],
+        DeviceKind::Rgb => &[0.0, 0.0, 0.0],
+    };
+    let Some(lab) = lut.decode_pcs(&lut.eval(black)) else {
+        return [0.0; 3];
+    };
+    let lightness = if lab[0] > 95.0 || lab[0] < 0.0 {
+        0.0
+    } else {
+        lab[0].min(50.0)
+    };
+    lab_d50_to_xyz([lightness, lab[1], lab[2]])
+}
+
+fn perceptual_black_roundtrip(
+    a2b: &[Option<Lut>; 3],
+    a2b_float: &[Option<Lut>; 4],
+    b2a: &[Option<Lut>; 3],
+    b2a_float: &[Option<Lut>; 4],
+) -> [f32; 3] {
+    // lcms needs the perceptual table in the input direction and both the
+    // perceptual and relative tables for the round trip (cmssamp.c:157-168).
+    if tagged_lut(a2b, a2b_float, 0).is_none() {
+        return [0.0; 3];
+    }
+    let (Some(out), Some(input)) = (
+        reverse_lut(b2a, b2a_float, 0),
+        forward_lut(a2b, a2b_float, 1),
+    ) else {
+        return [0.0; 3];
+    };
+    let device = out.eval(&out.encode_pcs([0.0, 0.0, 0.0]));
+    let Some(lab) = input.decode_pcs(&input.eval(&device)) else {
+        return [0.0; 3];
+    };
+    // Clip to a plausible black and force it neutral (cmssamp.c:173-175).
+    lab_d50_to_xyz([lab[0].min(50.0), 0.0, 0.0])
 }
 
 pub(crate) fn find_tag<'a>(data: &'a [u8], wanted: &[u8; 4]) -> Option<&'a [u8]> {

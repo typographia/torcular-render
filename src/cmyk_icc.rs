@@ -7,8 +7,9 @@
 //! point compensation used by cmsFLAGS_BLACKPOINTCOMPENSATION.
 
 use crate::icc::lut::{
-    absolute_to_relative, compensate_black, is_absolute, media_black_point, media_white_point,
-    parse_lut, quantize, read_u32, relative_to_absolute, Lut,
+    absolute_to_relative, compensate_black, detect_black_points, forward_lut, is_absolute,
+    media_white_point, parse_lut, quantize, read_u32, relative_to_absolute, reverse_lut,
+    DeviceKind, Lut,
 };
 use crate::icc::{lab_d50_to_srgb_f32, srgb_bytes};
 
@@ -23,13 +24,17 @@ pub struct CmykIccTransform {
     a2b: [Option<Lut>; 3],
     b2a: [Option<Lut>; 3],
     /// DToB0..DToB3 / BToD0..BToD3: lcms prefers these over the integer
-    /// tables when present (cmsio1.c:341-347).
+    /// tables when present (cmsio1.c:341-347).  The mpet float CLUT is
+    /// supported; a lutAtoBType CLUT with byte precision 3 is rejected, the
+    /// same way lcms rejects it (cmstypes.c:2641-2666), and the tag is then
+    /// ignored here instead of failing the transform.
     a2b_float: [Option<Lut>; 4],
     b2a_float: [Option<Lut>; 4],
     /// Media white point from wtpt, after the lcms display-profile fix.
     white: [f32; 3],
-    /// Media black point from bkpt (zero when absent).
-    black: [f32; 3],
+    /// Detected black point (D50 XYZ) for intents 0/1/2, as cmsDetectBlackPoint
+    /// computes it; the bkpt tag is not used by lcms' default build.
+    black: [[f32; 3]; 3],
 }
 
 impl CmykIccTransform {
@@ -106,13 +111,22 @@ impl CmykIccTransform {
         {
             return None;
         }
+        let black = detect_black_points(
+            DeviceKind::Cmyk,
+            read_u32(data, 8)?,
+            data.get(12..16)?.try_into().ok()?,
+            &a2b,
+            &a2b_float,
+            &b2a,
+            &b2a_float,
+        );
         Some(Self {
             a2b,
             b2a,
             a2b_float,
             b2a_float,
             white: media_white_point(data),
-            black: media_black_point(data),
+            black,
         })
     }
 
@@ -129,10 +143,11 @@ impl CmykIccTransform {
     /// Device CMYK -> sRGB with optional black point compensation.
     ///
     /// BPC follows cmsFLAGS_BLACKPOINTCOMPENSATION: the source black point
-    /// (the profile bkpt tag, or zero when absent) is mapped onto the
-    /// destination black point (zero for our sRGB/D50 output) with the linear
-    /// XYZ scaling of lcms ComputeBlackPointCompensation (cmscnvrt.c:169-199).
-    /// lcms only applies it to non-absolute intents (cmscnvrt.c:386-399).
+    /// (detected with cmsDetectBlackPoint, not read from bkpt) is mapped onto
+    /// the destination black point (zero for our sRGB/D50 output) with the
+    /// linear XYZ scaling of lcms ComputeBlackPointCompensation
+    /// (cmscnvrt.c:169-199).  lcms only applies it to non-absolute intents
+    /// (cmscnvrt.c:386-399).
     pub fn apply_with_options(&self, cmyk: [u8; 4], intent: u8, bpc: bool) -> [u8; 3] {
         let input = [
             f32::from(cmyk[0]) / 255.0,
@@ -140,15 +155,8 @@ impl CmykIccTransform {
             f32::from(cmyk[2]) / 255.0,
             f32::from(cmyk[3]) / 255.0,
         ];
-        match self.to_pcs_f32(&input, intent) {
-            Some(lab) => {
-                let lab = if bpc && intent != 3 {
-                    compensate_black(lab, self.black, [0.0; 3])
-                } else {
-                    lab
-                };
-                srgb_bytes(lab_d50_to_srgb_f32(lab))
-            }
+        match self.pcs_with_options(&input, intent, bpc) {
+            Some(lab) => srgb_bytes(lab_d50_to_srgb_f32(lab)),
             // No forward (A2B) table: fall back to the device formula rather
             // than painting the image black.
             None => crate::cmyk::to_rgb(cmyk[0], cmyk[1], cmyk[2], cmyk[3]),
@@ -169,22 +177,42 @@ impl CmykIccTransform {
     /// Device CMYK (channels normalised to 0..1) -> PCS Lab, without
     /// quantising to 8 bits first.  Extra input entries are ignored.
     pub fn to_pcs_f32(&self, cmyk: &[f32], intent: u8) -> Option<[f32; 3]> {
+        self.pcs_with_options(cmyk, intent, false)
+    }
+
+    /// The PCS pipeline behind [to_pcs_f32] and [apply_with_options]: decode
+    /// the A2B output, apply the absolute white-point layer, then the optional
+    /// black-point compensation.
+    fn pcs_with_options(&self, cmyk: &[f32], intent: u8, bpc: bool) -> Option<[f32; 3]> {
         if cmyk.len() < 4 {
             return None;
         }
         let lut = self.forward_lut(intent)?;
-        let output = lut.eval(&cmyk[..4]);
-        let lab = lut.decode_pcs(&output)?;
+        let lab = lut.decode_pcs(&lut.eval(&cmyk[..4]))?;
         Some(if is_absolute(intent) {
             absolute_to_relative(lab, self.white)
+        } else if bpc {
+            compensate_black(lab, self.black_for(intent), [0.0; 3])
         } else {
             lab
         })
     }
 
+    /// The detected black point for an intent (cmssamp.c:238-321).
+    fn black_for(&self, intent: u8) -> [f32; 3] {
+        self.black[usize::from(intent.min(2))]
+    }
+
     /// Device CMYK (channels normalised to 0..1) -> sRGB bytes.
     pub fn apply_f32(&self, cmyk: &[f32], intent: u8) -> [u8; 3] {
-        match self.to_pcs_f32(cmyk, intent) {
+        self.apply_f32_with_options(cmyk, intent, false)
+    }
+
+    /// Float-input counterpart of [apply_with_options](Self::apply_with_options):
+    /// keeps 16-bit samples out of the 8-bit round trip while applying the
+    /// same absolute-intent and black-point rules.
+    pub fn apply_f32_with_options(&self, cmyk: &[f32], intent: u8, bpc: bool) -> [u8; 3] {
+        match self.pcs_with_options(cmyk, intent, bpc) {
             Some(lab) => srgb_bytes(lab_d50_to_srgb_f32(lab)),
             None => {
                 let values = [
@@ -212,7 +240,7 @@ impl CmykIccTransform {
         let lab = if is_absolute(intent) {
             relative_to_absolute(lab, self.white)
         } else if bpc {
-            compensate_black(lab, [0.0; 3], self.black)
+            compensate_black(lab, [0.0; 3], self.black_for(intent))
         } else {
             lab
         };
@@ -236,6 +264,28 @@ impl CmykIccTransform {
         dest.from_pcs(lab, intent)
     }
 
+    /// [link](Self::link) with optional black point compensation.
+    ///
+    /// BPC maps the source profile's black point onto the destination's
+    /// before the reverse table runs, and lcms only applies it to
+    /// non-absolute intents (cmscnvrt.c:386-399); an absolute intent keeps
+    /// the media-relative scaling the two conversions already do.
+    pub fn link_with_options(
+        source: &Self,
+        dest: &Self,
+        cmyk: [u8; 4],
+        intent: u8,
+        bpc: bool,
+    ) -> Option<[u8; 4]> {
+        let lab = source.to_pcs(cmyk, intent)?;
+        let lab = if bpc && !is_absolute(intent) {
+            compensate_black(lab, source.black_for(intent), dest.black_for(intent))
+        } else {
+            lab
+        };
+        dest.from_pcs(lab, intent)
+    }
+
     /// Whether the profile has any usable B2A table (PCS -> device), i.e.
     /// whether [from_pcs](Self::from_pcs) and [link](Self::link) can run.
     pub fn has_reverse(&self) -> bool {
@@ -243,27 +293,11 @@ impl CmykIccTransform {
     }
 
     fn forward_lut(&self, intent: u8) -> Option<&Lut> {
-        // PDF rendering intents are 0..=3; anything else keeps the old
-        // perceptual fallback rather than indexing DToB3 (lcms rejects
-        // out-of-range intents in _cmsReadInputLUT, cmsio1.c:336).
-        let float = if intent <= 3 { usize::from(intent) } else { 0 };
-        if let Some(lut) = self.a2b_float[float].as_ref() {
-            return Some(lut);
-        }
-        let index = if is_absolute(intent) { 1 } else { float };
-        self.a2b[index].as_ref().or(self.a2b[0].as_ref())
+        forward_lut(&self.a2b, &self.a2b_float, intent)
     }
 
     fn reverse_lut(&self, intent: u8) -> Option<&Lut> {
-        // PDF rendering intents are 0..=3; anything else keeps the old
-        // perceptual fallback rather than indexing DToB3 (lcms rejects
-        // out-of-range intents in _cmsReadInputLUT, cmsio1.c:336).
-        let float = if intent <= 3 { usize::from(intent) } else { 0 };
-        if let Some(lut) = self.b2a_float[float].as_ref() {
-            return Some(lut);
-        }
-        let index = if is_absolute(intent) { 1 } else { float };
-        self.b2a[index].as_ref().or(self.b2a[0].as_ref())
+        reverse_lut(&self.b2a, &self.b2a_float, intent)
     }
 }
 
@@ -804,47 +838,116 @@ mod tests {
     }
 
     #[test]
-    fn bpc_maps_profile_black_point_to_zero() {
-        // A synthetic CMYK profile with bkpt = 0.05 whose A2B0 is a constant
-        // mid-grey.  BPC follows cmscnvrt.c:169-199 with the destination black
-        // point at zero; the compensated Lab is 44.65760 -1.02684 2.41617.
-        let clut = clut_constant_u8(3, 2, 4, [128, 128, 128, 0]);
-        let tag = mft1_tag(4, 3, 2, &clut);
-        let profile = build_profile(
-            0x0210_0000,
-            b"CMYK",
-            b"Lab ",
-            &[
-                (b"wtpt", xyz_tag([0.9642, 1.0, 0.8249])),
-                (b"bkpt", xyz_tag([0.05, 0.05, 0.05])),
-                (b"A2B0", tag),
-            ],
-        );
+    fn bpc_uses_detected_black_point_and_ignores_bkpt() {
+        // A2B0 is a constant mid-grey and B2A0 lets the perceptual round trip
+        // run.  lcms 2.19 (fork sources, Lab4 destination, relative intent +
+        // cmsFLAGS_BLACKPOINTCOMPENSATION) turns that grey into
+        //   1.82305947 0.00008357 0.00006837
+        // The bkpt tag (0.05) is deliberately not consulted: lcms' default
+        // build leaves CMS_USE_PROFILE_BLACK_POINT_TAG off (cmssamp.c:277).
+        let a2b = mft1_tag(4, 3, 2, &clut_constant_u8(3, 2, 4, [128, 128, 128, 0]));
+        let b2a = mft1_tag(3, 4, 2, &clut_constant_u8(4, 2, 3, [64, 128, 192, 255]));
+        let tags = [
+            (b"wtpt", xyz_tag([0.9642, 1.0, 0.8249])),
+            (b"bkpt", xyz_tag([0.05, 0.05, 0.05])),
+            (b"A2B0", a2b),
+            (b"B2A0", b2a),
+        ];
+        let profile = build_profile(0x0210_0000, b"CMYK", b"Lab ", &tags);
         let transform = CmykIccTransform::parse(&profile).expect("parse bpc profile");
+        let mid_grey = [0.0f32; 4];
         approx(
-            transform.to_pcs([0, 0, 0, 0], 0).unwrap(),
+            transform.pcs_with_options(&mid_grey, 1, false).unwrap(),
             [50.196_081, 0.0, 0.0],
             0.05,
         );
-        // Uncompensated mid-grey renders as 119; BPC pulls it towards black.
-        assert_eq!(
-            transform.apply_with_intent([0, 0, 0, 0], 0),
-            [119, 119, 119]
+        approx(
+            transform.pcs_with_options(&mid_grey, 1, true).unwrap(),
+            [1.823_059, 0.000_084, 0.000_068],
+            0.05,
         );
+        // Without B2A0 the perceptual round trip cannot run, so lcms leaves
+        // the black point at zero and BPC is the identity.
+        let tags = [
+            (b"wtpt", xyz_tag([0.9642, 1.0, 0.8249])),
+            (b"bkpt", xyz_tag([0.05, 0.05, 0.05])),
+            (
+                b"A2B0",
+                mft1_tag(4, 3, 2, &clut_constant_u8(3, 2, 4, [128, 128, 128, 0])),
+            ),
+        ];
+        let profile = build_profile(0x0210_0000, b"CMYK", b"Lab ", &tags);
+        let transform = CmykIccTransform::parse(&profile).expect("parse roundtrip-less");
         assert_eq!(
-            transform.apply_with_options([0, 0, 0, 0], 0, true),
-            [105, 106, 102]
+            transform.pcs_with_options(&mid_grey, 1, true).unwrap(),
+            transform.pcs_with_options(&mid_grey, 1, false).unwrap()
         );
-        // Profiles without bkpt keep a zero source black point, so BPC is a
-        // no-op for them (default_cmyk has no bkpt tag).
+        // Public entry points keep bpc = false.
+        assert_eq!(
+            transform.apply([0, 0, 0, 0]),
+            transform.apply_with_options([0, 0, 0, 0], 0, false)
+        );
+    }
+
+    #[test]
+    fn relative_bpc_matches_lcms_detected_black() {
+        // lcms 2.19 CMYK_8 -> Lab4, INTENT_RELATIVE_COLORIMETRIC with
+        // cmsFLAGS_BLACKPOINTCOMPENSATION.  default_cmyk is v2, so the source
+        // black point is the perceptual round trip of cmssamp.c:151-186.
         let Ok(data) = std::fs::read("/usr/share/ghostscript/10.06.0/iccprofiles/default_cmyk.icc")
         else {
             return;
         };
-        let plain = CmykIccTransform::parse(&data).expect("parse default_cmyk");
+        let transform = CmykIccTransform::parse(&data).expect("parse default_cmyk");
+        let mid = [128.0 / 255.0, 64.0 / 255.0, 32.0 / 255.0, 16.0 / 255.0];
+        approx(
+            transform.pcs_with_options(&mid, 1, true).unwrap(),
+            [62.924_623, -7.283_328, -18.428_616],
+            0.05,
+        );
+        approx(
+            transform
+                .pcs_with_options(&[0.0, 0.0, 0.0, 1.0], 1, true)
+                .unwrap(),
+            [12.264_426, 1.995_281, 0.110_475],
+            0.05,
+        );
+    }
+
+    #[test]
+    fn xyz_pcs_black_point_follows_the_declared_pcs() {
+        // ps_cmyk.icc has an XYZ PCS and no bkpt.  Its B2A0 puts the whole
+        // XYZ(0,0,0) corner at full CMY, while A2B0 is discontinuous at
+        // exactly 100% ink, so the perceptual round trip lands on black:
+        // our detected black point is zero and BPC is the identity.
+        //
+        // lcms 2.19 instead reports 0.00332503 0.00344849 0.00284466 and
+        // turns K into L -3.1258.  Its round trip feeds the B2A0 CLUT
+        // XYZ(0.00347906) rather than zero because the Lab4 -> XYZ stage
+        // encodes a=0 as 32896/65535 (the v2 Lab midpoint) while the v4
+        // encoding this renderer uses is 32768/65535; that half-code bias
+        // lands on the far side of the profile's 254/255 discontinuity.
+        // The declared PCS says Lab black is XYZ black, so we keep zero.
+        let Ok(data) = std::fs::read("/usr/share/color/icc/ghostscript/ps_cmyk.icc") else {
+            return;
+        };
+        let transform = CmykIccTransform::parse(&data).expect("parse ps_cmyk");
+        let mid = [128.0 / 255.0, 64.0 / 255.0, 32.0 / 255.0, 16.0 / 255.0];
         assert_eq!(
-            plain.apply_with_options([128, 64, 32, 16], 1, true),
-            plain.apply_with_intent([128, 64, 32, 16], 1)
+            transform.pcs_with_options(&mid, 1, true).unwrap(),
+            transform.pcs_with_options(&mid, 1, false).unwrap()
+        );
+        // The relative A2B0 values still match lcms to 0.01 (see
+        // v4_mft2_xyz_profile_matches_lcms).
+        approx(
+            transform.pcs_with_options(&mid, 1, false).unwrap(),
+            [82.706_618, -16.556_282, -14.985_416],
+            0.05,
+        );
+        // Absolute intent never applies BPC (cmscnvrt.c:1136-1137).
+        assert_eq!(
+            transform.pcs_with_options(&mid, 3, true).unwrap(),
+            transform.pcs_with_options(&mid, 3, false).unwrap()
         );
     }
 }

@@ -5,8 +5,8 @@
 //! channels; [crate::icc::IccTransform] stays the matrix/TRC path.
 
 use crate::icc::lut::{
-    absolute_to_relative, compensate_black, media_black_point, media_white_point, parse_lut,
-    quantize, read_u32, relative_to_absolute, Lut,
+    absolute_to_relative, compensate_black, detect_black_points, forward_lut, media_white_point,
+    parse_lut, quantize, read_u32, relative_to_absolute, reverse_lut, DeviceKind, Lut,
 };
 use crate::icc::{lab_d50_to_srgb_f32, srgb_bytes};
 
@@ -16,10 +16,16 @@ use crate::icc::{lab_d50_to_srgb_f32, srgb_bytes};
 pub struct RgbLutTransform {
     a2b: [Option<Lut>; 3],
     b2a: [Option<Lut>; 3],
+    /// DToB0..DToB3 / BToD0..BToD3: lcms prefers these over the integer
+    /// tables when present (cmsio1.c:341-347); mpet floats only, a
+    /// lutAtoBType CLUT with byte precision 3 is rejected like lcms does
+    /// (cmstypes.c:2641-2666).
     a2b_float: [Option<Lut>; 4],
     b2a_float: [Option<Lut>; 4],
     white: [f32; 3],
-    black: [f32; 3],
+    /// Detected black point (D50 XYZ) for intents 0/1/2, as cmsDetectBlackPoint
+    /// computes it; the bkpt tag is not used by lcms' default build.
+    black: [[f32; 3]; 3],
 }
 
 impl RgbLutTransform {
@@ -91,13 +97,22 @@ impl RgbLutTransform {
         {
             return None;
         }
+        let black = detect_black_points(
+            DeviceKind::Rgb,
+            read_u32(data, 8)?,
+            data.get(12..16)?.try_into().ok()?,
+            &a2b,
+            &a2b_float,
+            &b2a,
+            &b2a_float,
+        );
         Some(Self {
             a2b,
             b2a,
             a2b_float,
             b2a_float,
             white: media_white_point(data),
-            black: media_black_point(data),
+            black,
         })
     }
 
@@ -123,7 +138,7 @@ impl RgbLutTransform {
 
     /// Device RGB -> sRGB with optional black point compensation
     /// (cmsFLAGS_BLACKPOINTCOMPENSATION; the destination is sRGB/D50 with a
-    /// zero black point, the source uses the profile bkpt tag or zero).
+    /// zero black point, the source uses the detected black point).
     pub fn apply_with_options(&self, rgb: [u8; 3], intent: u8, bpc: bool) -> [u8; 3] {
         let input = [
             f32::from(rgb[0]) / 255.0,
@@ -154,7 +169,12 @@ impl RgbLutTransform {
 
     /// Device RGB (channels normalised to 0..1) -> sRGB bytes.
     pub fn apply_f32(&self, rgb: &[f32], intent: u8) -> [u8; 3] {
-        match self.pcs_from_f32(rgb, intent, false) {
+        self.apply_f32_with_options(rgb, intent, false)
+    }
+
+    /// Float-input counterpart of [apply_with_options](Self::apply_with_options).
+    pub fn apply_f32_with_options(&self, rgb: &[f32], intent: u8, bpc: bool) -> [u8; 3] {
+        match self.pcs_from_f32(rgb, intent, bpc) {
             Some(lab) => srgb_bytes(lab_d50_to_srgb_f32(lab)),
             None => [0, 0, 0],
         }
@@ -172,7 +192,7 @@ impl RgbLutTransform {
         let lab = if intent == 3 {
             relative_to_absolute(lab, self.white)
         } else if bpc {
-            compensate_black(lab, [0.0; 3], self.black)
+            compensate_black(lab, [0.0; 3], self.black_for(intent))
         } else {
             lab
         };
@@ -198,34 +218,23 @@ impl RgbLutTransform {
         Some(if intent == 3 {
             absolute_to_relative(lab, self.white)
         } else if bpc {
-            compensate_black(lab, self.black, [0.0; 3])
+            compensate_black(lab, self.black_for(intent), [0.0; 3])
         } else {
             lab
         })
     }
 
+    /// The detected black point for an intent (cmssamp.c:238-321).
+    fn black_for(&self, intent: u8) -> [f32; 3] {
+        self.black[usize::from(intent.min(2))]
+    }
+
     fn forward_lut(&self, intent: u8) -> Option<&Lut> {
-        // PDF rendering intents are 0..=3; anything else keeps the old
-        // perceptual fallback rather than indexing DToB3 (lcms rejects
-        // out-of-range intents in _cmsReadInputLUT, cmsio1.c:336).
-        let float = if intent <= 3 { usize::from(intent) } else { 0 };
-        if let Some(lut) = self.a2b_float[float].as_ref() {
-            return Some(lut);
-        }
-        let index = if intent == 3 { 1 } else { float };
-        self.a2b[index].as_ref().or(self.a2b[0].as_ref())
+        forward_lut(&self.a2b, &self.a2b_float, intent)
     }
 
     fn reverse_lut(&self, intent: u8) -> Option<&Lut> {
-        // PDF rendering intents are 0..=3; anything else keeps the old
-        // perceptual fallback rather than indexing DToB3 (lcms rejects
-        // out-of-range intents in _cmsReadInputLUT, cmsio1.c:336).
-        let float = if intent <= 3 { usize::from(intent) } else { 0 };
-        if let Some(lut) = self.b2a_float[float].as_ref() {
-            return Some(lut);
-        }
-        let index = if intent == 3 { 1 } else { float };
-        self.b2a[index].as_ref().or(self.b2a[0].as_ref())
+        reverse_lut(&self.b2a, &self.b2a_float, intent)
     }
 }
 
@@ -758,13 +767,40 @@ mod tests {
     }
 
     #[test]
-    fn bpc_changes_apply_output() {
-        let transform = RgbLutTransform::parse(&v4_profile()).expect("parse v4");
-        assert_eq!(transform.apply_with_intent([128, 0, 0], 1), [119, 119, 119]);
-        // Black point compensation for the above Lab gives sRGB ~105,106,102.
-        let compensated = transform.apply_with_options([128, 0, 0], 1, true);
-        assert_eq!(compensated, [105, 106, 102]);
-        // Absolute intent is never compensated (cmscnvrt.c:1126-1129).
+    fn relative_bpc_matches_lcms_for_rgb_lut_profile() {
+        // lcms 2.19, RGB_8 -> Lab4, INTENT_RELATIVE_COLORIMETRIC:
+        //   no BPC: black 10.91935635 0.01946253 -0.00778961
+        //   BPC:    black -0.00000040 0.00000757 0.00000757
+        //           mix    41.52204990 -4.57345742 -33.49189687
+        // srgb_lab_pcs.icc is a v4 mAB/mBA profile with no bkpt tag, so the
+        // source black point comes from the A2B1 darker colorant
+        // (cmssamp.c:64-147).
+        let path = concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../../refs/engines/pdfium/third_party/skia/resources/icc_profiles/srgb_lab_pcs.icc"
+        );
+        let Ok(data) = std::fs::read(path) else {
+            return;
+        };
+        let transform = RgbLutTransform::parse(&data).expect("parse srgb_lab_pcs");
+        approx(
+            transform.pcs_from_f32(&[0.0, 0.0, 0.0], 1, false).unwrap(),
+            [10.919_356, 0.019_463, -0.007_790],
+            0.05,
+        );
+        approx(
+            transform.pcs_from_f32(&[0.0, 0.0, 0.0], 1, true).unwrap(),
+            [0.0, 0.0, 0.0],
+            0.05,
+        );
+        approx(
+            transform
+                .pcs_from_f32(&[51.0 / 255.0, 102.0 / 255.0, 153.0 / 255.0], 1, true)
+                .unwrap(),
+            [41.522_050, -4.573_457, -33.491_897],
+            0.1,
+        );
+        // Absolute intent is never compensated (cmscnvrt.c:1136-1137).
         assert_eq!(
             transform.apply_with_options([128, 0, 0], 3, true),
             transform.apply_with_intent([128, 0, 0], 3)
