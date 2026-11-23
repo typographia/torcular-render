@@ -258,6 +258,10 @@ pub struct ShadingData {
     /// this in the same rasterisation pass as the RGBA texture, so both
     /// buffers follow identical subdivision and coverage.
     pub cmyk_pixels: Option<Arc<Vec<u8>>>,
+    /// The `/ICCBased` profile behind the shading's colour space, if any.
+    /// The ink passes repaint `cmyk_stops`/`cmyk_pixels` only when this is
+    /// the group's own profile; a different profile would need a PCS link.
+    pub icc: Option<Arc<IccProfile>>,
 }
 
 impl ShadingData {
@@ -750,6 +754,13 @@ mod tests {
             blend: BlendMode::Normal,
         });
         assert_eq!(list.ops.len(), 2);
+    }
+
+    #[test]
+    fn a_jpx_colr_profile_is_extracted() {
+        let data = include_bytes!("../tests/fixtures/embedded-icc-gray.jp2");
+        let profile = embedded_icc(&ImageFilter::Jpx, data).expect("embedded profile");
+        assert!(matches!(profile.as_ref(), IccProfile::Gray(_)));
     }
 
     #[test]
