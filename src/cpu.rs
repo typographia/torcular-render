@@ -167,6 +167,33 @@ impl CancelHandle {
 }
 
 thread_local! {
+    /// The CMYK group profile a pass is being rendered into.  Like
+    /// ACTIVE_CANCEL this is a dynamic scope: `DrawOp::CmykGroup` sets it for
+    /// the duration of its two pass renders so image decoding can convert
+    /// samples into the group's space (ISO 32000-1 11.6.6) without threading
+    /// a parameter through every recursive draw entry point.
+    static INK_DEST: RefCell<Option<Arc<IccProfile>>> = const { RefCell::new(None) };
+}
+
+struct InkDestScope(Option<Arc<IccProfile>>);
+
+impl Drop for InkDestScope {
+    fn drop(&mut self) {
+        let saved = self.0.take();
+        INK_DEST.with(|slot| *slot.borrow_mut() = saved);
+    }
+}
+
+fn enter_ink_group(icc: Option<&Arc<IccProfile>>) -> InkDestScope {
+    let saved = INK_DEST.with(|slot| slot.replace(icc.cloned()));
+    InkDestScope(saved)
+}
+
+fn current_ink_dest() -> Option<Arc<IccProfile>> {
+    INK_DEST.with(|slot| slot.borrow().clone())
+}
+
+thread_local! {
     /// The active render's cancel handle.  A TLS slot threads the flag
     /// through every recursive `draw_ops` entry point (transparency
     /// groups, soft masks, patterns) without changing their signatures.
@@ -2224,6 +2251,9 @@ fn draw_op(
             k,
             icc,
         } => {
+            // Image samples inside the passes are converted into this group's
+            // space; the scope restores the outer one on every exit.
+            let _ink_scope = enter_ink_group(icc.as_ref());
             // The two ink passes cover the same geometry (they are the same
             // content with different colour encodings), so one bbox serves
             // both.
@@ -2730,6 +2760,9 @@ struct ImageCacheKey {
     mask_image: usize,
     matte: usize,
     icc: usize,
+    /// Address of the ink group's profile; an image inside one group decodes
+    /// differently from the same image inside another.
+    ink_dest: usize,
     /// 0 for the normal RGB conversion, 1/2 for an isolated CMYK group's ink
     /// passes; the same image decodes to different pixels per pass.
     ink: u8,
@@ -2852,7 +2885,7 @@ fn arc_addr<T>(value: Option<&Arc<T>>) -> usize {
     value.map_or(0, |value| Arc::as_ptr(value) as *const () as usize)
 }
 
-fn image_cache_key(image: &ImageData, ink: Option<InkPass>) -> ImageCacheKey {
+fn image_cache_key(image: &ImageData, ink: Option<InkPass>, ink_dest: usize) -> ImageCacheKey {
     let (filter, globals) = match &image.filter {
         ImageFilter::Raw => (0u8, 0usize),
         ImageFilter::Dct => (1, 0),
@@ -2902,6 +2935,7 @@ fn image_cache_key(image: &ImageData, ink: Option<InkPass>) -> ImageCacheKey {
         mask_image: arc_addr(image.mask_image.as_ref()),
         matte: arc_addr(image.matte.as_ref()),
         icc: arc_addr(image.icc.as_ref()),
+        ink_dest,
         ink: match ink {
             None => 0,
             Some(InkPass::Cmy) => 1,
@@ -2948,9 +2982,14 @@ pub fn clear_image_cache() {
 }
 
 fn decode_image_for_pass(image: &ImageData, ink: Option<InkPass>) -> Option<Pixmap> {
+    let dest = current_ink_dest();
+    let link = match dest.as_deref() {
+        Some(IccProfile::Cmyk(transform)) => Some(transform),
+        _ => None,
+    };
     match ink {
         Some(pass) if image.color_space == ImageColorSpace::Cmyk => {
-            decode_image_cmyk_ink(image, pass)
+            decode_image_cmyk_ink(image, pass, link)
         }
         Some(pass)
             if image.color_space == ImageColorSpace::Indexed
@@ -2970,7 +3009,50 @@ fn decode_image_for_pass(image: &ImageData, ink: Option<InkPass>) -> Option<Pixm
 /// colour operators follow).  Only raw and JPEG streams are handled: an
 /// /SMask, /Matte, ICC profile, palette or other filter is rejected by the
 /// interpreter, so the group falls back whole rather than mixing spaces.
-fn decode_image_cmyk_ink(image: &ImageData, pass: InkPass) -> Option<Pixmap> {
+/// Maps one decoded CMYK sample into the ink group's space.  No image
+/// profile, or the same profile, means the sample is already there; a
+/// different profile is linked through the PCS (ISO 32000-1 11.6.6).  `None`
+/// means the group profile cannot be a destination (no B2A), so the pass is
+/// unusable.
+fn ink_group_sample(
+    image: &ImageData,
+    components: [f32; 4],
+    dest: Option<&crate::cmyk_icc::CmykIccTransform>,
+) -> Option<[f32; 4]> {
+    let Some(dest) = dest else {
+        return Some(components);
+    };
+    let Some(IccProfile::Cmyk(source)) = image.icc.as_deref() else {
+        return Some(components);
+    };
+    if source == dest {
+        return Some(components);
+    }
+    let sample = |value: f32| (value.clamp(0.0, 1.0) * 255.0).round() as u8;
+    let mapped = crate::cmyk_icc::CmykIccTransform::link(
+        source,
+        dest,
+        [
+            sample(components[0]),
+            sample(components[1]),
+            sample(components[2]),
+            sample(components[3]),
+        ],
+        0,
+    )?;
+    Some([
+        f32::from(mapped[0]) / 255.0,
+        f32::from(mapped[1]) / 255.0,
+        f32::from(mapped[2]) / 255.0,
+        f32::from(mapped[3]) / 255.0,
+    ])
+}
+
+fn decode_image_cmyk_ink(
+    image: &ImageData,
+    pass: InkPass,
+    dest: Option<&crate::cmyk_icc::CmykIccTransform>,
+) -> Option<Pixmap> {
     let matte = image.matte.as_deref().filter(|matte| matte.len() >= 4);
     let mask = if matte.is_some() {
         decode_image_mask_pixels(image)
@@ -2999,6 +3081,9 @@ fn decode_image_cmyk_ink(image: &ImageData, pass: InkPass) -> Option<Pixmap> {
                     let alpha = mask_alpha(mask.as_ref(), index % width, index / width, width, height);
                     components = unmatt(components, alpha, matte);
                 }
+                let Some(components) = ink_group_sample(image, components, dest) else {
+                    return None;
+                };
                 push_ink_pixel(&mut rgba, pass, components);
             }
             (width, height)
@@ -3040,6 +3125,9 @@ fn decode_image_cmyk_ink(image: &ImageData, pass: InkPass) -> Option<Pixmap> {
                     let alpha = mask_alpha(mask.as_ref(), index % width, index / width, width, height);
                     components = unmatt(components, alpha, matte);
                 }
+                let Some(components) = ink_group_sample(image, components, dest) else {
+                    return None;
+                };
                 push_ink_pixel(&mut rgba, pass, components);
             }
             (width, height)
@@ -3069,6 +3157,9 @@ fn decode_image_cmyk_ink(image: &ImageData, pass: InkPass) -> Option<Pixmap> {
                     let alpha = mask_alpha(mask.as_ref(), index % width, index / width, width, height);
                     components = unmatt(components, alpha, matte);
                 }
+                let Some(components) = ink_group_sample(image, components, dest) else {
+                    return None;
+                };
                 push_ink_pixel(&mut rgba, pass, components);
             }
             (width, height)
@@ -3173,7 +3264,13 @@ fn decode_image_cached(image: &ImageData, ink: Option<InkPass>) -> Option<Arc<Pi
     if image_decode_cap().is_some() {
         return decode_image_for_pass(image, ink).map(Arc::new);
     }
-    let key = image_cache_key(image, ink);
+    let dest = current_ink_dest();
+    let key = image_cache_key(
+        image,
+        ink,
+        dest.as_ref()
+            .map_or(0, |profile| Arc::as_ptr(profile) as usize),
+    );
     let hit = IMAGE_CACHE.with(|cache| {
         let mut cache = cache.borrow_mut();
         let hit = cache.entries.get(&key).and_then(|entry| {
@@ -3453,8 +3550,13 @@ fn draw_smask_image_exact(
     // With no pass this path still needs the *base* pixels (the mask is
     // stretched separately below, so decode_image's source-resolution
     // compositing must not run first).
+    let dest = current_ink_dest();
+    let link = match dest.as_deref() {
+        Some(IccProfile::Cmyk(transform)) => Some(transform),
+        _ => None,
+    };
     let base = match ink {
-        Some(pass) => decode_image_cmyk_ink(image, pass),
+        Some(pass) => decode_image_cmyk_ink(image, pass, link),
         None => decode_image_base(image),
     };
     let Some(base) = base else {
@@ -7918,9 +8020,9 @@ mod jpx_cmyk_tests {
             icc: None,
             interpolate: false,
         };
-        let cmy = decode_image_cmyk_ink(&image, InkPass::Cmy).expect("cmy pass");
+        let cmy = decode_image_cmyk_ink(&image, InkPass::Cmy, None).expect("cmy pass");
         assert_eq!(&cmy.data()[..4], &[255, 0, 255, 255]);
-        let k = decode_image_cmyk_ink(&image, InkPass::K).expect("k pass");
+        let k = decode_image_cmyk_ink(&image, InkPass::K, None).expect("k pass");
         assert_eq!(&k.data()[..4], &[255, 255, 255, 255]);
     }
 }
