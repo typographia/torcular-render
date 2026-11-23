@@ -4337,6 +4337,47 @@ fn decode_jpx_image_rgba(image: &ImageData, intent: u8, bpc: bool) -> Option<(u3
     let channels = components + usize::from(has_alpha);
     let mut context = hayro_jpeg2000::DecoderContext::default();
     let decoded = jpx.decode(&mut context).ok()?;
+    // A codestream deeper than 8 bits feeding a Gray/CMYK profile keeps its
+    // extra precision: the profile is sampled with f32 fractions instead of
+    // samples that were already quantised to 8 bits. This mirrors the raw
+    // path, where the same rule applies to 16-bit samples.
+    let wide_profile = matches!(
+        (image.icc.as_deref(), components),
+        (Some(IccProfile::Gray(_)), 1) | (Some(IccProfile::Cmyk(_)), 4)
+    );
+    if wide_profile && decoded.components().iter().any(|c| c.bit_depth() > 8) {
+        let samples = decoded.data_u16();
+        if width == 0 || height == 0 || samples.len() < width as usize * height as usize * channels
+        {
+            return None;
+        }
+        let fraction = |value: u16| f32::from(value) / 65535.0;
+        let mut rgba = Vec::with_capacity(width as usize * height as usize * 4);
+        for pixel in samples.chunks_exact(channels) {
+            let color = match image.icc.as_deref() {
+                Some(IccProfile::Gray(profile)) => profile.apply_f32(fraction(pixel[0])),
+                Some(IccProfile::Cmyk(profile)) => profile.apply_f32_with_options(
+                    &[
+                        fraction(pixel[0]),
+                        fraction(pixel[1]),
+                        fraction(pixel[2]),
+                        fraction(pixel[3]),
+                    ],
+                    intent,
+                    bpc,
+                ),
+                _ => unreachable!(),
+            };
+            let alpha = if has_alpha {
+                // The same sample the 8-bit view would have produced.
+                (f32::from(pixel[components]) * 255.0 / 65535.0).round() as u8
+            } else {
+                255
+            };
+            rgba.extend_from_slice(&[color[0], color[1], color[2], alpha]);
+        }
+        return Some((width, height, rgba));
+    }
     let samples = decoded.data_u8();
     if width == 0 || height == 0 || samples.len() < width as usize * height as usize * channels {
         return None;
@@ -5271,6 +5312,172 @@ mod tests {
             assert_eq!(&pixel[..3], &expected, "pixel {index}");
             assert_eq!(pixel[3], 255);
         }
+    }
+
+    /// A 16-bit Gray JPX with its own ICC profile must reach the profile as
+    /// f32 fractions. The codestream, not /BitsPerComponent, decides the
+    /// precision (ISO 32000-1 Table 89 leaves both optional for JPX).
+    #[test]
+    fn jpx_sixteen_bit_gray_samples_use_the_profile_before_quantising() {
+        let bytes = include_bytes!("../tests/fixtures/embedded-icc-16bit-gray.jp2");
+        assert_eq!(
+            crate::jpx_color_space(bytes),
+            Some(crate::ImageColorSpace::Gray)
+        );
+        let icc = crate::embedded_icc(&ImageFilter::Jpx, bytes).expect("embedded gray profile");
+        assert!(matches!(icc.as_ref(), crate::IccProfile::Gray(_)));
+        let image = ImageData {
+            lab: false,
+            width: 8,
+            height: 8,
+            bits_per_component: 16,
+            color_space: crate::ImageColorSpace::Gray,
+            filter: ImageFilter::Jpx,
+            data: Arc::new(bytes.to_vec()),
+            palette: None,
+            cmyk_palette: None,
+            cmyk_palette_icc: None,
+            mask_ranges: None,
+            decode: None,
+            image_mask: false,
+            smask: None,
+            mask_image: None,
+            matte: None,
+            icc: Some(icc),
+            interpolate: false,
+        };
+
+        let Some(crate::IccProfile::Gray(profile)) = image.icc.as_deref() else {
+            unreachable!();
+        };
+        let settings = hayro_jpeg2000::DecodeSettings::default();
+        let jpx = hayro_jpeg2000::Image::new(bytes, &settings).expect("hayro image");
+        assert_eq!(jpx.original_bit_depth(), 16);
+        let mut context = hayro_jpeg2000::DecoderContext::default();
+        let decoded = jpx.decode(&mut context).expect("hayro decode");
+        let wide = decoded.data_u16();
+        let narrow = decoded.data_u8();
+        assert_eq!(wide.len(), 64);
+        assert_eq!(narrow.len(), 64);
+        // The fixture is a 16-bit ramp: values a byte-oriented encoder could
+        // not represent.
+        for (index, &sample) in wide.iter().enumerate() {
+            assert_eq!(sample, (index as u32 * 1039).min(65535) as u16);
+        }
+
+        let (width, height, rgba) =
+            decode_jpx_image_rgba(&image, 0, false).expect("decode jpx gray 16");
+        assert_eq!((width, height), (8, 8));
+        assert_eq!(rgba.len(), 64 * 4);
+        let mut differs_from_eight_bit = false;
+        for (index, (&sample, &quantised)) in wide.iter().zip(&narrow).enumerate() {
+            let expected = profile.apply_f32(f32::from(sample) / 65535.0);
+            let pixel = &rgba[index * 4..index * 4 + 4];
+            assert_eq!(&pixel[..3], &expected, "pixel {index}");
+            assert_eq!(pixel[3], 255);
+            // What the old path produced: quantise to 8 bits, then transform.
+            let old = profile.apply(quantised);
+            if old != expected {
+                differs_from_eight_bit = true;
+            }
+        }
+        assert!(
+            differs_from_eight_bit,
+            "the fixture must expose the 16-bit path"
+        );
+    }
+
+    /// The CMYK variant: four 16-bit components go through the profile grid as
+    /// f32 fractions, so rounding to 8 bits first would change the result.
+    #[test]
+    fn jpx_sixteen_bit_cmyk_samples_use_the_profile_before_quantising() {
+        let bytes = include_bytes!("../tests/fixtures/embedded-icc-16bit-cmyk.jp2");
+        assert_eq!(
+            crate::jpx_color_space(bytes),
+            Some(crate::ImageColorSpace::Cmyk)
+        );
+        let icc = crate::embedded_icc(&ImageFilter::Jpx, bytes).expect("embedded cmyk profile");
+        assert!(matches!(icc.as_ref(), crate::IccProfile::Cmyk(_)));
+        let image = ImageData {
+            lab: false,
+            width: 8,
+            height: 8,
+            bits_per_component: 16,
+            color_space: crate::ImageColorSpace::Cmyk,
+            filter: ImageFilter::Jpx,
+            data: Arc::new(bytes.to_vec()),
+            palette: None,
+            cmyk_palette: None,
+            cmyk_palette_icc: None,
+            mask_ranges: None,
+            decode: None,
+            image_mask: false,
+            smask: None,
+            mask_image: None,
+            matte: None,
+            icc: Some(icc),
+            interpolate: false,
+        };
+
+        let Some(crate::IccProfile::Cmyk(profile)) = image.icc.as_deref() else {
+            unreachable!();
+        };
+        let settings = hayro_jpeg2000::DecodeSettings::default();
+        let jpx = hayro_jpeg2000::Image::new(bytes, &settings).expect("hayro image");
+        assert_eq!(jpx.original_bit_depth(), 16);
+        let mut context = hayro_jpeg2000::DecoderContext::default();
+        let decoded = jpx.decode(&mut context).expect("hayro decode");
+        let wide = decoded.data_u16();
+        let narrow = decoded.data_u8();
+        assert_eq!(wide.len(), 64 * 4);
+        assert_eq!(narrow.len(), 64 * 4);
+        // The fixture stores the 16-bit C/M/Y/K planes; a wrong component
+        // order or an 8-bit round trip would show up here.
+        for (index, pixel) in wide.chunks_exact(4).enumerate() {
+            let (x, y) = (index % 8, index / 8);
+            assert_eq!(
+                pixel,
+                [
+                    (x * 8000) as u16,
+                    (y * 8000) as u16,
+                    ((x + y) * 4000) as u16,
+                    1000
+                ]
+            );
+        }
+
+        let (width, height, rgba) =
+            decode_jpx_image_rgba(&image, 0, false).expect("decode jpx cmyk 16");
+        assert_eq!((width, height), (8, 8));
+        let mut differs_from_eight_bit = false;
+        for (index, (samples, quantised)) in wide
+            .chunks_exact(4)
+            .zip(narrow.chunks_exact(4))
+            .enumerate()
+        {
+            let fractions = [
+                f32::from(samples[0]) / 65535.0,
+                f32::from(samples[1]) / 65535.0,
+                f32::from(samples[2]) / 65535.0,
+                f32::from(samples[3]) / 65535.0,
+            ];
+            let expected = profile.apply_f32_with_options(&fractions, 0, false);
+            let pixel = &rgba[index * 4..index * 4 + 4];
+            assert_eq!(&pixel[..3], &expected, "pixel {index}");
+            assert_eq!(pixel[3], 255);
+            let old = profile.apply_with_options(
+                [quantised[0], quantised[1], quantised[2], quantised[3]],
+                0,
+                false,
+            );
+            if old != expected {
+                differs_from_eight_bit = true;
+            }
+        }
+        assert!(
+            differs_from_eight_bit,
+            "the fixture must expose the 16-bit path"
+        );
     }
 
     /// 16-bit CMYK raw samples must reach the ICC profile as f32 values: the
