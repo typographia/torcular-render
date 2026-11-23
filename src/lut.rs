@@ -73,6 +73,15 @@ impl Samples {
             Self::F32(values) => values[index],
         }
     }
+
+    /// The raw 16-bit entry, or `None` for a float CLUT (mpet), which has no
+    /// fixed-point representation.
+    fn get_u16(&self, index: usize) -> Option<u16> {
+        match self {
+            Self::U16(values) => values.get(index).copied(),
+            Self::F32(_) => None,
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -123,6 +132,48 @@ impl Lut {
             }
         }
         value
+    }
+
+    /// Replays the stage sequence the way lcms evaluates an integer tag in
+    /// its float pipeline (_LUTevalFloat, cmslut.c:1365-1384): every 16-bit
+    /// tone curve quantises its input and output to a code (EvaluateCurves
+    /// -> cmsEvalToneCurve16) and every 16-bit CLUT quantises to a code and
+    /// interpolates with TetrahedralInterp16 / Eval4Inputs
+    /// (EvaluateCLUTfloatIn16, cmslut.c:446-460), while a matrix stage
+    /// stays in float64 (EvaluateMatrix, cmslut.c:312-338).
+    ///
+    /// This is only a black-point-detection path: it reproduces the code-level
+    /// differences of the 16-bit tables that the plain eval smooths out.
+    /// Returns None when a stage has no 16-bit analogue (mpet float curves,
+    /// float CLUT, trilinear Lab output tables), so callers fall back to
+    /// eval.
+    pub(crate) fn eval_u16_fixed(&self, input: &[f32]) -> Option<Vec<f32>> {
+        let mut value = input.to_vec();
+        for stage in &self.stages {
+            match stage {
+                Stage::Curves(curves) => {
+                    for (channel, curve) in curves.iter().enumerate() {
+                        let slot = value.get_mut(channel)?;
+                        *slot = eval_curve_u16(curve, *slot)?;
+                    }
+                }
+                Stage::MpeCurves(_) => return None,
+                Stage::Clut(clut) => {
+                    let codes: Vec<u16> = value.iter().map(|v| quantize_u16(*v)).collect();
+                    let output = clut.eval_u16(&codes)?;
+                    value = output.iter().map(|v| f32::from(*v) / 65535.0).collect();
+                }
+                Stage::Matrix(matrix) => {
+                    let xyz = [
+                        f64::from(value.first().copied().unwrap_or(0.0)),
+                        f64::from(value.get(1).copied().unwrap_or(0.0)),
+                        f64::from(value.get(2).copied().unwrap_or(0.0)),
+                    ];
+                    value = matrix.apply_f64(xyz).iter().map(|v| *v as f32).collect();
+                }
+            }
+        }
+        Some(value)
     }
 
     /// Normalised pipeline output -> PCS Lab (L 0..100, a/b -128..127).
@@ -349,6 +400,165 @@ impl Clut {
         }
         out
     }
+
+    /// 16-bit replay of the CLUT, following lcms TetrahedralInterp16
+    /// (cmsintrp.c:721-857) for three inputs and Eval4Inputs
+    /// (cmsintrp.c:861-1035) for four.  The 4-input case is two 3-D
+    /// tetrahedra on the two leading-channel planes plus LinearInterp.
+    /// Trilinear tables (Lab-PCS output LUTs) and float CLUTs have no
+    /// 16-bit analogue here, so they return None.
+    fn eval_u16(&self, input: &[u16]) -> Option<Vec<u16>> {
+        let channels = self.grid.len();
+        if channels != 3 && channels != 4 {
+            return None;
+        }
+        if self.trilinear || matches!(self.data, Samples::F32(_)) {
+            return None;
+        }
+        let mut strides = vec![0usize; channels];
+        strides[channels - 1] = self.output_channels;
+        for channel in (0..channels - 1).rev() {
+            strides[channel] = strides[channel + 1] * self.grid[channel + 1];
+        }
+        if channels == 3 {
+            return self.eval_tetra3_u16(input, &self.grid, &strides, 0, true);
+        }
+        let domain = (self.grid[0] - 1) as i32;
+        let fixed = to_fixed_domain(i32::from(input[0]) * domain);
+        let low = (fixed >> 16) as usize;
+        let fraction = (fixed & 0xFFFF) as u32;
+        let high = if input[0] == 0xFFFF { low } else { low + 1 };
+        let first = self.eval_tetra3_u16(
+            &input[1..],
+            &self.grid[1..],
+            &strides[1..],
+            low * strides[0],
+            false,
+        )?;
+        let second = self.eval_tetra3_u16(
+            &input[1..],
+            &self.grid[1..],
+            &strides[1..],
+            high * strides[0],
+            false,
+        )?;
+        Some(
+            first
+                .iter()
+                .zip(second.iter())
+                .map(|(a, b)| linear_interp16(fraction, *a, *b))
+                .collect(),
+        )
+    }
+
+    /// TetrahedralInterp16 over the last three input channels (plane
+    /// selects the leading-channel slice).  Differences and the rounding
+    /// term use wrapping i32 exactly like lcms's CMS_NO_SANITIZE code.
+    fn eval_tetra3_u16(
+        &self,
+        input: &[u16],
+        grid: &[usize],
+        strides: &[usize],
+        plane: usize,
+        nested: bool,
+    ) -> Option<Vec<u16>> {
+        let mut cell = [0usize; 3];
+        let mut rest = [0u32; 3];
+        let mut extra = [0usize; 3];
+        for channel in 0..3 {
+            let domain = (grid[channel] - 1) as i32;
+            let code = *input.get(channel)?;
+            let fixed = to_fixed_domain(i32::from(code) * domain);
+            cell[channel] = (fixed >> 16) as usize;
+            rest[channel] = (fixed & 0xFFFF) as u32;
+            extra[channel] = if code == 0xFFFF { 0 } else { strides[channel] };
+        }
+        let base = plane + cell[0] * strides[0] + cell[1] * strides[1] + cell[2] * strides[2];
+        let index_of =
+            |dx: usize, dy: usize, dz: usize| base + dx * extra[0] + dy * extra[1] + dz * extra[2];
+        let mut out = vec![0u16; self.output_channels];
+        for (output, slot) in out.iter_mut().enumerate() {
+            let sample =
+                |dx: usize, dy: usize, dz: usize| self.data.get_u16(index_of(dx, dy, dz) + output);
+            let c0 = i32::from(sample(0, 0, 0)?);
+            // TetrahedralInterp16 (the three-input entry point) nests its
+            // comparisons, while Eval4Inputs inlines the float order; the two
+            // orders disagree only on exact ties but pick different edges
+            // there, so the branch index has to follow the caller.
+            let branch = if nested {
+                if rest[0] >= rest[1] {
+                    if rest[1] >= rest[2] {
+                        0
+                    } else if rest[2] >= rest[0] {
+                        1
+                    } else {
+                        2
+                    }
+                } else if rest[0] >= rest[2] {
+                    3
+                } else if rest[2] >= rest[1] {
+                    4
+                } else {
+                    5
+                }
+            } else if rest[0] >= rest[1] && rest[1] >= rest[2] {
+                0
+            } else if rest[0] >= rest[2] && rest[2] >= rest[1] {
+                2
+            } else if rest[2] >= rest[0] && rest[0] >= rest[1] {
+                1
+            } else if rest[1] >= rest[0] && rest[0] >= rest[2] {
+                3
+            } else if rest[1] >= rest[2] && rest[2] >= rest[0] {
+                5
+            } else if rest[2] >= rest[1] && rest[1] >= rest[0] {
+                4
+            } else {
+                6
+            };
+            let (c1, c2, c3) = match branch {
+                0 => (
+                    i32::from(sample(1, 0, 0)?) - c0,
+                    i32::from(sample(1, 1, 0)?) - i32::from(sample(1, 0, 0)?),
+                    i32::from(sample(1, 1, 1)?) - i32::from(sample(1, 1, 0)?),
+                ),
+                1 => (
+                    i32::from(sample(1, 0, 1)?) - i32::from(sample(0, 0, 1)?),
+                    i32::from(sample(1, 1, 1)?) - i32::from(sample(1, 0, 1)?),
+                    i32::from(sample(0, 0, 1)?) - c0,
+                ),
+                2 => (
+                    i32::from(sample(1, 0, 0)?) - c0,
+                    i32::from(sample(1, 1, 1)?) - i32::from(sample(1, 0, 1)?),
+                    i32::from(sample(1, 0, 1)?) - i32::from(sample(1, 0, 0)?),
+                ),
+                3 => (
+                    i32::from(sample(1, 1, 0)?) - i32::from(sample(0, 1, 0)?),
+                    i32::from(sample(0, 1, 0)?) - c0,
+                    i32::from(sample(1, 1, 1)?) - i32::from(sample(1, 1, 0)?),
+                ),
+                4 => (
+                    i32::from(sample(1, 1, 1)?) - i32::from(sample(0, 1, 1)?),
+                    i32::from(sample(0, 1, 1)?) - i32::from(sample(0, 0, 1)?),
+                    i32::from(sample(0, 0, 1)?) - c0,
+                ),
+                5 => (
+                    i32::from(sample(1, 1, 1)?) - i32::from(sample(0, 1, 1)?),
+                    i32::from(sample(0, 1, 0)?) - c0,
+                    i32::from(sample(0, 1, 1)?) - i32::from(sample(0, 1, 0)?),
+                ),
+                _ => (0, 0, 0),
+            };
+            let accumulated = c1
+                .wrapping_mul(rest[0] as i32)
+                .wrapping_add(c2.wrapping_mul(rest[1] as i32))
+                .wrapping_add(c3.wrapping_mul(rest[2] as i32))
+                .wrapping_add(0x8001);
+            let rounded = accumulated.wrapping_add(accumulated >> 16) >> 16;
+            *slot = c0.wrapping_add(rounded) as u16;
+        }
+        Some(out)
+    }
 }
 
 impl Matrix {
@@ -359,6 +569,80 @@ impl Matrix {
         }
         out
     }
+
+    /// lcms keeps matrix coefficients and its accumulator in float64 even
+    /// when the surrounding pipeline is 16-bit (EvaluateMatrix,
+    /// cmslut.c:312-338); the 16-bit replay uses this version.
+    fn apply_f64(&self, xyz: [f64; 3]) -> [f64; 3] {
+        let mut out = self.off.map(f64::from);
+        for (row, slot) in out.iter_mut().enumerate() {
+            *slot += f64::from(self.m[row][0]) * xyz[0]
+                + f64::from(self.m[row][1]) * xyz[1]
+                + f64::from(self.m[row][2]) * xyz[2];
+        }
+        out
+    }
+}
+
+/// lcms _cmsQuickSaturateWord (lcms2_internal.h): round to the nearest code
+/// with saturation, used whenever the float pipeline crosses a 16-bit stage.
+fn quantize_u16(value: f32) -> u16 {
+    let value = f64::from(value) * 65535.0 + 0.5;
+    if value <= 0.0 {
+        0
+    } else if value >= 65535.0 {
+        0xFFFF
+    } else {
+        value.floor() as u16
+    }
+}
+
+/// lcms _cmsToFixedDomain (cmsintrp.c): turn a 16.16 position into 15.16
+/// with the rounding that makes 0xFFFF land on the last grid cell.
+fn to_fixed_domain(value: i32) -> i32 {
+    value + (value + 0x7fff) / 0xffff
+}
+
+/// lcms LinearInterp (cmsintrp.c:181-187): 16-bit fixed-point lerp.
+fn linear_interp16(fraction: u32, low: u16, high: u16) -> u16 {
+    let difference = (i32::from(high) - i32::from(low)) as u32;
+    let difference = difference.wrapping_mul(fraction).wrapping_add(0x8000);
+    ((difference >> 16) + u32::from(low)) as u16
+}
+
+/// lcms cmsEvalToneCurveFloat for a 16-bit table (cmsgamma.c:1430-1446):
+/// quantise the input, evaluate cmsEvalToneCurve16 / LinLerp1D
+/// (cmsintrp.c:194-220), and return the normalised result.  Curves stored as
+/// gamma or parametric segments are evaluated in float, as lcms does
+/// (nSegments != 0), and an identity curve is a no-op.
+fn eval_curve_u16(curve: &IccCurve, value: f32) -> Option<f32> {
+    match curve {
+        IccCurve::Identity => Some(value),
+        IccCurve::Table(table) => {
+            let code = quantize_u16(value);
+            Some(f32::from(table_eval_u16(table, code)) / 65535.0)
+        }
+        IccCurve::Gamma(_) | IccCurve::Parametric { .. } => Some(curve.eval(value)),
+    }
+}
+
+/// lcms LinLerp1D over a sampled table; entries are recovered from the
+/// normalised values the parser kept (u16 / 65535 is exact in f32).
+fn table_eval_u16(table: &[f32], code: u16) -> u16 {
+    let entries = table.len();
+    if entries < 2 {
+        return code;
+    }
+    let domain = (entries - 1) as i32;
+    if code == 0xFFFF || domain == 0 {
+        return quantize_u16(table[entries - 1]);
+    }
+    let fixed = to_fixed_domain(domain * i32::from(code));
+    let cell = (fixed >> 16) as usize;
+    let fraction = (fixed & 0xFFFF) as u32;
+    let low = quantize_u16(table[cell]);
+    let high = quantize_u16(table[cell + 1]);
+    linear_interp16(fraction, low, high)
 }
 
 fn matrix_is_identity(matrix: &Matrix) -> bool {
@@ -1459,8 +1743,11 @@ fn perceptual_black_roundtrip(
 /// A PCS Lab round trip through a profile, i.e. lcms `CreateRoundtripXForm`
 /// (cmssamp.c:41-62): Lab4 -> B2A(intent) -> A2B(relative) -> Lab4.
 ///
-/// The Lab4 profile at both ends quantises through the v4 16-bit Lab
-/// encoding, where a*=0 is 0x8080 rather than 0x8000 (cmspcs.c:306-316);
+/// An integer tag pair on an XYZ PCS is replayed with the 16-bit stage code
+/// (`eval_u16_fixed`), which is what lcms really evaluates inside the
+/// double-typed round-trip transform.  The Lab-PCS fallback keeps the float
+/// model but quantises both Lab4 ends through the v4 16-bit Lab encoding,
+/// where a*=0 is 0x8080 rather than 0x8000 (cmspcs.c:306-316);
 /// `lab4_encode` reproduces that before the table sees the value.
 fn roundtrip_lab(
     version: u32,
@@ -1473,11 +1760,33 @@ fn roundtrip_lab(
 ) -> Option<[f32; 3]> {
     let out = reverse_lut(b2a, b2a_float, intent)?;
     let input = forward_lut(a2b, a2b_float, 1)?;
-    let lab = lab4_encode(lab);
     // _cmsLinkProfiles forces BPC on v4 profiles in perceptual and saturation
     // (cmscnvrt.c:1129-1134).  In the round trip the source profile is the
     // Lab4 abstract identity (black point zero) and the destination is this
     // profile's fixed v4 perceptual black.
+    let target = if version >= 0x0400_0000 && (intent == 0 || intent == 2) {
+        compensate_black(lab, [0.0; 3], PERCEPTUAL_BLACK)
+    } else {
+        lab
+    };
+    // An integer pipeline on an XYZ PCS is replayed with the per-stage
+    // 16-bit code of lcms's float evaluator: Lab2XYZ itself is a float
+    // formula (EvaluateLab2XYZ, cmslut.c:959-984), but every lut16Type curve
+    // and CLUT still quantises to 16 bits (EvaluateCurves ->
+    // cmsEvalToneCurve16, EvaluateCLUTfloatIn16 -> TetrahedralInterp16).
+    // That code-level rounding is what lifts the detected black point from
+    // the float result toward lcms's.  A Lab PCS keeps the float model: it
+    // needs the LabV4ToV2/V2ToV4 matrices and trilinear CLUT stages.
+    if !out.pcs_lab && !input.pcs_lab && !out.pcs_float && !input.pcs_float {
+        let fixed = || {
+            let device = out.eval_u16_fixed(&out.encode_pcs(target))?;
+            input.decode_pcs(&input.eval_u16_fixed(&device)?)
+        };
+        if let Some(lab) = fixed() {
+            return Some(lab);
+        }
+    }
+    let lab = lab4_encode(lab);
     let lab = if version >= 0x0400_0000 && (intent == 0 || intent == 2) {
         compensate_black(lab, [0.0; 3], PERCEPTUAL_BLACK)
     } else {

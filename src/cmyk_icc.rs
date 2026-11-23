@@ -1091,13 +1091,19 @@ mod tests {
         // as an input-side profile (cmssamp.c:451-457).  Intents 0 and 2 get
         // the fixed v4 perceptual black.
         //
-        // The round trip has two effects that our previous model missed.  The
-        // Lab4 profile quantises a*=0 as 0x8080 (32896/65535) rather than
-        // 0x8000, and _cmsLinkProfiles forces BPC for v4 perceptual profiles
-        // (cmscnvrt.c:1129-1134), so the XYZ reaching B2A0 is scaled from
-        // zero onto 0.00336/0.0034731/0.00287 instead of exactly zero.  That
-        // lands on the far side of the profile's 254/255 discontinuity, which
-        // is what makes the detected point nonzero.
+        // The round trip starts from the Lab4 abstract profile, whose black
+        // point is zero, and _cmsLinkProfiles forces BPC for v4 perceptual
+        // profiles (cmscnvrt.c:1129-1134), so the XYZ reaching B2A0 is scaled
+        // from zero onto 0.00336/0.0034731/0.00287 instead of exactly zero.
+        // That lands on the far side of the profile's 254/255 discontinuity,
+        // which is what makes the detected point nonzero.
+        //
+        // The rest of the agreement comes from the 16-bit tables: even with
+        // the double Lab format, lcms evaluates every lut16Type curve and
+        // CLUT through the fixed-point path (cmsEvalToneCurve16,
+        // TetrahedralInterp16 at cmsintrp.c:721), where the 254/255 breakpoint
+        // yields 65307 rather than the float 65306.2.  roundtrip_lab replays
+        // that through Lut::eval_u16_fixed for an XYZ PCS.
         let Ok(data) = std::fs::read("/usr/share/color/icc/ghostscript/ps_cmyk.icc") else {
             return;
         };
@@ -1105,12 +1111,12 @@ mod tests {
         approx(
             transform.black[1],
             [0.003_325_03, 0.003_448_49, 0.002_844_66],
-            5.0e-5,
+            1.0e-6,
         );
         approx(
             transform.dest_black[1],
             [0.003_325_03, 0.003_448_49, 0.002_844_66],
-            5.0e-5,
+            1.0e-6,
         );
         approx(
             transform.black[0],
@@ -1120,9 +1126,9 @@ mod tests {
         assert_eq!(transform.dest_black[0], transform.black[0]);
         assert_eq!(transform.dest_black[2], transform.black[2]);
         // K=100% through relative intent with BPC: lcms gives Lab
-        // -3.12578417 (the "K -> L -3.1258" reference).  The remaining
-        // 0.03 L* is the 16-bit fixed-point CLUT interpolation lcms uses
-        // inside the round trip (one code at 65307/65535).
+        // -3.12578417 (the "K -> L -3.1258" reference).  The black-point
+        // round trip above now matches lcms to 1e-6 XYZ; this forward
+        // conversion keeps the float path and its 0.05 tolerance.
         approx(
             transform
                 .pcs_with_policy(&[0.0, 0.0, 0.0, 1.0], 1, Bpc::On)
