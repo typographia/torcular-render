@@ -2763,6 +2763,9 @@ struct ImageCacheKey {
     color_space: u8,
     palette: usize,
     cmyk_palette: usize,
+    /// The profile behind an Indexed image's CMYK base: two images with the
+    /// same palette tints but different profiles decode differently.
+    cmyk_palette_icc: usize,
     masks: usize,
     decode: usize,
     smask: usize,
@@ -2942,6 +2945,7 @@ fn image_cache_key(
             .cmyk_palette
             .as_ref()
             .map_or(0, |value| Arc::as_ptr(value) as *const u8 as usize),
+        cmyk_palette_icc: arc_addr(image.cmyk_palette_icc.as_ref()),
         masks: image
             .mask_ranges
             .as_ref()
@@ -3012,7 +3016,7 @@ fn decode_image_for_pass(image: &ImageData, ink: Option<InkPass>, intent: u8) ->
             if image.color_space == ImageColorSpace::Indexed
                 && image.cmyk_palette.is_some() =>
         {
-            decode_indexed_cmyk_ink(image, pass)
+            decode_indexed_cmyk_ink(image, pass, link, intent)
         }
         _ => decode_image(image, intent),
     }
@@ -3037,10 +3041,23 @@ fn ink_group_sample(
     dest: Option<&crate::cmyk_icc::CmykIccTransform>,
     intent: u8,
 ) -> Option<[f32; 4]> {
+    ink_link_sample(image.icc.as_deref(), components, dest, intent)
+}
+
+/// Maps a CMYK tint from a source profile into the group's CMYK space.  No
+/// source profile, no destination, or the same profile means the tint is
+/// already in the group's space; a destination without a B2A table is not a
+/// usable space for this image, so the caller rejects the pass.
+fn ink_link_sample(
+    source: Option<&IccProfile>,
+    components: [f32; 4],
+    dest: Option<&crate::cmyk_icc::CmykIccTransform>,
+    intent: u8,
+) -> Option<[f32; 4]> {
     let Some(dest) = dest else {
         return Some(components);
     };
-    let Some(IccProfile::Cmyk(source)) = image.icc.as_deref() else {
+    let Some(IccProfile::Cmyk(source)) = source else {
         return Some(components);
     };
     if source == dest {
@@ -3197,11 +3214,17 @@ fn decode_image_cmyk_ink(
 
 /// Indexed CMYK: the samples are palette indices; look each one up for its
 /// four tints and paint the ink pass.  Only raw 8-bit indices are handled.
-fn decode_indexed_cmyk_ink(image: &ImageData, pass: InkPass) -> Option<Pixmap> {
+fn decode_indexed_cmyk_ink(
+    image: &ImageData,
+    pass: InkPass,
+    dest: Option<&crate::cmyk_icc::CmykIccTransform>,
+    intent: u8,
+) -> Option<Pixmap> {
     if image.bits_per_component != 8 || !matches!(image.filter, ImageFilter::Raw) {
         return None;
     }
     let palette = image.cmyk_palette.as_deref()?;
+    let palette_icc = image.cmyk_palette_icc.as_deref();
     let width = image.width as usize;
     let height = image.height as usize;
     let expected = width.checked_mul(height)?;
@@ -3211,16 +3234,18 @@ fn decode_indexed_cmyk_ink(image: &ImageData, pass: InkPass) -> Option<Pixmap> {
     let mut rgba = Vec::with_capacity(expected * 4);
     for sample in &image.data[..expected] {
         let tint = *palette.get(usize::from(*sample))?;
-        push_ink_pixel(
-            &mut rgba,
-            pass,
-            [
-                f32::from(tint[0]) / 255.0,
-                f32::from(tint[1]) / 255.0,
-                f32::from(tint[2]) / 255.0,
-                f32::from(tint[3]) / 255.0,
-            ],
-        );
+        let components = [
+            f32::from(tint[0]) / 255.0,
+            f32::from(tint[1]) / 255.0,
+            f32::from(tint[2]) / 255.0,
+            f32::from(tint[3]) / 255.0,
+        ];
+        // An Indexed image whose CMYK base is an /ICCBased profile lives in
+        // that profile's space; a group with a different profile links each
+        // palette tint through the PCS (ISO 32000-1 11.6.6).  A destination
+        // with no B2A table rejects the pass so the group falls back whole.
+        let components = ink_link_sample(palette_icc, components, dest, intent)?;
+        push_ink_pixel(&mut rgba, pass, components);
     }
     let size = IntSize::from_wh(width as u32, height as u32)?;
     let pixmap = Pixmap::from_vec(rgba, size)?;
@@ -4349,6 +4374,26 @@ fn decoded_index(image: &ImageData, sample: u32, maximum: u32, palette_len: usiz
     (index.max(0.0) as usize).min(palette_len.saturating_sub(1))
 }
 
+/// RGB for one `/Indexed` palette entry.  When the base space is an ICC
+/// CMYK profile, converting the stored CMYK tint keeps the entry consistent
+/// with an image whose palette was patched at paint time (and with the ink
+/// passes, which link the same tints).
+fn indexed_rgb(image: &ImageData, index: usize, intent: u8) -> [u8; 3] {
+    if let (Some(palette), Some(IccProfile::Cmyk(profile))) =
+        (image.cmyk_palette.as_deref(), image.cmyk_palette_icc.as_deref())
+    {
+        if let Some(tint) = palette.get(index) {
+            return profile.apply_with_intent(*tint, intent);
+        }
+    }
+    image
+        .palette
+        .as_deref()
+        .and_then(|palette| palette.get(index))
+        .copied()
+        .unwrap_or([0, 0, 0])
+}
+
 fn decode_raw_image_rgba(image: &ImageData, intent: u8) -> Option<(u32, u32, Vec<u8>)> {
     let width = image.width as usize;
     let height = image.height as usize;
@@ -4399,16 +4444,22 @@ fn decode_raw_image_rgba(image: &ImageData, intent: u8) -> Option<(u32, u32, Vec
                     let palette = image.palette.as_deref();
                     let palette_len = palette.map_or(1, Vec::len);
                     let index = decoded_index(image, samples[0], maximum, palette_len);
-                    let entry = palette
-                        .and_then(|palette| palette.get(index))
-                        .copied()
-                        .unwrap_or([0, 0, 0]);
+                    let entry = indexed_rgb(image, index, intent);
                     rgba.extend_from_slice(&[entry[0], entry[1], entry[2], 255]);
                 }
                 ImageColorSpace::Gray => {
-                    let gray = (decoded_fraction(image, 0, samples[0], maximum) * 255.0)
-                        .round()
-                        .clamp(0.0, 255.0) as u8;
+                    let fraction = decoded_fraction(image, 0, samples[0], maximum);
+                    if bits > 8 {
+                        // Keep the extra precision until after the profile
+                        // curve; quantising to 8 bits first is what the
+                        // generic loop used to do before an ICC transform.
+                        if let Some(IccProfile::Gray(profile)) = image.icc.as_deref() {
+                            let rgb = profile.apply_f32(fraction);
+                            rgba.extend_from_slice(&[rgb[0], rgb[1], rgb[2], 255]);
+                            continue;
+                        }
+                    }
+                    let gray = (fraction * 255.0).round().clamp(0.0, 255.0) as u8;
                     rgba.extend_from_slice(&[gray, gray, gray, 255]);
                 }
                 ImageColorSpace::Rgb => {
@@ -4424,17 +4475,33 @@ fn decode_raw_image_rgba(image: &ImageData, intent: u8) -> Option<(u32, u32, Vec
                     rgba.extend_from_slice(&[red, green, blue, 255]);
                 }
                 ImageColorSpace::Cmyk => {
-                    let channel = |component: usize, sample: u32| {
-                        (decoded_fraction(image, component, sample, maximum) * 255.0)
-                            .round()
-                            .clamp(0.0, 255.0) as u8
+                    let components = [
+                        decoded_fraction(image, 0, samples[0], maximum),
+                        decoded_fraction(image, 1, samples[1], maximum),
+                        decoded_fraction(image, 2, samples[2], maximum),
+                        decoded_fraction(image, 3, samples[3], maximum),
+                    ];
+                    // A 16-bit sample carries eight extra bits per channel;
+                    // feeding those to the profile grid (or through its f32
+                    // path) avoids the banding the 8-bit quantisation
+                    // introduces before the ICC transform.
+                    let rgba_values = components.map(|value| {
+                        (value * 255.0).round().clamp(0.0, 255.0) as u8
+                    });
+                    let rgb = match image.icc.as_deref() {
+                        Some(IccProfile::Cmyk(profile)) if bits > 8 => {
+                            profile.apply_f32(&components, intent)
+                        }
+                        Some(IccProfile::Cmyk(profile)) => {
+                            profile.apply_with_intent(rgba_values, intent)
+                        }
+                        _ => crate::cmyk::to_rgb(
+                            rgba_values[0],
+                            rgba_values[1],
+                            rgba_values[2],
+                            rgba_values[3],
+                        ),
                     };
-                    let rgb = crate::cmyk::to_rgb(
-                        channel(0, samples[0]),
-                        channel(1, samples[1]),
-                        channel(2, samples[2]),
-                        channel(3, samples[3]),
-                    );
                     rgba.extend_from_slice(&[rgb[0], rgb[1], rgb[2], 255]);
                 }
             }
@@ -4511,12 +4578,7 @@ fn decode_raw_image_rgba_8(
             }
             ImageColorSpace::Indexed => {
                 for &sample in samples {
-                    let entry = image
-                        .palette
-                        .as_deref()
-                        .and_then(|palette| palette.get(usize::from(sample)))
-                        .copied()
-                        .unwrap_or([0, 0, 0]);
+                    let entry = indexed_rgb(image, usize::from(sample), intent);
                     rgba.extend_from_slice(&[entry[0], entry[1], entry[2], 255]);
                 }
             }
@@ -4549,12 +4611,7 @@ fn decode_raw_image_rgba_8(
         let mut lut = [[0u8; 3]; 256];
         for (sample, slot) in lut.iter_mut().enumerate() {
             let index = decoded_index(image, sample as u32, 255, palette_len);
-            *slot = image
-                .palette
-                .as_deref()
-                .and_then(|palette| palette.get(index))
-                .copied()
-                .unwrap_or([0, 0, 0]);
+            *slot = indexed_rgb(image, index, intent);
         }
         Some(lut)
     } else {
@@ -5083,6 +5140,146 @@ mod tests {
     use std::sync::Arc;
     use torcular_layout::{Point, Rect};
 
+
+    /// 16-bit CMYK raw samples must reach the ICC profile as f32 values: the
+    /// 8-bit path quantises first and drifts off the profile grid.
+    #[test]
+    fn sixteen_bit_cmyk_samples_use_the_profile_before_quantising() {
+        let Ok(data) = std::fs::read("/usr/share/ghostscript/10.06.0/iccprofiles/default_cmyk.icc")
+        else {
+            return;
+        };
+        let profile =
+            crate::cmyk_icc::CmykIccTransform::parse(&data).expect("parse default_cmyk");
+        let samples: [[u16; 4]; 3] = [
+            [12_345, 23_456, 34_567, 45_678],
+            [54_321, 43_210, 32_109, 21_098],
+            [65_535, 1, 32_768, 16_384],
+        ];
+        let mut data16 = Vec::new();
+        for pixel in samples {
+            for value in pixel {
+                data16.extend_from_slice(&value.to_be_bytes());
+            }
+        }
+        let image16 = ImageData {
+            lab: false,
+            width: samples.len() as u32,
+            height: 1,
+            bits_per_component: 16,
+            color_space: ImageColorSpace::Cmyk,
+            filter: ImageFilter::Raw,
+            data: Arc::new(data16),
+            palette: None,
+            cmyk_palette: None,
+            cmyk_palette_icc: None,
+            mask_ranges: None,
+            decode: None,
+            image_mask: false,
+            smask: None,
+            mask_image: None,
+            matte: None,
+            icc: Some(Arc::new(crate::IccProfile::Cmyk(profile.clone()))),
+            interpolate: false,
+        };
+        let (_, _, rgba16) = decode_image_rgba(&image16, 0).expect("16-bit decode");
+
+        // Same fractions quantised to 8 bits, the old decode path.
+        let mut data8 = Vec::new();
+        for pixel in samples {
+            for value in pixel {
+                let quantised = (f32::from(value) / 65_535.0 * 255.0).round() as u8;
+                data8.push(quantised);
+            }
+        }
+        let image8 = ImageData {
+            bits_per_component: 8,
+            data: Arc::new(data8),
+            ..image16.clone()
+        };
+        let (_, _, rgba8) = decode_image_rgba(&image8, 0).expect("8-bit decode");
+
+        let mut f32_total = 0u32;
+        let mut eight_total = 0u32;
+        for (index, pixel) in samples.iter().enumerate() {
+            let input = pixel.map(|value| f32::from(value) / 65_535.0);
+            let want = profile.apply_f32(&input, 0);
+            let got16 = &rgba16[index * 4..index * 4 + 3];
+            let got8 = &rgba8[index * 4..index * 4 + 3];
+            f32_total += (0..3)
+                .map(|channel| u32::from(got16[channel].abs_diff(want[channel])))
+                .sum::<u32>();
+            eight_total += (0..3)
+                .map(|channel| u32::from(got8[channel].abs_diff(want[channel])))
+                .sum::<u32>();
+        }
+        assert_eq!(f32_total, 0, "16-bit samples go through the f32 PCS path");
+        assert!(
+            eight_total > f32_total,
+            "8-bit quantisation should drift ({eight_total} vs {f32_total})"
+        );
+    }
+
+    /// A CMYK group whose profile differs from an Indexed image's palette
+    /// profile links every palette tint through the PCS.
+    #[test]
+    fn an_indexed_cmyk_palette_links_into_a_different_group_profile() {
+        let Ok(source_data) =
+            std::fs::read("/usr/share/ghostscript/10.06.0/iccprofiles/ps_cmyk.icc")
+        else {
+            return;
+        };
+        let Ok(dest_data) =
+            std::fs::read("/usr/share/ghostscript/10.06.0/iccprofiles/default_cmyk.icc")
+        else {
+            return;
+        };
+        let source =
+            crate::cmyk_icc::CmykIccTransform::parse(&source_data).expect("parse ps_cmyk");
+        let dest =
+            crate::cmyk_icc::CmykIccTransform::parse(&dest_data).expect("parse default_cmyk");
+        if !dest.has_reverse() {
+            return;
+        }
+        let tints: Vec<[u8; 4]> = vec![[0, 0, 0, 0], [200, 40, 90, 10], [12, 240, 180, 60]];
+        let image = ImageData {
+            lab: false,
+            width: tints.len() as u32,
+            height: 1,
+            bits_per_component: 8,
+            color_space: ImageColorSpace::Indexed,
+            filter: ImageFilter::Raw,
+            data: Arc::new(vec![0, 1, 2]),
+            palette: None,
+            cmyk_palette: Some(Arc::new(tints.clone())),
+            cmyk_palette_icc: Some(Arc::new(crate::IccProfile::Cmyk(source.clone()))),
+            mask_ranges: None,
+            decode: None,
+            image_mask: false,
+            smask: None,
+            mask_image: None,
+            matte: None,
+            icc: None,
+            interpolate: false,
+        };
+        let dest_profile = Arc::new(crate::IccProfile::Cmyk(dest.clone()));
+        let scope = enter_ink_group(Some(&dest_profile));
+        let pixmap = decode_image_cached(&image, Some(InkPass::Cmy), 0).expect("ink decode");
+        drop(scope);
+        for (index, tint) in tints.iter().enumerate() {
+            let linked = crate::cmyk_icc::CmykIccTransform::link(&source, &dest, *tint, 0)
+                .expect("link through the PCS");
+            let want = [
+                ((1.0 - f32::from(linked[0]) / 255.0) * 255.0).round() as u8,
+                ((1.0 - f32::from(linked[1]) / 255.0) * 255.0).round() as u8,
+                ((1.0 - f32::from(linked[2]) / 255.0) * 255.0).round() as u8,
+                255,
+            ];
+            let got = &pixmap.data()[index * 4..index * 4 + 4];
+            assert_eq!(got, want, "palette tint {index}");
+        }
+    }
+
     #[test]
     fn a_cmyk_image_uses_its_icc_profile() {
         let Ok(data) = std::fs::read("/usr/share/ghostscript/10.06.0/iccprofiles/default_cmyk.icc")
@@ -5100,6 +5297,7 @@ mod tests {
             data: Arc::new(vec![0, 0, 0, 255]),
             palette: None,
             cmyk_palette: None,
+            cmyk_palette_icc: None,
             mask_ranges: None,
             decode: None,
             image_mask: false,
@@ -5210,6 +5408,7 @@ mod tests {
             data: Arc::new(b"not a jpeg".to_vec()),
             palette: None,
             cmyk_palette: None,
+            cmyk_palette_icc: None,
             mask_ranges: None,
             decode: None,
             image_mask: false,
@@ -5457,6 +5656,7 @@ mod tests {
             data: Arc::new(vec![255, 0, 0, 0, 255, 0]),
             palette: None,
             cmyk_palette: None,
+            cmyk_palette_icc: None,
             mask_ranges: None,
             decode: None,
             image_mask: false,
@@ -5508,6 +5708,7 @@ mod tests {
             data: Arc::new(vec![255, 0, 0, 0, 255, 0]),
             palette: None,
             cmyk_palette: None,
+            cmyk_palette_icc: None,
             mask_ranges: None,
             decode: None,
             image_mask: false,
@@ -5539,6 +5740,7 @@ mod tests {
             data: Arc::new(vec![255, 0, 0, 0, 255, 0]),
             palette: None,
             cmyk_palette: None,
+            cmyk_palette_icc: None,
             mask_ranges: None,
             decode: None,
             image_mask: false,
@@ -5595,6 +5797,7 @@ mod tests {
             data: Arc::new(vec![0b1000_0000]),
             palette: None,
             cmyk_palette: None,
+            cmyk_palette_icc: None,
             mask_ranges: None,
             decode: None,
             image_mask: true,
@@ -5632,6 +5835,7 @@ mod tests {
             data: Arc::new(vec![0]),
             palette: None,
             cmyk_palette: None,
+            cmyk_palette_icc: None,
             mask_ranges: None,
             decode: None,
             image_mask: true,
@@ -5696,6 +5900,7 @@ mod tests {
             data: Arc::new(vec![38, 160, 62, 3, 128, 209, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 248, 0, 128, 8]),
             palette: None,
             cmyk_palette: None,
+            cmyk_palette_icc: None,
             mask_ranges: None,
             decode: Some(Arc::new(vec![1.0, 0.0])),
             image_mask: false,
@@ -5736,6 +5941,7 @@ mod tests {
             data: Arc::new(vec![38, 174, 221, 132, 8, 42, 77, 82]),
             palette: None,
             cmyk_palette: None,
+            cmyk_palette_icc: None,
             mask_ranges: None,
             decode: None,
             image_mask: true,
@@ -5769,6 +5975,7 @@ mod tests {
             data: Arc::new(vec![38, 174, 221, 132, 8, 42, 77, 82, 76, 116, 8, 37, 73, 192, 4, 0, 64]),
             palette: None,
             cmyk_palette: None,
+            cmyk_palette_icc: None,
             mask_ranges: None,
             decode: None,
             image_mask: true,
@@ -5829,6 +6036,7 @@ mod tests {
             data: Arc::new(vec![0b1000_0000]),
             palette: None,
             cmyk_palette: None,
+            cmyk_palette_icc: None,
             mask_ranges: None,
             decode: None,
             image_mask: true,
@@ -5879,6 +6087,7 @@ mod tests {
             data: Arc::new(vec![0b1000_0000]),
             palette: None,
             cmyk_palette: None,
+            cmyk_palette_icc: None,
             mask_ranges: None,
             decode: Some(Arc::new(vec![1.0, 0.0])),
             image_mask: false,
@@ -5903,6 +6112,7 @@ mod tests {
             data: Arc::new(vec![0, 1]),
             palette: Some(Arc::new(vec![[255, 0, 0], [0, 255, 0]])),
             cmyk_palette: None,
+            cmyk_palette_icc: None,
             mask_ranges: Some(Arc::new(vec![0, 0])),
             decode: None,
             image_mask: false,
@@ -5927,6 +6137,7 @@ mod tests {
             data: Arc::new(vec![255]),
             palette: None,
             cmyk_palette: None,
+            cmyk_palette_icc: None,
             mask_ranges: None,
             decode: None,
             image_mask: false,
@@ -5946,6 +6157,7 @@ mod tests {
             data: Arc::new(vec![0]),
             palette: None,
             cmyk_palette: None,
+            cmyk_palette_icc: None,
             mask_ranges: Some(Arc::new(vec![0, 0])),
             decode: None,
             image_mask: false,
@@ -5969,6 +6181,7 @@ mod tests {
             data: Arc::new(vec![0, 1]),
             palette: Some(Arc::new(vec![[0, 0, 0], [0, 255, 0]])),
             cmyk_palette: None,
+            cmyk_palette_icc: None,
             mask_ranges: Some(Arc::new(vec![0, 0, 0, 0, 0, 0])),
             decode: None,
             image_mask: false,
@@ -6188,6 +6401,7 @@ mod tests {
                 data: Arc::new(data),
                 palette: None,
                 cmyk_palette: None,
+                cmyk_palette_icc: None,
                 mask_ranges: None,
                 decode: None,
                 image_mask: false,
@@ -6224,6 +6438,7 @@ mod tests {
             data: Arc::new(data),
             palette: None,
             cmyk_palette: None,
+            cmyk_palette_icc: None,
             mask_ranges: None,
             decode: None,
             image_mask: false,
@@ -6273,6 +6488,7 @@ mod tests {
             data: Arc::new(vec![value]),
             palette: None,
             cmyk_palette: None,
+            cmyk_palette_icc: None,
             mask_ranges: None,
             decode: None,
             image_mask: false,
@@ -6292,6 +6508,7 @@ mod tests {
             data: Arc::new(vec![255, 0, 0]),
             palette: None,
             cmyk_palette: None,
+            cmyk_palette_icc: None,
             mask_ranges: None,
             decode: None,
             image_mask: false,
@@ -6923,6 +7140,7 @@ mod tests {
             data: vec![255, 0, 0, 0, 255, 0, 0, 0, 255, 255, 255, 255].into(),
             palette: None,
             cmyk_palette: None,
+            cmyk_palette_icc: None,
             mask_ranges: None,
             decode: None,
             image_mask: false,
@@ -7100,6 +7318,7 @@ mod tests {
                     data: std::sync::Arc::new(vec![255]),
                     palette: None,
                     cmyk_palette: None,
+                    cmyk_palette_icc: None,
                     mask_ranges: None,
                     decode: None,
                     image_mask: false,
@@ -7122,6 +7341,7 @@ mod tests {
                 data: std::sync::Arc::new(rgb.to_vec()),
                 palette: None,
                 cmyk_palette: None,
+                cmyk_palette_icc: None,
                 mask_ranges: None,
                 decode: None,
                 image_mask: false,
@@ -7716,6 +7936,7 @@ mod tests {
             data: Arc::new(vec![value]),
             palette: None,
             cmyk_palette: None,
+            cmyk_palette_icc: None,
             mask_ranges: None,
             decode: None,
             image_mask: false,
@@ -7735,6 +7956,7 @@ mod tests {
             data: Arc::new(vec![colour, colour, colour]),
             palette: None,
             cmyk_palette: None,
+            cmyk_palette_icc: None,
             mask_ranges: None,
             decode: None,
             image_mask: false,
@@ -7774,6 +7996,7 @@ mod tests {
             color_space: crate::ImageColorSpace::Gray,
             palette: None,
             cmyk_palette: None,
+            cmyk_palette_icc: None,
             mask_ranges: None,
             decode: None,
             smask: None,
@@ -7816,6 +8039,7 @@ mod tests {
             color_space: crate::ImageColorSpace::Gray,
             palette: None,
             cmyk_palette: None,
+            cmyk_palette_icc: None,
             mask_ranges: None,
             decode: None,
             smask: None,
@@ -7858,6 +8082,7 @@ mod tests {
             data: Arc::new(vec![0, 255]),
             palette: None,
             cmyk_palette: None,
+            cmyk_palette_icc: None,
             mask_ranges: None,
             decode: None,
             image_mask: false,
@@ -7877,6 +8102,7 @@ mod tests {
             data: Arc::new(vec![255, 0, 0, 0, 0, 255]),
             palette: None,
             cmyk_palette: None,
+            cmyk_palette_icc: None,
             mask_ranges: None,
             decode: None,
             image_mask: false,
@@ -7906,6 +8132,7 @@ mod tests {
             data: Arc::new(vec![0, 200]),
             palette: None,
             cmyk_palette: None,
+            cmyk_palette_icc: None,
             mask_ranges: None,
             decode: None,
             image_mask: false,
@@ -7925,6 +8152,7 @@ mod tests {
             data: Arc::new(vec![0, 0, 0, 0, 0, 0]),
             palette: None,
             cmyk_palette: None,
+            cmyk_palette_icc: None,
             mask_ranges: None,
             decode: None,
             image_mask: false,
@@ -7959,6 +8187,7 @@ mod tests {
             data: Arc::new(vec![0; 100 * 100 * 3]),
             palette: None,
             cmyk_palette: None,
+            cmyk_palette_icc: None,
             mask_ranges: None,
             decode: None,
             image_mask: false,
@@ -8051,6 +8280,7 @@ mod jpx_cmyk_tests {
             ),
             palette: None,
             cmyk_palette: None,
+            cmyk_palette_icc: None,
             mask_ranges: None,
             decode: None,
             image_mask: false,

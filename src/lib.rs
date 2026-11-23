@@ -163,6 +163,39 @@ pub fn embedded_icc(filter: &ImageFilter, data: &[u8]) -> Option<Arc<IccProfile>
     }
 }
 
+/// The colour space a JPX codestream declares for itself, used when an
+/// image dictionary has no `/ColorSpace` and the codestream carries no ICC
+/// profile (ISO 32000-1 Table 89 makes `/ColorSpace` optional for JPX).  The
+/// `colr` box is part of the JP2 container; a raw codestream has none and
+/// hayro reports `Unknown`, so the component count decides there.
+pub fn jpx_color_space(data: &[u8]) -> Option<ImageColorSpace> {
+    let settings = hayro_jpeg2000::DecodeSettings::default();
+    let jpx = hayro_jpeg2000::Image::new(data, &settings).ok()?;
+    Some(match jpx.color_space() {
+        hayro_jpeg2000::ColorSpace::Gray => ImageColorSpace::Gray,
+        hayro_jpeg2000::ColorSpace::RGB => ImageColorSpace::Rgb,
+        hayro_jpeg2000::ColorSpace::CMYK => ImageColorSpace::Cmyk,
+        hayro_jpeg2000::ColorSpace::Icc {
+            profile,
+            num_channels,
+        } => match profile.get(16..20) {
+            Some(b"GRAY") => ImageColorSpace::Gray,
+            Some(b"RGB ") => ImageColorSpace::Rgb,
+            Some(b"CMYK") => ImageColorSpace::Cmyk,
+            _ => match num_channels {
+                1 => ImageColorSpace::Gray,
+                4 => ImageColorSpace::Cmyk,
+                _ => ImageColorSpace::Rgb,
+            },
+        },
+        hayro_jpeg2000::ColorSpace::Unknown { num_channels } => match num_channels {
+            1 => ImageColorSpace::Gray,
+            4 => ImageColorSpace::Cmyk,
+            _ => ImageColorSpace::Rgb,
+        },
+    })
+}
+
 /// An image XObject ready for the renderer.
 #[derive(Clone, Debug, PartialEq)]
 pub struct ImageData {
@@ -176,8 +209,12 @@ pub struct ImageData {
     pub data: Arc<Vec<u8>>,
     /// RGB palette for an `/Indexed` image, one entry per sample value.
     pub palette: Option<Arc<Vec<[u8; 3]>>>,
-/// CMYK tints for an /Indexed image whose base space is DeviceCMYK.
+    /// CMYK tints for an /Indexed image whose base space is DeviceCMYK.
     pub cmyk_palette: Option<Arc<Vec<[u8; 4]>>>,
+    /// The `/ICCBased` profile behind an `/Indexed` image's CMYK base space.
+    /// A CMYK group whose own profile differs links each palette tint through
+    /// the PCS instead of assuming the device CMYK space.
+    pub cmyk_palette_icc: Option<Arc<IccProfile>>,
     /// `/Mask` colour-key ranges, alternating minimum and maximum.
     pub mask_ranges: Option<Arc<Vec<i64>>>,
     /// `/Decode` array mapping raw samples to component values.  Defaults
@@ -830,6 +867,17 @@ mod tests {
     }
 
     #[test]
+    fn a_jpx_colr_without_icc_names_its_device_space() {
+        // A JP2 `colr` box may carry an enumerated space instead of a
+        // profile; without a `/ColorSpace` in the image dictionary this is
+        // the only colour definition the file has.
+        let gray = include_bytes!("../tests/fixtures/jpx-gray.jp2");
+        assert_eq!(jpx_color_space(gray), Some(ImageColorSpace::Gray));
+        let rgb = include_bytes!("../tests/fixtures/jpx-rgb.jp2");
+        assert_eq!(jpx_color_space(rgb), Some(ImageColorSpace::Rgb));
+    }
+
+    #[test]
     fn a_jpeg_app2_profile_is_extracted() {
         let data = include_bytes!("../tests/fixtures/embedded-icc-gray.jpg");
         let profile = embedded_icc(&ImageFilter::Dct, data).expect("embedded profile");
@@ -848,6 +896,7 @@ mod tests {
             data: Arc::new(vec![0u8; 1_000_000]),
             palette: None,
             cmyk_palette: None,
+            cmyk_palette_icc: None,
             mask_ranges: None,
             decode: None,
             image_mask: false,
