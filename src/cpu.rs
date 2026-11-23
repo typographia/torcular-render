@@ -5217,6 +5217,62 @@ mod tests {
     use torcular_layout::{Point, Rect};
 
 
+    /// A JPX image with no /ColorSpace takes its space from the codestream's
+    /// embedded colr profile and its pixels from that same profile.
+    #[test]
+    fn jpx_cmyk_colr_profile_decodes_through_the_profile() {
+        let bytes = include_bytes!("../tests/fixtures/embedded-icc-cmyk.jp2");
+        // No image dictionary colour space: the codestream is the only source.
+        assert_eq!(
+            crate::jpx_color_space(bytes),
+            Some(crate::ImageColorSpace::Cmyk)
+        );
+        let icc = crate::embedded_icc(&ImageFilter::Jpx, bytes).expect("embedded cmyk profile");
+        let image = ImageData {
+            lab: false,
+            width: 8,
+            height: 8,
+            bits_per_component: 8,
+            color_space: crate::ImageColorSpace::Cmyk,
+            filter: ImageFilter::Jpx,
+            data: Arc::new(bytes.to_vec()),
+            palette: None,
+            cmyk_palette: None,
+            cmyk_palette_icc: None,
+            mask_ranges: None,
+            decode: None,
+            image_mask: false,
+            smask: None,
+            mask_image: None,
+            matte: None,
+            icc: Some(icc),
+            interpolate: false,
+        };
+        let (width, height, rgba) =
+            decode_jpx_image_rgba(&image, 0, false).expect("decode jpx cmyk");
+        assert_eq!((width, height), (8, 8));
+        let Some(crate::IccProfile::Cmyk(profile)) = image.icc.as_deref() else {
+            panic!("expected a CMYK profile on the image");
+        };
+
+        let settings = hayro_jpeg2000::DecodeSettings::default();
+        let jpx = hayro_jpeg2000::Image::new(bytes, &settings).expect("hayro image");
+        let mut context = hayro_jpeg2000::DecoderContext::default();
+        let decoded = jpx.decode(&mut context).expect("hayro decode");
+        let samples = decoded.data_u8();
+        assert_eq!(samples.len(), 8 * 8 * 4);
+        for (index, sample) in samples.chunks_exact(4).enumerate() {
+            let expected = profile.apply_with_options(
+                [sample[0], sample[1], sample[2], sample[3]],
+                0,
+                false,
+            );
+            let pixel = &rgba[index * 4..index * 4 + 4];
+            assert_eq!(&pixel[..3], &expected, "pixel {index}");
+            assert_eq!(pixel[3], 255);
+        }
+    }
+
     /// 16-bit CMYK raw samples must reach the ICC profile as f32 values: the
     /// 8-bit path quantises first and drifts off the profile grid.
     #[test]

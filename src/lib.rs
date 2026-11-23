@@ -886,6 +886,16 @@ mod tests {
     }
 
     #[test]
+    fn a_cmyk_jpx_colr_profile_is_extracted() {
+        // A JP2 colr box may carry a full ICC profile (method 2) for a
+        // four-component codestream; embedded_icc must classify it from the
+        // profile header rather than the codestream's sample count.
+        let data = include_bytes!("../tests/fixtures/embedded-icc-cmyk.jp2");
+        let profile = embedded_icc(&ImageFilter::Jpx, data).expect("embedded profile");
+        assert!(matches!(profile.as_ref(), IccProfile::Cmyk(_)));
+    }
+
+    #[test]
     fn a_jpx_colr_without_icc_names_its_device_space() {
         // A JP2 `colr` box may carry an enumerated space instead of a
         // profile; without a `/ColorSpace` in the image dictionary this is
