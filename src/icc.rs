@@ -13,7 +13,7 @@ pub mod rgb_lut;
 pub use rgb_lut::RgbLutTransform;
 
 use crate::icc::lut::compensate_black_xyz;
-use crate::Bpc;
+use crate::{Bpc, SRGB_TARGET_VERSION};
 
 /// D50-adapted linear sRGB matrix (Bradford adaptation), as used by lcms.
 #[allow(clippy::excessive_precision)]
@@ -60,9 +60,6 @@ pub struct IccTransform {
     curves: [ToneCurve; 3],
     /// Columns are the profile's rXYZ, gXYZ and bXYZ colorants.
     matrix: [[f32; 3]; 3],
-    /// Encoded ICC version (header bytes 8..12).  lcms forces BPC for a v4
-    /// profile under the perceptual/saturation intent (cmscnvrt.c:1119-1135).
-    version: u32,
     /// D50 XYZ black point for intents 0/1/2, as `BlackPointAsDarkerColorant`
     /// returns it for a matrix shaper (cmssamp.c:64-147).  Zero for the sRGB
     /// and D50 profiles; a shaper whose TRC lifts its black has a non-zero
@@ -149,20 +146,16 @@ impl IccTransform {
         }
         let [r, g, b] = colorants.map(Option::unwrap);
         let matrix = [[r[0], g[0], b[0]], [r[1], g[1], b[1]], [r[2], g[2], b[2]]];
-        Some(Self::with_matrix(
-            curves.map(Option::unwrap),
-            matrix,
-            read_u32(data, 8).unwrap_or(0),
-        ))
+        Some(Self::with_matrix(curves.map(Option::unwrap), matrix))
     }
 
-    /// Builds a shaper and derives its black point.  The version only selects
-    /// the [Bpc::Default] policy; the shaper itself has no per-intent tables.
-    fn with_matrix(curves: [ToneCurve; 3], matrix: [[f32; 3]; 3], version: u32) -> Self {
+    /// Builds a shaper and derives its black point.  The shaper itself has no
+    /// per-intent tables, and BPC keys on the conversion target (pdfium's v4
+    /// sRGB), so the source profile's version does not enter the transform.
+    fn with_matrix(curves: [ToneCurve; 3], matrix: [[f32; 3]; 3]) -> Self {
         let mut transform = Self {
             curves,
             matrix,
-            version,
             black: [0.0; 3],
         };
         transform.black = transform.detect_black_point();
@@ -209,10 +202,12 @@ impl IccTransform {
                 + self.matrix[row][1] * linear[1]
                 + self.matrix[row][2] * linear[2];
         }
-        if bpc.enabled(self.version, intent) {
+        if bpc.enabled(SRGB_TARGET_VERSION, intent) {
             // The destination is sRGB on the D50 PCS, whose black point is
             // zero (cmsDetectDestinationBlackPoint on a matrix shaper falls
-            // back to its darker colorant, cmssamp.c:437-439).
+            // back to its darker colorant, cmssamp.c:437-439).  lcms keys the
+            // force on that destination's version, so the source's own
+            // version does not matter here.
             compensate_black_xyz(xyz, self.black, [0.0; 3])
         } else {
             xyz
@@ -310,7 +305,7 @@ impl IccTransform {
     /// zero) this delegates to the table path, which stays byte-identical to
     /// [apply](Self::apply).
     pub fn apply_rgba_with_policy(&self, rgba: &mut [u8], intent: u8, bpc: Bpc) {
-        if !bpc.enabled(self.version, intent) || self.black == [0.0; 3] {
+        if !bpc.enabled(SRGB_TARGET_VERSION, intent) || self.black == [0.0; 3] {
             self.apply_rgba(rgba);
             return;
         }
@@ -808,8 +803,6 @@ fn eval_parametric(kind: u8, params: &[f32], x: f32) -> f32 {
 #[derive(Clone, Debug, PartialEq)]
 pub struct GrayTransform {
     curve: IccCurve,
-    /// Encoded ICC version (header bytes 8..12), for the [Bpc] policy.
-    version: u32,
     /// D50 XYZ black point: the kTRC at zero scaled by the D50 white, clipped
     /// the way lcms clips a detected point (cmssamp.c:64-147).  Zero for an
     /// ordinary gamma or zero-anchored table curve.
@@ -836,7 +829,6 @@ impl GrayTransform {
             let curve = IccCurve::parse_at(data, offset)?;
             let mut transform = Self {
                 curve,
-                version: read_u32(data, 8).unwrap_or(0),
                 black: [0.0; 3],
             };
             transform.black = transform.detect_black_point();
@@ -937,7 +929,7 @@ impl GrayTransform {
 
     fn xyz_f32_with_policy(&self, gray: f32, intent: u8, bpc: Bpc) -> [f32; 3] {
         let xyz = self.xyz_f32(gray);
-        if bpc.enabled(self.version, intent) {
+        if bpc.enabled(SRGB_TARGET_VERSION, intent) {
             compensate_black_xyz(xyz, self.black, [0.0; 3])
         } else {
             xyz
@@ -1024,7 +1016,6 @@ mod tests {
                 [colorants[0][1], colorants[1][1], colorants[2][1]],
                 [colorants[0][2], colorants[1][2], colorants[2][2]],
             ],
-            0x0210_0000,
         );
         // lcms/ImageCms output for the same profile and input.
         assert_eq!(transform.apply([122, 32, 32]), [133, 47, 42]);
@@ -1045,7 +1036,6 @@ mod tests {
                 [0.222, 0.717, 0.061],
                 [0.014, 0.097, 0.714],
             ],
-            0x0210_0000,
         );
         let samples = [0u8, 1, 8, 16, 32, 64, 96, 128, 160, 192, 224, 255];
         let mut rgba = Vec::with_capacity(samples.len().pow(3) * 4);
@@ -1325,25 +1315,32 @@ mod tests {
     }
 
     #[test]
-    fn v2_shaper_default_policy_leaves_the_black_alone() {
-        // The crate keys the default on the *source* profile's version, as
-        // rgb_lut.rs and cmyk_icc.rs do.  lcms keys the forced flag on the
-        // destination profile's version instead (ComputeConversion(i) reads
-        // BPC[i], i.e. the output profile, cmscnvrt.c:610-618), so a v2
-        // source with a v4 sRGB destination is compensated under intent 0
-        // even without the flag.  Real v2 shapers have a zero black point, so
-        // the difference is only observable on a profile that lifts its black
-        // like this one.
+    fn v2_shaper_default_policy_uses_the_srgb_target() {
+        // lcms keys the forced flag on the destination profile's version, not
+        // the source's (ComputeConversion(i) reads BPC[i], cmscnvrt.c:610-618).
+        // pdfium's destination is always v4 sRGB, so a v2 source is
+        // compensated under intent 0/2 even without the flag; relative
+        // colorimetric is not forced.  Real v2 shapers have a zero black
+        // point, so the difference is only observable on a profile that lifts
+        // its black like this one.
         let profile = shaper_profile(0x0210_0000, &lifted_trc());
         let transform = IccTransform::parse(&profile).expect("parse v2 shaper");
         let rgb = [32, 32, 32];
+        for intent in [0u8, 2] {
+            assert_eq!(
+                transform.apply_with_policy(rgb, intent, Bpc::Default),
+                transform.apply_with_policy(rgb, intent, Bpc::On),
+                "intent {intent} default is the forced BPC"
+            );
+            assert_ne!(
+                transform.apply_with_policy(rgb, intent, Bpc::Default),
+                transform.apply_with_policy(rgb, intent, Bpc::Off),
+                "intent {intent} compensation changes the output"
+            );
+        }
         assert_eq!(
-            transform.apply_with_policy(rgb, 0, Bpc::Default),
-            transform.apply_with_policy(rgb, 0, Bpc::Off),
-        );
-        assert_ne!(
-            transform.apply_with_policy(rgb, 0, Bpc::Default),
-            transform.apply_with_policy(rgb, 0, Bpc::On),
+            transform.apply_with_policy(rgb, 1, Bpc::Default),
+            transform.apply_with_policy(rgb, 1, Bpc::Off),
         );
     }
 

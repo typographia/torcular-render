@@ -12,7 +12,7 @@ use crate::icc::lut::{
     relative_to_absolute, reverse_lut, DeviceKind, Lut,
 };
 use crate::icc::{lab_d50_to_srgb_f32, srgb_bytes};
-use crate::Bpc;
+use crate::{Bpc, SRGB_TARGET_VERSION};
 
 /// The RGB LUT transform lives in its own module; re-exported here so the
 /// existing cmyk_icc::RgbLutTransform path keeps working.
@@ -242,7 +242,9 @@ impl CmykIccTransform {
         let lab = lut.decode_pcs(&lut.eval(&cmyk[..4]))?;
         Some(if is_absolute(intent) {
             absolute_to_relative(lab, self.white)
-        } else if bpc.enabled(self.version, intent) {
+        } else if bpc.enabled(SRGB_TARGET_VERSION, intent) {
+            // This half of the pipeline ends at pdfium's v4 sRGB target, so
+            // the default policy keys on that version, not on this profile's.
             compensate_black(lab, self.black_for(intent), [0.0; 3])
         } else {
             lab
@@ -305,6 +307,19 @@ impl CmykIccTransform {
 
     /// PCS Lab -> device CMYK under a Bpc policy.
     pub fn from_pcs_with_policy(&self, lab: [f32; 3], intent: u8, bpc: Bpc) -> Option<[u8; 4]> {
+        Some(self.from_pcs_f32_with_policy(lab, intent, bpc)?.map(quantize))
+    }
+
+    /// Float-output counterpart of [from_pcs_with_policy]: the B2A table's
+    /// output stays off the 8-bit grid, so a >8-bit image can link through
+    /// the PCS in f32.  This profile is the conversion target, so
+    /// [Bpc::Default] keys on its own version (cmscnvrt.c:610-618).
+    pub fn from_pcs_f32_with_policy(
+        &self,
+        lab: [f32; 3],
+        intent: u8,
+        bpc: Bpc,
+    ) -> Option<[f32; 4]> {
         let lut = self.reverse_lut(intent)?;
         let lab = if is_absolute(intent) {
             relative_to_absolute(lab, self.white)
@@ -318,12 +333,7 @@ impl CmykIccTransform {
         if output.len() < 4 {
             return None;
         }
-        Some([
-            quantize(output[0]),
-            quantize(output[1]),
-            quantize(output[2]),
-            quantize(output[3]),
-        ])
+        Some([output[0], output[1], output[2], output[3]])
     }
 
     /// Links source device CMYK through the PCS into a destination device
@@ -349,10 +359,10 @@ impl CmykIccTransform {
         Self::link_with_policy(source, dest, cmyk, intent, Bpc::from_flag(bpc))
     }
 
-    /// [link](Self::link) under a Bpc policy.  Under [Bpc::Default] lcms
-    /// resolves the flag per profile in the chain (cmscnvrt.c:1119-1135), so
-    /// the link compensates when either endpoint is a v4 profile under a
-    /// perceptual/saturation intent.
+    /// [link](Self::link) under a Bpc policy.  lcms resolves the default flag
+    /// from the conversion's output profile (cmscnvrt.c:610-618), so the
+    /// destination's version decides, not the source's: a v4 destination
+    /// compensates even when the source is v2.
     pub fn link_with_policy(
         source: &Self,
         dest: &Self,
@@ -360,20 +370,33 @@ impl CmykIccTransform {
         intent: u8,
         bpc: Bpc,
     ) -> Option<[u8; 4]> {
-        let lab = source.to_pcs_with_policy(cmyk, intent, Bpc::Off)?;
-        let enabled = match bpc {
-            Bpc::Default => {
-                bpc.enabled(source.version, intent) || bpc.enabled(dest.version, intent)
-            }
-            Bpc::On => Bpc::On.enabled(source.version, intent),
-            Bpc::Off => false,
-        };
-        let lab = if enabled {
+        let input = [
+            f32::from(cmyk[0]) / 255.0,
+            f32::from(cmyk[1]) / 255.0,
+            f32::from(cmyk[2]) / 255.0,
+            f32::from(cmyk[3]) / 255.0,
+        ];
+        Some(Self::link_f32_with_policy(source, dest, &input, intent, bpc)?.map(quantize))
+    }
+
+    /// Float-input/output counterpart of [link_with_policy]: source A2B to
+    /// PCS, the optional black-point layer, then the destination B2A, all in
+    /// f32.  A >8-bit CMYK image uses this so the PCS link does not quantise
+    /// the tints before the destination table runs.
+    pub fn link_f32_with_policy(
+        source: &Self,
+        dest: &Self,
+        cmyk: &[f32],
+        intent: u8,
+        bpc: Bpc,
+    ) -> Option<[f32; 4]> {
+        let lab = source.to_pcs_f32_with_policy(cmyk, intent, Bpc::Off)?;
+        let lab = if bpc.enabled(dest.version, intent) {
             compensate_black(lab, source.black_for(intent), dest.dest_black_for(intent))
         } else {
             lab
         };
-        dest.from_pcs_with_policy(lab, intent, Bpc::Off)
+        dest.from_pcs_f32_with_policy(lab, intent, Bpc::Off)
     }
 
     /// Whether the profile has any usable B2A table (PCS -> device), i.e.
@@ -581,13 +604,16 @@ mod tests {
             return;
         };
         let transform = CmykIccTransform::parse(&data).expect("parse default_cmyk");
+        // lcms 2.19 cmsCreateTransform(profile, TYPE_CMYK_8, sRGB, TYPE_RGB_8,
+        // INTENT_PERCEPTUAL, 0).  The v4 sRGB target forces BPC here even
+        // though the source is v2 (cmscnvrt.c:610-618, 1119-1135).
         let cases = [
             ([0, 0, 0, 0], [255, 255, 255]),
-            ([255, 0, 0, 0], [0, 176, 240]),
-            ([0, 255, 0, 0], [237, 39, 144]),
-            ([0, 0, 255, 0], [255, 242, 21]),
-            ([0, 0, 0, 255], [55, 53, 53]),
-            ([128, 64, 32, 16], [127, 160, 187]),
+            ([255, 0, 0, 0], [0, 175, 239]),
+            ([0, 255, 0, 0], [236, 20, 141]),
+            ([0, 0, 255, 0], [255, 242, 0]),
+            ([0, 0, 0, 255], [44, 41, 42]),
+            ([128, 64, 32, 16], [124, 158, 185]),
         ];
         for (cmyk, expected) in cases {
             let got = transform.apply(cmyk);
@@ -1017,11 +1043,14 @@ mod tests {
             transform.pcs_with_policy(&mid_grey, 1, Bpc::On).unwrap(),
             transform.pcs_with_policy(&mid_grey, 1, Bpc::Off).unwrap()
         );
-        // Public entry points keep bpc = false.
+        // The explicit Off entry point still suppresses compensation; the
+        // default policy no longer does, because this half converts into the
+        // v4 sRGB target and lcms forces BPC for the perceptual intent.
         assert_eq!(
-            transform.apply([0, 0, 0, 0]),
-            transform.apply_with_options([0, 0, 0, 0], 0, false)
+            transform.apply_with_options([0, 0, 0, 0], 0, false),
+            transform.apply_with_policy([0, 0, 0, 0], 0, Bpc::Off)
         );
+        assert_ne!(transform.apply([0, 0, 0, 0]), transform.apply_with_options([0, 0, 0, 0], 0, false));
     }
 
     #[test]
@@ -1311,12 +1340,23 @@ mod tests {
     }
 
     #[test]
-    fn v2_default_policy_does_not_compensate() {
+    fn v2_source_still_forces_the_default_toward_srgb() {
+        // The device -> PCS half ends at pdfium's v4 sRGB target, so the
+        // default policy is forced for intent 0/2 even for a v2 source
+        // (cmscnvrt.c:610-618).  Relative colorimetric stays unforced.
         let Ok(data) = std::fs::read("/usr/share/color/icc/ghostscript/default_cmyk.icc") else {
             return;
         };
         let transform = CmykIccTransform::parse(&data).expect("parse default_cmyk");
+        assert!(transform.version < 0x0400_0000, "default_cmyk must be v2");
         let cmyk = [128, 64, 32, 16];
+        for intent in [0u8, 2] {
+            assert_eq!(
+                transform.apply_with_policy(cmyk, intent, Bpc::Default),
+                transform.apply_with_policy(cmyk, intent, Bpc::On),
+                "intent {intent} default is the forced BPC"
+            );
+        }
         assert_eq!(
             transform.apply_with_policy(cmyk, 1, Bpc::Default),
             transform.apply_with_policy(cmyk, 1, Bpc::Off)
@@ -1324,7 +1364,11 @@ mod tests {
     }
 
     #[test]
-    fn link_default_policy_uses_either_endpoint() {
+    fn link_default_policy_uses_the_destination_version() {
+        // ps_cmyk.icc is v4 and default_cmyk.icc is v2.  lcms resolves the
+        // forced flag from the conversion's output profile
+        // (cmscnvrt.c:610-618), so only the link *into* the v4 profile
+        // compensates by default.
         let (Ok(ps), Ok(def)) = (
             std::fs::read("/usr/share/color/icc/ghostscript/ps_cmyk.icc"),
             std::fs::read("/usr/share/color/icc/ghostscript/default_cmyk.icc"),
@@ -1333,18 +1377,24 @@ mod tests {
         };
         let ps = CmykIccTransform::parse(&ps).expect("parse ps_cmyk");
         let def = CmykIccTransform::parse(&def).expect("parse default_cmyk");
+        assert!(ps.version >= 0x0400_0000, "ps_cmyk must be v4");
+        assert!(def.version < 0x0400_0000, "default_cmyk must be v2");
         let cmyk = [51, 102, 153, 204];
-        for (source, dest) in [(&ps, &def), (&def, &ps)] {
-            let default =
-                CmykIccTransform::link_with_policy(source, dest, cmyk, 0, Bpc::Default).unwrap();
-            assert_eq!(
-                default,
-                CmykIccTransform::link_with_policy(source, dest, cmyk, 0, Bpc::On).unwrap()
-            );
-            assert_ne!(
-                default,
-                CmykIccTransform::link_with_policy(source, dest, cmyk, 0, Bpc::Off).unwrap()
-            );
-        }
+        let into_v4 =
+            CmykIccTransform::link_with_policy(&def, &ps, cmyk, 0, Bpc::Default).unwrap();
+        assert_eq!(
+            into_v4,
+            CmykIccTransform::link_with_policy(&def, &ps, cmyk, 0, Bpc::On).unwrap()
+        );
+        assert_ne!(
+            into_v4,
+            CmykIccTransform::link_with_policy(&def, &ps, cmyk, 0, Bpc::Off).unwrap()
+        );
+        let into_v2 =
+            CmykIccTransform::link_with_policy(&ps, &def, cmyk, 0, Bpc::Default).unwrap();
+        assert_eq!(
+            into_v2,
+            CmykIccTransform::link_with_policy(&ps, &def, cmyk, 0, Bpc::Off).unwrap()
+        );
     }
 }

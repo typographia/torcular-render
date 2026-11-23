@@ -10,7 +10,7 @@ use crate::icc::lut::{
     reverse_lut, DeviceKind, Lut,
 };
 use crate::icc::{lab_d50_to_srgb_f32, srgb_bytes};
-use crate::Bpc;
+use crate::{Bpc, SRGB_TARGET_VERSION};
 
 /// A parsed RGB LUT profile: A2B (device -> PCS) and B2A (PCS -> device)
 /// tables per intent, plus the float mpet tables of ICC v4.
@@ -268,7 +268,9 @@ impl RgbLutTransform {
         let lab = lut.decode_pcs(&output)?;
         Some(if intent == 3 {
             absolute_to_relative(lab, self.white)
-        } else if bpc.enabled(self.version, intent) {
+        } else if bpc.enabled(SRGB_TARGET_VERSION, intent) {
+            // This half of the pipeline ends at pdfium's v4 sRGB target, so
+            // the default policy keys on that version, not on the profile's.
             compensate_black(lab, self.black_for(intent), [0.0; 3])
         } else {
             lab

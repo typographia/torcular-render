@@ -20,16 +20,22 @@ pub use cpu::{
     RenderError, Viewport,
 };
 
+/// The ICC version lcms sees for pdfium's conversion target.  pdfium always
+/// converts into a v4 sRGB profile (`cmsCreate_sRGBProfile`), so the default
+/// BPC policy keys on this rather than on the source profile: a v2 source
+/// still gets compensation on the way to sRGB (cmscnvrt.c:610-618).
+pub const SRGB_TARGET_VERSION: u32 = 0x0400_0000;
+
 /// Black point compensation policy for an ICC conversion.
 ///
-/// lcms' default build forces BPC on for a v4 profile under the perceptual or
-/// saturation intent (`_cmsLinkProfiles`, cmscnvrt.c:1119-1135); an explicit
-/// ExtGState flag still wins either way.  `Default` models the lcms behaviour
-/// and the other two model an explicit `/UseBlackPointCompensation` or
-/// `/UseBlackPtComp ON|OFF`.
+/// lcms' default build forces BPC on for a v4 *target* profile under the
+/// perceptual or saturation intent (`_cmsLinkProfiles`, cmscnvrt.c:1119-1135);
+/// an explicit ExtGState flag still wins either way.  `Default` models the
+/// lcms behaviour and the other two model an explicit
+/// `/UseBlackPointCompensation` or `/UseBlackPtComp ON|OFF`.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub enum Bpc {
-    /// Use the profile's version and the rendering intent to decide.
+    /// Use the target profile's version and the rendering intent to decide.
     #[default]
     Default,
     /// Force black point compensation (a non-absolute intent still applies
@@ -50,15 +56,19 @@ impl Bpc {
         }
     }
 
-    /// Whether a conversion from a profile of `version` under `intent` uses
-    /// black point compensation.  Absolute (intent 3) always resolves false,
-    /// matching `_cmsLinkProfiles` clearing the flag there.
-    pub fn enabled(self, version: u32, intent: u8) -> bool {
+    /// Whether a conversion under `intent` into a profile of
+    /// `target_version` uses black point compensation.  lcms resolves the
+    /// forced flag from the *output* profile of each conversion
+    /// (ComputeConversion reads BPC[i], cmscnvrt.c:610-618), so callers pass
+    /// the destination's version, never the source's.  Absolute (intent 3)
+    /// always resolves false, matching `_cmsLinkProfiles` clearing the flag
+    /// there.
+    pub fn enabled(self, target_version: u32, intent: u8) -> bool {
         if intent == 3 {
             return false;
         }
         match self {
-            Self::Default => version >= 0x0400_0000 && (intent == 0 || intent == 2),
+            Self::Default => target_version >= SRGB_TARGET_VERSION && (intent == 0 || intent == 2),
             Self::On => true,
             Self::Off => false,
         }

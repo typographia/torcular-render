@@ -3067,6 +3067,42 @@ fn ink_group_sample(
     ink_link_sample(image.icc.as_deref(), components, dest, intent, bpc)
 }
 
+/// [ink_group_sample] for a codestream deeper than 8 bits; see
+/// [ink_link_sample_f32].
+fn ink_group_sample_f32(
+    image: &ImageData,
+    components: [f32; 4],
+    dest: Option<&crate::cmyk_icc::CmykIccTransform>,
+    intent: u8,
+    bpc: Bpc,
+) -> Option<[f32; 4]> {
+    ink_link_sample_f32(image.icc.as_deref(), components, dest, intent, bpc)
+}
+
+/// Float counterpart of [ink_link_sample] for a >8-bit CMYK codestream: the
+/// whole PCS link stays in f32, so the destination B2A table sees the
+/// source's extra bits instead of a tint already rounded to 8 bits.
+fn ink_link_sample_f32(
+    source: Option<&IccProfile>,
+    components: [f32; 4],
+    dest: Option<&crate::cmyk_icc::CmykIccTransform>,
+    intent: u8,
+    bpc: Bpc,
+) -> Option<[f32; 4]> {
+    let Some(dest) = dest else {
+        return Some(components);
+    };
+    let Some(IccProfile::Cmyk(source)) = source else {
+        return Some(components);
+    };
+    if source == dest {
+        return Some(components);
+    }
+    crate::cmyk_icc::CmykIccTransform::link_f32_with_policy(
+        source, dest, &components, intent, bpc,
+    )
+}
+
 /// Maps a CMYK tint from a source profile into the group's CMYK space.  No
 /// source profile, no destination, or the same profile means the tint is
 /// already in the group's space; a destination without a B2A table is not a
@@ -3227,7 +3263,8 @@ fn decode_image_cmyk_ink(
                             mask_alpha(mask.as_ref(), index % width, index / width, width, height);
                         components = unmatt(components, alpha, matte);
                     }
-                    let Some(components) = ink_group_sample(image, components, dest, intent, bpc)
+                    let Some(components) =
+                        ink_group_sample_f32(image, components, dest, intent, bpc)
                     else {
                         return None;
                     };
@@ -4015,16 +4052,18 @@ fn decode_image_rgba(image: &ImageData, intent: u8, bpc: Bpc) -> Option<(u32, u3
             }
         }
     }
-    if let Some(IccProfile::CalRgb(transform)) = image.icc.as_deref() {
-        for pixel in rgba.as_chunks_mut::<4>().0 {
-            let rgb = transform.apply([
-                f32::from(pixel[0]) / 255.0,
-                f32::from(pixel[1]) / 255.0,
-                f32::from(pixel[2]) / 255.0,
-            ]);
-            pixel[0] = (rgb[0] * 255.0).round().clamp(0.0, 255.0) as u8;
-            pixel[1] = (rgb[1] * 255.0).round().clamp(0.0, 255.0) as u8;
-            pixel[2] = (rgb[2] * 255.0).round().clamp(0.0, 255.0) as u8;
+    if !jpx_wide {
+        if let Some(IccProfile::CalRgb(transform)) = image.icc.as_deref() {
+            for pixel in rgba.as_chunks_mut::<4>().0 {
+                let rgb = transform.apply([
+                    f32::from(pixel[0]) / 255.0,
+                    f32::from(pixel[1]) / 255.0,
+                    f32::from(pixel[2]) / 255.0,
+                ]);
+                pixel[0] = (rgb[0] * 255.0).round().clamp(0.0, 255.0) as u8;
+                pixel[1] = (rgb[1] * 255.0).round().clamp(0.0, 255.0) as u8;
+                pixel[2] = (rgb[2] * 255.0).round().clamp(0.0, 255.0) as u8;
+            }
         }
     }
     if let Some(IccProfile::Rgb(profile)) = image.icc.as_deref() {
@@ -4377,8 +4416,8 @@ pub fn jpx_original_bit_depth(data: &[u8]) -> Option<u8> {
 /// Whether a codestream deeper than 8 bits is converted to sRGB inside
 /// [decode_jpx_image_rgba], before the byte-oriented hooks in
 /// [decode_image_rgba] would quantise it.  Only the spaces whose conversion
-/// has no 8-bit-only table qualify; an Indexed palette, a `/CalRGB` shaper and
-/// a device CMYK without a profile keep the u8 path.
+/// can take f32 samples qualify; an Indexed palette and a device CMYK without
+/// a profile keep the u8 path.
 fn jpx_wide_colour(image: &ImageData, deep: bool) -> bool {
     deep && matches!(
         (image.color_space, image.icc.as_deref()),
@@ -4386,6 +4425,7 @@ fn jpx_wide_colour(image: &ImageData, deep: bool) -> bool {
             | (ImageColorSpace::Gray, Some(IccProfile::Gray(_)))
             | (ImageColorSpace::Rgb, None)
             | (ImageColorSpace::Rgb, Some(IccProfile::Rgb(_)))
+            | (ImageColorSpace::Rgb, Some(IccProfile::CalRgb(_)))
             | (ImageColorSpace::Cmyk, Some(IccProfile::Cmyk(_)))
     )
 }
@@ -4409,9 +4449,9 @@ fn decode_jpx_image_rgba(image: &ImageData, intent: u8, bpc: Bpc) -> Option<(u32
     let decoded = jpx.decode(&mut context).ok()?;
     // A codestream deeper than 8 bits keeps its extra precision: the colour
     // conversion runs on f32 fractions instead of samples that were already
-    // quantised to 8 bits.  This covers a Gray/CMYK/RGB profile, device RGB
-    // and a Lab image (the byte hooks in decode_image_rgba skip these cases
-    // when [jpx_is_wide] is true).
+    // quantised to 8 bits.  This covers a Gray/CMYK/RGB profile, device RGB,
+    // a CalRGB shaper and a Lab image (the byte hooks in decode_image_rgba
+    // skip these cases when [jpx_is_wide] is true).
     if jpx_wide_colour(
         image,
         decoded.components().iter().any(|c| c.bit_depth() > 8),
@@ -4464,6 +4504,13 @@ fn decode_jpx_image_rgba(image: &ImageData, intent: u8, bpc: Bpc) -> Option<(u32
                             bpc,
                         ),
                     },
+                    // A parametric CalRGB shaper already works on f32; keep
+                    // the codestream's extra bits instead of rounding first
+                    // (the byte-level hook below skips this path).
+                    (ImageColorSpace::Rgb, Some(IccProfile::CalRgb(profile))) => {
+                        let rgb = profile.apply([component(0), component(1), component(2)]);
+                        [byte(rgb[0]), byte(rgb[1]), byte(rgb[2])]
+                    }
                     (ImageColorSpace::Cmyk, Some(IccProfile::Cmyk(profile))) => profile
                         .apply_f32_with_policy(
                             &[
@@ -5826,6 +5873,52 @@ mod tests {
         assert!(differs, "the fixture must expose the f32 CLUT input path");
     }
 
+    /// A 16-bit CalRGB image keeps the codestream samples until the
+    /// parametric shaper; the 8-bit round trip moves some output bytes.
+    #[test]
+    fn jpx_sixteen_bit_calrgb_keeps_the_samples_before_the_shaper() {
+        let bytes = include_bytes!("../tests/fixtures/jpx-calrgb16.jp2");
+        assert_eq!(
+            crate::jpx_color_space(bytes),
+            Some(crate::ImageColorSpace::Rgb)
+        );
+        let transform = crate::icc::ParametricRgb::cal_rgb(
+            [0.9505, 1.0, 1.089],
+            [1.0, 1.0, 1.0],
+            None,
+        )
+        .expect("cal rgb");
+        let image = jpx_test_image(
+            bytes,
+            32,
+            32,
+            crate::ImageColorSpace::Rgb,
+            false,
+            Some(Arc::new(crate::IccProfile::CalRgb(transform.clone()))),
+        );
+        let (wide, narrow) = jpx_samples(bytes);
+        let (_, _, rgba) = decode_image_rgba(&image, 0, OFF).expect("decode calrgb16");
+        let mut differs = false;
+        for (index, pixel) in wide.chunks_exact(3).enumerate() {
+            let want = transform.apply([
+                f32::from(pixel[0]) / 65535.0,
+                f32::from(pixel[1]) / 65535.0,
+                f32::from(pixel[2]) / 65535.0,
+            ]);
+            let want = want.map(byte_of);
+            assert_eq!(&rgba[index * 4..index * 4 + 3], &want, "pixel {index}");
+            let old = transform.apply([
+                f32::from(narrow[index * 3]) / 255.0,
+                f32::from(narrow[index * 3 + 1]) / 255.0,
+                f32::from(narrow[index * 3 + 2]) / 255.0,
+            ]);
+            if old.map(byte_of) != want {
+                differs = true;
+            }
+        }
+        assert!(differs, "the fixture must expose the 16-bit CalRGB path");
+    }
+
     /// Lab samples at 16 bits read L/a*/b* from the codestream fractions;
     /// an 8-bit round trip changes the sRGB byte for some pixels.
     #[test]
@@ -5932,6 +6025,75 @@ mod tests {
         }
     }
 
+    /// Without a /Matte, a 16-bit CMYK codestream with its own profile still
+    /// links into a different ink group in f32: the u8 link rounds the tints
+    /// before the destination B2A table and changes some ink bytes.
+    #[test]
+    fn jpx_sixteen_bit_cmyk_ink_links_through_the_pcs_in_f32() {
+        let bytes = include_bytes!("../tests/fixtures/jpx-cmyk16.jp2");
+        let (Ok(source_data), Ok(dest_data)) = (
+            std::fs::read("/usr/share/ghostscript/10.06.0/iccprofiles/ps_cmyk.icc"),
+            std::fs::read("/usr/share/ghostscript/10.06.0/iccprofiles/default_cmyk.icc"),
+        ) else {
+            return;
+        };
+        let source =
+            crate::cmyk_icc::CmykIccTransform::parse(&source_data).expect("parse ps_cmyk");
+        let dest =
+            crate::cmyk_icc::CmykIccTransform::parse(&dest_data).expect("parse default_cmyk");
+        if !dest.has_reverse() {
+            return;
+        }
+        let image = jpx_test_image(
+            bytes,
+            32,
+            32,
+            crate::ImageColorSpace::Cmyk,
+            false,
+            Some(Arc::new(crate::IccProfile::Cmyk(source.clone()))),
+        );
+        let group = Arc::new(crate::IccProfile::Cmyk(dest.clone()));
+        let scope = enter_ink_group(Some(&group));
+        let cmy =
+            decode_image_for_pass(&image, Some(InkPass::Cmy), 0, OFF).expect("group cmy pass");
+        drop(scope);
+
+        let (wide, narrow) = jpx_samples(bytes);
+        let mut differs = false;
+        for (index, pixel) in wide.chunks_exact(4).enumerate() {
+            let fractions = [
+                f32::from(pixel[0]) / 65535.0,
+                f32::from(pixel[1]) / 65535.0,
+                f32::from(pixel[2]) / 65535.0,
+                f32::from(pixel[3]) / 65535.0,
+            ];
+            let linked =
+                crate::cmyk_icc::CmykIccTransform::link_f32_with_policy(
+                    &source, &dest, &fractions, 0, OFF,
+                )
+                .expect("f32 link");
+            let want = [0usize, 1, 2].map(|channel| ((1.0 - linked[channel]) * 255.0).round() as u8);
+            assert_eq!(&cmy.data()[index * 4..index * 4 + 3], &want, "pixel {index}");
+            let quantised = [
+                narrow[index * 4],
+                narrow[index * 4 + 1],
+                narrow[index * 4 + 2],
+                narrow[index * 4 + 3],
+            ];
+            let old = crate::cmyk_icc::CmykIccTransform::link_with_policy(
+                &source, &dest, quantised, 0, OFF,
+            )
+            .expect("u8 link");
+            let old = [0usize, 1, 2].map(|channel| {
+                ((1.0 - f32::from(old[channel]) / 255.0) * 255.0).round() as u8
+            });
+            if old != want {
+                differs = true;
+            }
+        }
+        assert!(differs, "the f32 PCS link must keep some 16-bit tints");
+    }
+
     /// 16-bit CMYK raw samples must reach the ICC profile as f32 values: the
     /// 8-bit path quantises first and drifts off the profile grid.
     #[test]
@@ -5994,7 +6156,9 @@ mod tests {
         let mut eight_total = 0u32;
         for (index, pixel) in samples.iter().enumerate() {
             let input = pixel.map(|value| f32::from(value) / 65_535.0);
-            let want = profile.apply_f32(&input, 0);
+            // The decode was asked for the explicit Off policy; the default
+            // would force BPC toward the v4 sRGB target for intent 0.
+            let want = profile.apply_f32_with_policy(&input, 0, OFF);
             let got16 = &rgba16[index * 4..index * 4 + 3];
             let got8 = &rgba8[index * 4..index * 4 + 3];
             f32_total += (0..3)
@@ -6178,7 +6342,13 @@ mod tests {
         let cmyk = crate::IccProfile::Cmyk(profile.clone());
         let (_, _, converted) =
             decode_image_rgba(&image(Some(Arc::new(cmyk))), 0, OFF).expect("icc decode");
-        assert_eq!(&converted[..3], &profile.apply([0, 0, 0, 255]));
+        // The decode was asked for the explicit Off policy; apply() would
+        // instead resolve the default against the v4 sRGB target and force
+        // compensation for the perceptual intent.
+        assert_eq!(
+            &converted[..3],
+            &profile.apply_with_options([0, 0, 0, 255], 0, false)
+        );
         assert_ne!(&converted[..3], &device[..3]);
     }
 
