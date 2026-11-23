@@ -1123,12 +1123,32 @@ pub(crate) fn relative_to_absolute(lab: [f32; 3], white: [f32; 3]) -> [f32; 3] {
 
 /// lcms ComputeBlackPointCompensation (cmscnvrt.c:169-199): a diagonal
 /// matrix plus offset in XYZ such that bpin maps to bpout and D50 stays put.
+/// This is the PCS-connection layer lcms inserts between the input and output
+/// pipelines, i.e. it runs on the XYZ both profiles share.
 pub(crate) fn compensate_black(lab: [f32; 3], black_in: [f32; 3], black_out: [f32; 3]) -> [f32; 3] {
-    // lcms skips the layer when both points are equal (cmscnvrt.c:395-398).
+    // lcms skips the layer when both points are equal (cmscnvrt.c:395-398),
+    // and skipping it also keeps the Lab round trip out of the result.
     if black_in == black_out {
         return lab;
     }
-    let mut xyz = lab_d50_to_xyz(lab);
+    xyz_d50_to_lab(compensate_black_xyz(
+        lab_d50_to_xyz(lab),
+        black_in,
+        black_out,
+    ))
+}
+
+/// [compensate_black] on the D50 XYZ the matrix/TRC shaper already produces.
+pub(crate) fn compensate_black_xyz(
+    xyz: [f32; 3],
+    black_in: [f32; 3],
+    black_out: [f32; 3],
+) -> [f32; 3] {
+    // lcms skips the layer when both points are equal (cmscnvrt.c:395-398).
+    if black_in == black_out {
+        return xyz;
+    }
+    let mut xyz = xyz;
     for (channel, value) in xyz.iter_mut().enumerate() {
         let span = black_in[channel] - D50_WHITE[channel];
         if span == 0.0 {
@@ -1138,7 +1158,7 @@ pub(crate) fn compensate_black(lab: [f32; 3], black_in: [f32; 3], black_out: [f3
         let offset = -D50_WHITE[channel] * (black_out[channel] - black_in[channel]) / span;
         *value = scale * *value + offset;
     }
-    xyz_d50_to_lab(xyz)
+    xyz
 }
 
 /// Reads wtpt with the lcms display-profile fix: a missing tag is D50, and a

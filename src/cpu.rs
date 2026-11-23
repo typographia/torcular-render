@@ -3206,28 +3206,59 @@ fn decode_image_cmyk_ink(
             let height = jpx.height() as usize;
             let mut context = hayro_jpeg2000::DecoderContext::default();
             let decoded = jpx.decode(&mut context).ok()?;
-            let samples = decoded.data_u8();
-            if width == 0 || height == 0 || samples.len() < width * height * 4 {
-                return None;
-            }
-            for (index, pixel) in samples.chunks_exact(4).enumerate() {
-                let mut components = [
-                    f32::from(pixel[0]) / 255.0,
-                    f32::from(pixel[1]) / 255.0,
-                    f32::from(pixel[2]) / 255.0,
-                    f32::from(pixel[3]) / 255.0,
-                ];
-                if let Some(matte) = matte {
-                    let alpha = mask_alpha(mask.as_ref(), index % width, index / width, width, height);
-                    components = unmatt(components, alpha, matte);
-                }
-                let Some(components) = ink_group_sample(image, components, dest, intent, bpc)
-                else {
+            // A >8-bit codestream feeds the ink group as f32 fractions.  With
+            // no link the tints keep the codestream's precision all the way to
+            // the ink byte, instead of the extra bits an 8-bit view rounds off.
+            let wide = decoded.components().iter().any(|c| c.bit_depth() > 8);
+            if wide {
+                let samples = decoded.data_u16();
+                if width == 0 || height == 0 || samples.len() < width * height * 4 {
                     return None;
-                };
-                push_ink_pixel(&mut rgba, pass, components);
+                }
+                for (index, pixel) in samples.chunks_exact(4).enumerate() {
+                    let mut components = [
+                        f32::from(pixel[0]) / 65535.0,
+                        f32::from(pixel[1]) / 65535.0,
+                        f32::from(pixel[2]) / 65535.0,
+                        f32::from(pixel[3]) / 65535.0,
+                    ];
+                    if let Some(matte) = matte {
+                        let alpha =
+                            mask_alpha(mask.as_ref(), index % width, index / width, width, height);
+                        components = unmatt(components, alpha, matte);
+                    }
+                    let Some(components) = ink_group_sample(image, components, dest, intent, bpc)
+                    else {
+                        return None;
+                    };
+                    push_ink_pixel(&mut rgba, pass, components);
+                }
+                (width, height)
+            } else {
+                let samples = decoded.data_u8();
+                if width == 0 || height == 0 || samples.len() < width * height * 4 {
+                    return None;
+                }
+                for (index, pixel) in samples.chunks_exact(4).enumerate() {
+                    let mut components = [
+                        f32::from(pixel[0]) / 255.0,
+                        f32::from(pixel[1]) / 255.0,
+                        f32::from(pixel[2]) / 255.0,
+                        f32::from(pixel[3]) / 255.0,
+                    ];
+                    if let Some(matte) = matte {
+                        let alpha =
+                            mask_alpha(mask.as_ref(), index % width, index / width, width, height);
+                        components = unmatt(components, alpha, matte);
+                    }
+                    let Some(components) = ink_group_sample(image, components, dest, intent, bpc)
+                    else {
+                        return None;
+                    };
+                    push_ink_pixel(&mut rgba, pass, components);
+                }
+                (width, height)
             }
-            (width, height)
         }
         _ => return None,
     };
@@ -3887,15 +3918,21 @@ fn decode_image(image: &ImageData, intent: u8, bpc: Bpc) -> Option<Pixmap> {
 
 fn decode_image_rgba(image: &ImageData, intent: u8, bpc: Bpc) -> Option<(u32, u32, Vec<u8>)> {
     let (width, height, mut rgba) = decode_image_rgba_inner(image, intent, bpc)?;
+    // A >8-bit JPX codestream in a space [decode_jpx_image_rgba] can convert
+    // without an 8-bit table arrives here already in sRGB; running the byte
+    // hooks below would quantise and convert it a second time.
+    let jpx_wide = jpx_is_wide(image);
     // Image codecs return 8-bit samples; apply /Decode to Gray/RGB results
     // after the codec so inverting arrays work for DCT/JPX too.  CMYK was
     // already converted; Indexed does not use a codec.
     // Raw and Ccitt already sample through `decoded_fraction`, so applying
     // /Decode here would invert them a second time.
-    if !matches!(
-        image.filter,
-        ImageFilter::Raw | ImageFilter::Ccitt { .. }
-    ) && image.decode.is_some()
+    if !jpx_wide
+        && !matches!(
+            image.filter,
+            ImageFilter::Raw | ImageFilter::Ccitt { .. }
+        )
+        && image.decode.is_some()
         && matches!(
             image.color_space,
             ImageColorSpace::Gray | ImageColorSpace::Rgb
@@ -3952,7 +3989,7 @@ fn decode_image_rgba(image: &ImageData, intent: u8, bpc: Bpc) -> Option<(u32, u3
             }
         }
     }
-    if image.lab {
+    if image.lab && !jpx_wide {
         // 8-bit Lab samples use the default Decode ranges (L 0..100,
         // a*/b* -128..127), ISO 32000-1 Table 89.
         for pixel in rgba.as_chunks_mut::<4>().0 {
@@ -3968,11 +4005,12 @@ fn decode_image_rgba(image: &ImageData, intent: u8, bpc: Bpc) -> Option<(u32, u3
     // A gray image carries the profile's kTRC here.  The 16-bit raw path
     // applied it while decoding to keep the extra precision; every other
     // path (8-bit raw, DCT, JPX) applies it once, after decode.
-    let gray_applied_inside = image.filter == ImageFilter::Raw && image.bits_per_component > 8;
+    let gray_applied_inside =
+        jpx_wide || (image.filter == ImageFilter::Raw && image.bits_per_component > 8);
     if image.color_space == ImageColorSpace::Gray && !gray_applied_inside {
         if let Some(IccProfile::Gray(profile)) = image.icc.as_deref() {
             for pixel in rgba.as_chunks_mut::<4>().0 {
-                let rgb = profile.apply(pixel[0]);
+                let rgb = profile.apply_with_policy(pixel[0], intent, bpc);
                 pixel[..3].copy_from_slice(&rgb);
             }
         }
@@ -3990,9 +4028,11 @@ fn decode_image_rgba(image: &ImageData, intent: u8, bpc: Bpc) -> Option<(u32, u3
         }
     }
     if let Some(IccProfile::Rgb(profile)) = image.icc.as_deref() {
-        for pixel in rgba.as_chunks_mut::<4>().0 {
-            let rgb = profile.apply_with_policy([pixel[0], pixel[1], pixel[2]], intent, bpc);
-            pixel[..3].copy_from_slice(&rgb);
+        if !jpx_wide {
+            for pixel in rgba.as_chunks_mut::<4>().0 {
+                let rgb = profile.apply_with_policy([pixel[0], pixel[1], pixel[2]], intent, bpc);
+                pixel[..3].copy_from_slice(&rgb);
+            }
         }
     }
     Some((width, height, rgba))
@@ -4325,6 +4365,38 @@ fn decode_jbig2_image_rgba(
     Some((width, height, rgba))
 }
 
+/// The component precision declared by a JPX codestream's SIZ marker.  PDF
+/// leaves `/BitsPerComponent` optional for JPX (ISO 32000-1 Table 89), so the
+/// codestream, not the image dictionary, says how many bits the samples carry.
+pub fn jpx_original_bit_depth(data: &[u8]) -> Option<u8> {
+    let settings = hayro_jpeg2000::DecodeSettings::default();
+    let jpx = hayro_jpeg2000::Image::new(data, &settings).ok()?;
+    Some(jpx.original_bit_depth())
+}
+
+/// Whether a codestream deeper than 8 bits is converted to sRGB inside
+/// [decode_jpx_image_rgba], before the byte-oriented hooks in
+/// [decode_image_rgba] would quantise it.  Only the spaces whose conversion
+/// has no 8-bit-only table qualify; an Indexed palette, a `/CalRGB` shaper and
+/// a device CMYK without a profile keep the u8 path.
+fn jpx_wide_colour(image: &ImageData, deep: bool) -> bool {
+    deep && matches!(
+        (image.color_space, image.icc.as_deref()),
+        (ImageColorSpace::Gray, None)
+            | (ImageColorSpace::Gray, Some(IccProfile::Gray(_)))
+            | (ImageColorSpace::Rgb, None)
+            | (ImageColorSpace::Rgb, Some(IccProfile::Rgb(_)))
+            | (ImageColorSpace::Cmyk, Some(IccProfile::Cmyk(_)))
+    )
+}
+
+/// [jpx_wide_colour] for an image whose codestream has not been parsed yet.
+fn jpx_is_wide(image: &ImageData) -> bool {
+    image.filter == ImageFilter::Jpx
+        && jpx_original_bit_depth(image.data.as_slice()).is_some_and(|bits| bits > 8)
+        && jpx_wide_colour(image, true)
+}
+
 fn decode_jpx_image_rgba(image: &ImageData, intent: u8, bpc: Bpc) -> Option<(u32, u32, Vec<u8>)> {
     let settings = hayro_jpeg2000::DecodeSettings::default();
     let jpx = hayro_jpeg2000::Image::new(image.data.as_slice(), &settings).ok()?;
@@ -4335,36 +4407,76 @@ fn decode_jpx_image_rgba(image: &ImageData, intent: u8, bpc: Bpc) -> Option<(u32
     let channels = components + usize::from(has_alpha);
     let mut context = hayro_jpeg2000::DecoderContext::default();
     let decoded = jpx.decode(&mut context).ok()?;
-    // A codestream deeper than 8 bits feeding a Gray/CMYK profile keeps its
-    // extra precision: the profile is sampled with f32 fractions instead of
-    // samples that were already quantised to 8 bits. This mirrors the raw
-    // path, where the same rule applies to 16-bit samples.
-    let wide_profile = matches!(
-        (image.icc.as_deref(), components),
-        (Some(IccProfile::Gray(_)), 1) | (Some(IccProfile::Cmyk(_)), 4)
-    );
-    if wide_profile && decoded.components().iter().any(|c| c.bit_depth() > 8) {
+    // A codestream deeper than 8 bits keeps its extra precision: the colour
+    // conversion runs on f32 fractions instead of samples that were already
+    // quantised to 8 bits.  This covers a Gray/CMYK/RGB profile, device RGB
+    // and a Lab image (the byte hooks in decode_image_rgba skip these cases
+    // when [jpx_is_wide] is true).
+    if jpx_wide_colour(
+        image,
+        decoded.components().iter().any(|c| c.bit_depth() > 8),
+    ) {
         let samples = decoded.data_u16();
         if width == 0 || height == 0 || samples.len() < width as usize * height as usize * channels
         {
             return None;
         }
         let fraction = |value: u16| f32::from(value) / 65535.0;
+        let byte = |value: f32| (value * 255.0).round().clamp(0.0, 255.0) as u8;
         let mut rgba = Vec::with_capacity(width as usize * height as usize * 4);
         for pixel in samples.chunks_exact(channels) {
-            let color = match image.icc.as_deref() {
-                Some(IccProfile::Gray(profile)) => profile.apply_f32(fraction(pixel[0])),
-                Some(IccProfile::Cmyk(profile)) => profile.apply_f32_with_policy(
-                    &[
-                        fraction(pixel[0]),
-                        fraction(pixel[1]),
-                        fraction(pixel[2]),
-                        fraction(pixel[3]),
-                    ],
-                    intent,
-                    bpc,
-                ),
-                _ => unreachable!(),
+            // /Decode maps the codec's normalized sample; keeping it in f32
+            // preserves the extra bits the byte path loses.
+            let component =
+                |index: usize| decoded_fraction(image, index, u32::from(pixel[index]), 65535);
+            let color = if image.lab {
+                // Lab samples read as L 0..100, a*/b* -128..127 (ISO 32000-1
+                // Table 89) at the full codestream precision.
+                let rgb = crate::icc::lab_to_srgb(
+                    component(0) * 100.0,
+                    component(1) * 255.0 - 128.0,
+                    component(2) * 255.0 - 128.0,
+                );
+                [byte(rgb[0]), byte(rgb[1]), byte(rgb[2])]
+            } else {
+                match (image.color_space, image.icc.as_deref()) {
+                    (ImageColorSpace::Gray, None) => {
+                        let value = byte(component(0));
+                        [value, value, value]
+                    }
+                    (ImageColorSpace::Gray, Some(IccProfile::Gray(profile))) => {
+                        profile.apply_f32_with_policy(component(0), intent, bpc)
+                    }
+                    (ImageColorSpace::Rgb, None) => {
+                        [byte(component(0)), byte(component(1)), byte(component(2))]
+                    }
+                    (ImageColorSpace::Rgb, Some(IccProfile::Rgb(profile))) => match profile {
+                        crate::RgbProfile::Lut(lut) => lut.apply_f32_with_policy(
+                            &[component(0), component(1), component(2)],
+                            intent,
+                            bpc,
+                        ),
+                        // A matrix/TRC shaper has no float entry point; it
+                        // quantises its input like lcms' 8-bit input stage.
+                        crate::RgbProfile::Matrix(matrix) => matrix.apply_with_policy(
+                            [byte(component(0)), byte(component(1)), byte(component(2))],
+                            intent,
+                            bpc,
+                        ),
+                    },
+                    (ImageColorSpace::Cmyk, Some(IccProfile::Cmyk(profile))) => profile
+                        .apply_f32_with_policy(
+                            &[
+                                fraction(pixel[0]),
+                                fraction(pixel[1]),
+                                fraction(pixel[2]),
+                                fraction(pixel[3]),
+                            ],
+                            intent,
+                            bpc,
+                        ),
+                    _ => unreachable!(),
+                }
             };
             let alpha = if has_alpha {
                 // The same sample the 8-bit view would have produced.
@@ -4562,7 +4674,7 @@ fn decode_raw_image_rgba(image: &ImageData, intent: u8, bpc: Bpc) -> Option<(u32
                         // curve; quantising to 8 bits first is what the
                         // generic loop used to do before an ICC transform.
                         if let Some(IccProfile::Gray(profile)) = image.icc.as_deref() {
-                            let rgb = profile.apply_f32(fraction);
+                            let rgb = profile.apply_f32_with_policy(fraction, intent, bpc);
                             rgba.extend_from_slice(&[rgb[0], rgb[1], rgb[2], 255]);
                             continue;
                         }
@@ -5475,6 +5587,349 @@ mod tests {
             differs_from_eight_bit,
             "the fixture must expose the 16-bit path"
         );
+    }
+
+    // ---- 16-bit JPX: RGB, Lab and the CMYK ink pass -----------------------
+    //
+    // The fixtures are 32x32 lossless codestreams written by OpenJPEG 2.5.4
+    // (opj_compress is not installed on this host, so libopenjp2 was driven
+    // directly): jpx-rgb16.jp2 has no colour box, jpx-rgb16-icc.jp2 embeds
+    // the A98 matrix/TRC profile in its colr box, and jpx-cmyk16.jp2 is a
+    // four-component CMYK codestream.
+
+    fn jpx_test_image(
+        bytes: &'static [u8],
+        width: u32,
+        height: u32,
+        color_space: crate::ImageColorSpace,
+        lab: bool,
+        icc: Option<Arc<crate::IccProfile>>,
+    ) -> ImageData {
+        ImageData {
+            lab,
+            width,
+            height,
+            bits_per_component: 16,
+            color_space,
+            filter: ImageFilter::Jpx,
+            data: Arc::new(bytes.to_vec()),
+            palette: None,
+            cmyk_palette: None,
+            cmyk_palette_icc: None,
+            mask_ranges: None,
+            decode: None,
+            image_mask: false,
+            smask: None,
+            mask_image: None,
+            matte: None,
+            icc,
+            interpolate: false,
+        }
+    }
+
+    fn jpx_samples(bytes: &[u8]) -> (Vec<u16>, Vec<u8>) {
+        let settings = hayro_jpeg2000::DecodeSettings::default();
+        let jpx = hayro_jpeg2000::Image::new(bytes, &settings).expect("hayro image");
+        let mut context = hayro_jpeg2000::DecoderContext::default();
+        let decoded = jpx.decode(&mut context).expect("hayro decode");
+        (decoded.data_u16(), decoded.data_u8())
+    }
+
+    fn byte_of(fraction: f32) -> u8 {
+        (fraction * 255.0).round().clamp(0.0, 255.0) as u8
+    }
+
+    /// A 3-channel device RGB codestream deeper than 8 bits keeps the extra
+    /// bits until /Decode; quantising to 8 bits first changes the output byte.
+    #[test]
+    fn jpx_sixteen_bit_rgb_samples_keep_the_extra_bits_through_decode() {
+        let bytes = include_bytes!("../tests/fixtures/jpx-rgb16.jp2");
+        assert_eq!(
+            crate::jpx_color_space(bytes),
+            Some(crate::ImageColorSpace::Rgb)
+        );
+        let mut image = jpx_test_image(bytes, 32, 32, crate::ImageColorSpace::Rgb, false, None);
+        // A ramp /Decode exposes the intermediate: applied after an 8-bit
+        // round trip it reports a different byte for some samples.
+        image.decode = Some(Arc::new(vec![0.1, 0.7, 0.1, 0.7, 0.1, 0.7]));
+        let (wide, narrow) = jpx_samples(bytes);
+        let (width, height, rgba) = decode_image_rgba(&image, 0, OFF).expect("decode rgb16");
+        assert_eq!((width, height), (32, 32));
+        let mut differs = false;
+        for (index, pixel) in wide.chunks_exact(3).enumerate() {
+            let want = [0usize, 1, 2].map(|channel| {
+                let raw = f32::from(pixel[channel]) / 65535.0;
+                byte_of(0.1 + raw * 0.6)
+            });
+            let got = &rgba[index * 4..index * 4 + 3];
+            assert_eq!(got, want, "pixel {index}");
+            let old = [0usize, 1, 2].map(|channel| {
+                let raw = f32::from(narrow[index * 3 + channel]) / 255.0;
+                byte_of(0.1 + raw * 0.6)
+            });
+            if old != want {
+                differs = true;
+            }
+        }
+        assert!(differs, "the fixture must expose the f32 /Decode path");
+    }
+
+    /// A matrix/TRC RGB profile has no float entry point: lcms quantises the
+    /// input, so the decoder matches that reference - and applies the profile
+    /// exactly once rather than again on its own sRGB output.
+    #[test]
+    fn jpx_sixteen_bit_rgb_samples_use_a_matrix_profile_once() {
+        let bytes = include_bytes!("../tests/fixtures/jpx-rgb16-icc.jp2");
+        let icc = crate::embedded_icc(&ImageFilter::Jpx, bytes).expect("embedded rgb profile");
+        assert!(matches!(
+            icc.as_ref(),
+            crate::IccProfile::Rgb(crate::RgbProfile::Matrix(_))
+        ));
+        let image = jpx_test_image(bytes, 32, 32, crate::ImageColorSpace::Rgb, false, Some(icc));
+        let (wide, _) = jpx_samples(bytes);
+        let (_, _, rgba) = decode_image_rgba(&image, 0, OFF).expect("decode rgb16 icc");
+        let Some(crate::IccProfile::Rgb(crate::RgbProfile::Matrix(profile))) = image.icc.as_deref()
+        else {
+            unreachable!();
+        };
+        for (index, pixel) in wide.chunks_exact(3).enumerate() {
+            let input = [
+                byte_of(f32::from(pixel[0]) / 65535.0),
+                byte_of(f32::from(pixel[1]) / 65535.0),
+                byte_of(f32::from(pixel[2]) / 65535.0),
+            ];
+            assert_eq!(
+                &rgba[index * 4..index * 4 + 3],
+                &profile.apply(input),
+                "pixel {index}"
+            );
+        }
+    }
+
+    fn fixed(value: f32) -> [u8; 4] {
+        ((value * 65536.0).round() as i32).to_be_bytes()
+    }
+
+    fn xyz_tag(xyz: [f32; 3]) -> Vec<u8> {
+        let mut tag = Vec::new();
+        tag.extend_from_slice(b"XYZ ");
+        tag.extend_from_slice(&[0u8; 4]);
+        for value in xyz {
+            tag.extend_from_slice(&fixed(value));
+        }
+        tag
+    }
+
+    fn mft1_rgb_tag(grid: usize, clut: &[u8]) -> Vec<u8> {
+        let mut tag = Vec::new();
+        tag.extend_from_slice(b"mft1");
+        tag.extend_from_slice(&[0u8; 4]);
+        tag.extend_from_slice(&[3, 3, grid as u8, 0]);
+        for index in 0..9 {
+            tag.extend_from_slice(&fixed(if index % 4 == 0 { 1.0 } else { 0.0 }));
+        }
+        for _ in 0..3 {
+            for value in 0..=255u8 {
+                tag.push(value);
+            }
+        }
+        tag.extend_from_slice(clut);
+        for _ in 0..3 {
+            for value in 0..=255u8 {
+                tag.push(value);
+            }
+        }
+        tag
+    }
+
+    /// A v2 RGB LUT profile whose A2B0 maps the first channel to a ramp of
+    /// PCS L*, with a/b fixed at 0.
+    fn rgb_lut_profile() -> Vec<u8> {
+        let mut clut = Vec::new();
+        for cell in 0..8usize {
+            let level = ((cell / 4) * 255) as u8;
+            clut.extend_from_slice(&[level, 128, 128]);
+        }
+        let tags: [(&[u8; 4], Vec<u8>); 2] = [
+            (b"wtpt", xyz_tag([0.9505, 1.0, 1.089])),
+            (b"A2B0", mft1_rgb_tag(2, &clut)),
+        ];
+        let mut data = vec![0u8; 132];
+        data[8..12].copy_from_slice(&0x0210_0000u32.to_be_bytes());
+        data[12..16].copy_from_slice(b"mntr");
+        data[16..20].copy_from_slice(b"RGB ");
+        data[20..24].copy_from_slice(b"Lab ");
+        data[36..40].copy_from_slice(b"acsp");
+        data[128..132].copy_from_slice(&(tags.len() as u32).to_be_bytes());
+        let base = 132 + tags.len() * 12;
+        data.resize(base, 0);
+        let mut blob = Vec::new();
+        for (index, (signature, tag)) in tags.iter().enumerate() {
+            let entry = 132 + index * 12;
+            let offset = base + blob.len();
+            data[entry..entry + 4].copy_from_slice(*signature);
+            data[entry + 4..entry + 8].copy_from_slice(&(offset as u32).to_be_bytes());
+            data[entry + 8..entry + 12].copy_from_slice(&(tag.len() as u32).to_be_bytes());
+            blob.extend_from_slice(tag);
+            while blob.len() % 4 != 0 {
+                blob.push(0);
+            }
+        }
+        data.extend_from_slice(&blob);
+        let size = (data.len() as u32).to_be_bytes();
+        data[0..4].copy_from_slice(&size);
+        data
+    }
+
+    /// An RGB LUT profile samples its CLUT with the codestream's f32 input;
+    /// quantising to 8 bits first moves the PCS value off the profile grid.
+    #[test]
+    fn jpx_sixteen_bit_rgb_samples_use_a_lut_profile_before_quantising() {
+        let bytes = include_bytes!("../tests/fixtures/jpx-rgb16.jp2");
+        let lut =
+            crate::cmyk_icc::RgbLutTransform::parse(&rgb_lut_profile()).expect("parse rgb lut");
+        assert!(lut.has_forward());
+        let image = jpx_test_image(
+            bytes,
+            32,
+            32,
+            crate::ImageColorSpace::Rgb,
+            false,
+            Some(Arc::new(crate::IccProfile::Rgb(crate::RgbProfile::Lut(
+                lut,
+            )))),
+        );
+        let Some(crate::IccProfile::Rgb(crate::RgbProfile::Lut(lut))) = image.icc.as_deref() else {
+            unreachable!();
+        };
+        let (wide, _) = jpx_samples(bytes);
+        let (_, _, rgba) = decode_image_rgba(&image, 0, OFF).expect("decode rgb16 lut");
+        let mut differs = false;
+        for (index, pixel) in wide.chunks_exact(3).enumerate() {
+            let fractions = [
+                f32::from(pixel[0]) / 65535.0,
+                f32::from(pixel[1]) / 65535.0,
+                f32::from(pixel[2]) / 65535.0,
+            ];
+            let want = lut.apply_f32_with_policy(&fractions, 0, OFF);
+            assert_eq!(&rgba[index * 4..index * 4 + 3], &want, "pixel {index}");
+            let quantised = fractions.map(byte_of);
+            if lut.apply_with_policy(quantised, 0, OFF) != want {
+                differs = true;
+            }
+            let wide_pcs = lut.to_pcs_f32(&fractions, 0).expect("f32 pcs");
+            let narrow_pcs = lut.to_pcs(quantised, 0).expect("u8 pcs");
+            if (wide_pcs[0] - narrow_pcs[0]).abs() > 0.01 {
+                differs = true;
+            }
+        }
+        assert!(differs, "the fixture must expose the f32 CLUT input path");
+    }
+
+    /// Lab samples at 16 bits read L/a*/b* from the codestream fractions;
+    /// an 8-bit round trip changes the sRGB byte for some pixels.
+    #[test]
+    fn jpx_sixteen_bit_lab_samples_keep_the_extra_bits() {
+        let bytes = include_bytes!("../tests/fixtures/jpx-rgb16.jp2");
+        let image = jpx_test_image(bytes, 32, 32, crate::ImageColorSpace::Rgb, true, None);
+        let (wide, narrow) = jpx_samples(bytes);
+        let (_, _, rgba) = decode_image_rgba(&image, 0, OFF).expect("decode lab16");
+        let mut differs = false;
+        for (index, pixel) in wide.chunks_exact(3).enumerate() {
+            let lab = [
+                f32::from(pixel[0]) / 65535.0 * 100.0,
+                f32::from(pixel[1]) / 65535.0 * 255.0 - 128.0,
+                f32::from(pixel[2]) / 65535.0 * 255.0 - 128.0,
+            ];
+            let rgb = crate::icc::lab_to_srgb(lab[0], lab[1], lab[2]);
+            let want = [byte_of(rgb[0]), byte_of(rgb[1]), byte_of(rgb[2])];
+            assert_eq!(&rgba[index * 4..index * 4 + 3], want, "pixel {index}");
+            let old = crate::icc::lab_to_srgb(
+                f32::from(narrow[index * 3]) / 255.0 * 100.0,
+                f32::from(narrow[index * 3 + 1]) / 255.0 * 255.0 - 128.0,
+                f32::from(narrow[index * 3 + 2]) / 255.0 * 255.0 - 128.0,
+            );
+            if [byte_of(old[0]), byte_of(old[1]), byte_of(old[2])] != want {
+                differs = true;
+            }
+        }
+        assert!(differs, "the fixture must expose the 16-bit Lab path");
+    }
+
+    /// A 16-bit CMYK codestream feeds the ink pass f32 tints.  A /Matte
+    /// amplifies the low bits before the pass complement, so the 8-bit view
+    /// reports different ink for many pixels.
+    #[test]
+    fn jpx_sixteen_bit_cmyk_ink_keeps_the_tint_before_the_pass() {
+        let bytes = include_bytes!("../tests/fixtures/jpx-cmyk16.jp2");
+        assert_eq!(
+            crate::jpx_color_space(bytes),
+            Some(crate::ImageColorSpace::Cmyk)
+        );
+        let mut image = jpx_test_image(bytes, 32, 32, crate::ImageColorSpace::Cmyk, false, None);
+        image.matte = Some(Arc::new(vec![0.25, 0.25, 0.25, 0.25]));
+        let mask_samples: Vec<u8> = (0..32usize)
+            .flat_map(|y| (0..32usize).map(move |x| ((x * 8 + y * 3) % 256) as u8))
+            .collect();
+        let mut smask = jpx_test_image(bytes, 32, 32, crate::ImageColorSpace::Gray, false, None);
+        smask.filter = ImageFilter::Raw;
+        smask.bits_per_component = 8;
+        smask.data = Arc::new(mask_samples);
+        image.smask = Some(Arc::new(smask));
+
+        let (wide, narrow) = jpx_samples(bytes);
+        let cmy = decode_image_cmyk_ink(&image, InkPass::Cmy, None, 0, OFF).expect("cmy pass");
+        let k = decode_image_cmyk_ink(&image, InkPass::K, None, 0, OFF).expect("k pass");
+        let unmatt = |value: f32, alpha: f32| {
+            if alpha <= 0.0 {
+                return 0.0;
+            }
+            ((value - (1.0 - alpha) * 0.25) / alpha).clamp(0.0, 1.0)
+        };
+        let mut differs = false;
+        for (index, pixel) in wide.chunks_exact(4).enumerate() {
+            let (x, y) = (index % 32, index / 32);
+            let alpha = f32::from(((x * 8 + y * 3) % 256) as u8) / 255.0;
+            let fractions = [
+                f32::from(pixel[0]) / 65535.0,
+                f32::from(pixel[1]) / 65535.0,
+                f32::from(pixel[2]) / 65535.0,
+                f32::from(pixel[3]) / 65535.0,
+            ];
+            let ink =
+                |channel: usize| ((1.0 - unmatt(fractions[channel], alpha)) * 255.0).round() as u8;
+            for channel in 0..3 {
+                assert_eq!(cmy.data()[index * 4 + channel], ink(channel), "cmy {index}");
+            }
+            assert_eq!(k.data()[index * 4], ink(3), "k {index}");
+            let old = [
+                f32::from(narrow[index * 4]) / 255.0,
+                f32::from(narrow[index * 4 + 1]) / 255.0,
+                f32::from(narrow[index * 4 + 2]) / 255.0,
+                f32::from(narrow[index * 4 + 3]) / 255.0,
+            ];
+            if (0..3).any(|channel| {
+                ink(channel) != ((1.0 - unmatt(old[channel], alpha)) * 255.0).round() as u8
+            }) || ink(3) != ((1.0 - unmatt(old[3], alpha)) * 255.0).round() as u8
+            {
+                differs = true;
+            }
+        }
+        assert!(differs, "the matte must expose the 16-bit tint");
+
+        // The group path agrees: a device CMYK image has no source profile,
+        // so the link hands the f32 tint through unchanged.
+        if let Ok(data) =
+            std::fs::read("/usr/share/ghostscript/10.06.0/iccprofiles/default_cmyk.icc")
+        {
+            let profile = crate::cmyk_icc::CmykIccTransform::parse(&data).expect("parse");
+            let group = Arc::new(crate::IccProfile::Cmyk(profile));
+            let scope = enter_ink_group(Some(&group));
+            let grouped =
+                decode_image_for_pass(&image, Some(InkPass::Cmy), 0, OFF).expect("group cmy pass");
+            drop(scope);
+            assert_eq!(grouped.data(), cmy.data());
+        }
     }
 
     /// 16-bit CMYK raw samples must reach the ICC profile as f32 values: the

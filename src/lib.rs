@@ -142,17 +142,21 @@ impl RgbProfile {
         }
     }
 
-    /// RGB -> sRGB with optional black point compensation.  A matrix/TRC
-    /// shaper has no LUT and therefore no black point to compensate.
+    /// RGB -> sRGB with optional black point compensation.
     pub fn apply_with_options(&self, rgb: [u8; 3], intent: u8, bpc: bool) -> [u8; 3] {
         self.apply_with_policy(rgb, intent, Bpc::from_flag(bpc))
     }
 
-    /// RGB -> sRGB with a [Bpc] policy.  A matrix/TRC shaper has no LUT and
-    /// therefore no black point to compensate.
+    /// RGB -> sRGB with a [Bpc] policy.
+    ///
+    /// Both variants own a black point: a LUT profile's comes from its tables,
+    /// a matrix/TRC shaper's from the darker colorant through the shaper
+    /// (cmssamp.c:64-147).  For the sRGB and D50 shapers that point is zero,
+    /// so the policy changes nothing there; it matters for a shaper whose TRC
+    /// lifts its black.
     pub fn apply_with_policy(&self, rgb: [u8; 3], intent: u8, bpc: Bpc) -> [u8; 3] {
         match self {
-            Self::Matrix(profile) => profile.apply(rgb),
+            Self::Matrix(profile) => profile.apply_with_policy(rgb, intent, bpc),
             Self::Lut(profile) => profile.apply_with_policy(rgb, intent, bpc),
         }
     }
@@ -178,6 +182,20 @@ impl RgbProfile {
                     pixel[0] = rgb[0];
                     pixel[1] = rgb[1];
                     pixel[2] = rgb[2];
+                }
+            }
+        }
+    }
+
+    /// Applies the transform to a whole RGBA buffer under a [Bpc] policy.
+    pub fn apply_rgba_with_policy(&self, rgba: &mut [u8], intent: u8, bpc: Bpc) {
+        match self {
+            Self::Matrix(profile) => profile.apply_rgba_with_policy(rgba, intent, bpc),
+            Self::Lut(profile) => {
+                for pixel in rgba.chunks_exact_mut(4) {
+                    let rgb =
+                        profile.apply_with_policy([pixel[0], pixel[1], pixel[2]], intent, bpc);
+                    pixel[..3].copy_from_slice(&rgb);
                 }
             }
         }
@@ -239,7 +257,11 @@ impl IccProfile {
             ]
         };
         match self {
-            Self::Gray(profile) => Some(rgba(profile.apply(byte(channel(0))))),
+            Self::Gray(profile) => Some(rgba(profile.apply_with_policy(
+                byte(channel(0)),
+                intent,
+                bpc,
+            ))),
             Self::Rgb(profile) => Some(rgba(profile.apply_with_policy(
                 [byte(channel(0)), byte(channel(1)), byte(channel(2))],
                 intent,
