@@ -1111,12 +1111,12 @@ mod tests {
         approx(
             transform.black[1],
             [0.003_325_03, 0.003_448_49, 0.002_844_66],
-            1.0e-6,
+            4.0e-9,
         );
         approx(
             transform.dest_black[1],
             [0.003_325_03, 0.003_448_49, 0.002_844_66],
-            1.0e-6,
+            4.0e-9,
         );
         approx(
             transform.black[0],
@@ -1169,6 +1169,16 @@ mod tests {
         //   intent 0: 0.02052407 0.02128611 0.01755891 (Lab 16.14820793 0 0)
         //   intent 1: 0.02120764 0.02199506 0.01814373 (== source point)
         //   intent 2: same as intent 0
+        //
+        // Both intents come from CreateRoundtripXForm, i.e. the 256-step Lab
+        // ramp through B2A(intent) then A2B(relative) with a double Lab
+        // connection space.  lcms still evaluates every lut16Type curve and
+        // CLUT through the 16-bit code path (`cmsEvalToneCurveFloat` falls
+        // back to cmsEvalToneCurve16 for a table curve, cmsgamma.c:1430-1446;
+        // EvaluateCLUTfloatIn16 -> TrilinearInterp16, cmsintrp.c:544-609),
+        // and brackets the tag with the LabV4ToV2/V2ToV4 matrices
+        // (cmsio1.c:375-379, 631-636).  roundtrip_lab replays exactly that
+        // through Lut::eval_u16_fixed, so the values agree to float32.
         let Ok(data) = std::fs::read("/usr/share/ghostscript/10.06.0/iccprofiles/default_cmyk.icc")
         else {
             return;
@@ -1177,12 +1187,12 @@ mod tests {
         approx(
             transform.dest_black[0],
             [0.020_524_07, 0.021_286_11, 0.017_558_91],
-            1.0e-5,
+            1.0e-7,
         );
         approx(
             transform.dest_black[1],
             [0.021_207_64, 0.021_995_06, 0.018_143_73],
-            1.0e-5,
+            1.0e-7,
         );
         assert_eq!(transform.dest_black[2], transform.dest_black[0]);
         assert_eq!(transform.dest_black[1], transform.black[1]);
@@ -1191,7 +1201,7 @@ mod tests {
         approx(
             transform.black[0],
             [0.013_487_71, 0.013_723_49, 0.011_089_38],
-            1.0e-5,
+            1.0e-7,
         );
     }
 

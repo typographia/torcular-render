@@ -405,20 +405,29 @@ impl Clut {
     /// (cmsintrp.c:721-857) for three inputs and Eval4Inputs
     /// (cmsintrp.c:861-1035) for four.  The 4-input case is two 3-D
     /// tetrahedra on the two leading-channel planes plus LinearInterp.
-    /// Trilinear tables (Lab-PCS output LUTs) and float CLUTs have no
-    /// 16-bit analogue here, so they return None.
+    /// Trilinear tables (Lab-PCS output LUTs) use TrilinearInterp16
+    /// (cmsintrp.c:544-609); float CLUTs have no 16-bit analogue here and
+    /// return None.
     fn eval_u16(&self, input: &[u16]) -> Option<Vec<u16>> {
         let channels = self.grid.len();
         if channels != 3 && channels != 4 {
             return None;
         }
-        if self.trilinear || matches!(self.data, Samples::F32(_)) {
+        if matches!(self.data, Samples::F32(_)) {
             return None;
         }
         let mut strides = vec![0usize; channels];
         strides[channels - 1] = self.output_channels;
         for channel in (0..channels - 1).rev() {
             strides[channel] = strides[channel + 1] * self.grid[channel + 1];
+        }
+        if self.trilinear {
+            // The trilinear flag is only set on three-input Lab-PCS output
+            // tables (cmsio1.c:518-534).
+            if channels != 3 {
+                return None;
+            }
+            return self.eval_trilinear_u16(input, &self.grid, &strides);
         }
         if channels == 3 {
             return self.eval_tetra3_u16(input, &self.grid, &strides, 0, true);
@@ -449,6 +458,53 @@ impl Clut {
                 .map(|(a, b)| linear_interp16(fraction, *a, *b))
                 .collect(),
         )
+    }
+
+    /// lcms TrilinearInterp16 (cmsintrp.c:544-609): three successive 16-bit
+    /// lerps along x, y and z.  This is the interpolation lcms installs for an
+    /// output LUT whose profile PCS is Lab (cmsio1.c:518-534), and it is used
+    /// by both the 16-bit and the float pipeline (`EvaluateCLUTfloatIn16`).
+    fn eval_trilinear_u16(
+        &self,
+        input: &[u16],
+        grid: &[usize],
+        strides: &[usize],
+    ) -> Option<Vec<u16>> {
+        let mut cell = [0usize; 3];
+        let mut rest = [0u32; 3];
+        let mut extra = [0usize; 3];
+        for channel in 0..3 {
+            let domain = (grid[channel] - 1) as i32;
+            let code = *input.get(channel)?;
+            let fixed = to_fixed_domain(i32::from(code) * domain);
+            cell[channel] = (fixed >> 16) as usize;
+            rest[channel] = (fixed & 0xFFFF) as u32;
+            extra[channel] = if code == 0xFFFF { 0 } else { strides[channel] };
+        }
+        let base = cell[0] * strides[0] + cell[1] * strides[1] + cell[2] * strides[2];
+        let mut out = vec![0u16; self.output_channels];
+        for (output, slot) in out.iter_mut().enumerate() {
+            let sample = |dx: usize, dy: usize, dz: usize| {
+                self.data
+                    .get_u16(base + dx * extra[0] + dy * extra[1] + dz * extra[2] + output)
+            };
+            let d000 = sample(0, 0, 0)?;
+            let d001 = sample(0, 0, 1)?;
+            let d010 = sample(0, 1, 0)?;
+            let d011 = sample(0, 1, 1)?;
+            let d100 = sample(1, 0, 0)?;
+            let d101 = sample(1, 0, 1)?;
+            let d110 = sample(1, 1, 0)?;
+            let d111 = sample(1, 1, 1)?;
+            let dx00 = linear_interp16(rest[0], d000, d100);
+            let dx01 = linear_interp16(rest[0], d001, d101);
+            let dx10 = linear_interp16(rest[0], d010, d110);
+            let dx11 = linear_interp16(rest[0], d011, d111);
+            let dxy0 = linear_interp16(rest[1], dx00, dx10);
+            let dxy1 = linear_interp16(rest[1], dx01, dx11);
+            *slot = linear_interp16(rest[2], dxy0, dxy1);
+        }
+        Some(out)
     }
 
     /// TetrahedralInterp16 over the last three input channels (plane
@@ -1743,12 +1799,18 @@ fn perceptual_black_roundtrip(
 /// A PCS Lab round trip through a profile, i.e. lcms `CreateRoundtripXForm`
 /// (cmssamp.c:41-62): Lab4 -> B2A(intent) -> A2B(relative) -> Lab4.
 ///
-/// An integer tag pair on an XYZ PCS is replayed with the 16-bit stage code
+/// An integer tag pair is replayed with the 16-bit stage code
 /// (`eval_u16_fixed`), which is what lcms really evaluates inside the
-/// double-typed round-trip transform.  The Lab-PCS fallback keeps the float
-/// model but quantises both Lab4 ends through the v4 16-bit Lab encoding,
-/// where a*=0 is 0x8080 rather than 0x8000 (cmspcs.c:306-316);
-/// `lab4_encode` reproduces that before the table sees the value.
+/// double-typed round-trip transform.  This holds for a Lab PCS too: the
+/// Lab4 connection space is normalized to L/100 and (ab+128)/255, and lcms
+/// inserts `_cmsStageAllocLabV4ToV2`/`LabV2ToV4` around a lut16Type tag
+/// (cmsio1.c:375-379, 631-636), which is exactly the v2 encode/decode that
+/// `encode_pcs`/`decode_pcs` apply.  A Lab-PCS mAB/mBA tag needs no matrix
+/// (it is written in the v4 encoding), and `lab_v4` already selects that
+/// branch.  The float fallback below stays for mpet tags and keeps the v4
+/// Lab quantisation, where a*=0 is 0x8080 rather than 0x8000
+/// (cmspcs.c:306-316); `lab4_encode` reproduces that before the table sees
+/// the value.
 fn roundtrip_lab(
     version: u32,
     a2b: &[Option<Lut>; 3],
@@ -1769,15 +1831,15 @@ fn roundtrip_lab(
     } else {
         lab
     };
-    // An integer pipeline on an XYZ PCS is replayed with the per-stage
-    // 16-bit code of lcms's float evaluator: Lab2XYZ itself is a float
-    // formula (EvaluateLab2XYZ, cmslut.c:959-984), but every lut16Type curve
-    // and CLUT still quantises to 16 bits (EvaluateCurves ->
-    // cmsEvalToneCurve16, EvaluateCLUTfloatIn16 -> TetrahedralInterp16).
+    // An integer pipeline is replayed with the per-stage 16-bit code of
+    // lcms's float evaluator: Lab2XYZ itself is a float formula
+    // (EvaluateLab2XYZ, cmslut.c:959-984), but every table curve and CLUT
+    // still quantises to 16 bits (cmsEvalToneCurveFloat ->
+    // cmsEvalToneCurve16 for a 16-bit table, EvaluateCLUTfloatIn16 ->
+    // TetrahedralInterp16, or TrilinearInterp16 for a Lab-PCS output LUT).
     // That code-level rounding is what lifts the detected black point from
-    // the float result toward lcms's.  A Lab PCS keeps the float model: it
-    // needs the LabV4ToV2/V2ToV4 matrices and trilinear CLUT stages.
-    if !out.pcs_lab && !input.pcs_lab && !out.pcs_float && !input.pcs_float {
+    // the float result toward lcms's.
+    if !out.pcs_float && !input.pcs_float {
         let fixed = || {
             let device = out.eval_u16_fixed(&out.encode_pcs(target))?;
             input.decode_pcs(&input.eval_u16_fixed(&device)?)
