@@ -259,6 +259,200 @@ pub fn render(list: &DisplayList, viewport: &Viewport) -> Result<Pixmap, RenderE
     flatten_over_white(pixmap)
 }
 
+
+/// Category colours for [type_map].  Keep in sync with
+/// tools/raster-live-diff.py (KIND_COLORS).
+pub const TYPE_TEXT: [u8; 3] = [220, 30, 30];
+pub const TYPE_IMAGE: [u8; 3] = [30, 90, 220];
+pub const TYPE_TILING: [u8; 3] = [170, 40, 200];
+pub const TYPE_SHADING: [u8; 3] = [240, 180, 0];
+pub const TYPE_VECTOR: [u8; 3] = [30, 160, 60];
+
+/// Builds a page-sized map that labels each painted region by operation kind:
+/// text, image, tiling pattern, shading or vector path.
+///
+/// Blocks are painted in display-list order, so a later mark overwrites an
+/// earlier one (text on an image wins).  Only bounding boxes are painted, not
+/// the exact geometry: the map is coarser than the render and is meant for
+/// attributing a difference block to the kind of content that lives there.
+/// Page-sized background fills are skipped so an empty area stays background
+/// instead of turning into "vector".
+pub fn type_map(list: &DisplayList, viewport: &Viewport) -> Result<Pixmap, RenderError> {
+    let width = viewport.pixel_width();
+    let height = viewport.pixel_height();
+    let mut pixmap = Pixmap::new(width, height).ok_or_else(|| RenderError {
+        message: format!("cannot allocate a {width}x{height} type map"),
+    })?;
+    let mut canvas = pixmap.as_mut();
+    let transform = viewport.transform();
+    for (want, colour) in [
+        (TypeKind::Shading, TYPE_SHADING),
+        (TypeKind::Vector, TYPE_VECTOR),
+        (TypeKind::Tiling, TYPE_TILING),
+        (TypeKind::Image, TYPE_IMAGE),
+        (TypeKind::Text, TYPE_TEXT),
+    ] {
+        paint_type_map(&mut canvas, &list.ops, transform, want, colour);
+    }
+    Ok(pixmap)
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum TypeKind {
+    Shading,
+    Vector,
+    Tiling,
+    Image,
+    Text,
+}
+
+/// Paints one category in isolation.  Categories are painted in priority
+/// order (shading < vector < tiling < image < text), not display-list order:
+/// a translucent shading or a page-wide gradient bbox must not overwrite the
+/// pattern or image it lies under, while a label on an image must still read
+/// as text.
+fn paint_type_map(
+    canvas: &mut tiny_skia::PixmapMut<'_>,
+    ops: &[DrawOp],
+    transform: Transform,
+    want: TypeKind,
+    colour: [u8; 3],
+) {
+    let page_area = f64::from(canvas.width()) * f64::from(canvas.height());
+    for op in ops {
+        match op {
+            DrawOp::Group { ops, .. } | DrawOp::SoftMask { ops, .. } | DrawOp::Clip { ops, .. } => {
+                paint_type_map(canvas, ops, transform, want, colour);
+            }
+            DrawOp::CmykGroup { cmy, k, .. } => {
+                paint_type_map(canvas, cmy, transform, want, colour);
+                paint_type_map(canvas, k, transform, want, colour);
+            }
+            // A stencil-masked fill is a tiled/patterned mark; its child ops
+            // are the pattern paint, not independently laid-out content.
+            DrawOp::StencilMask { bbox, .. } => {
+                if want == TypeKind::Tiling {
+                    paint_type_bbox(canvas, *bbox, transform, colour, 0.0);
+                }
+            }
+            DrawOp::TilingPattern { bbox, .. } => {
+                if want == TypeKind::Tiling {
+                    paint_type_bbox(canvas, *bbox, transform, colour, 0.0);
+                }
+            }
+            DrawOp::Shading { bbox, .. } => {
+                if want == TypeKind::Shading {
+                    paint_type_bbox(canvas, *bbox, transform, colour, 0.0);
+                }
+            }
+            DrawOp::Image { bbox, .. } => {
+                if want == TypeKind::Image {
+                    paint_type_bbox(canvas, *bbox, transform, colour, 0.0);
+                }
+            }
+            DrawOp::Glyph { bbox, .. } | DrawOp::GlyphRun { bbox, .. } => {
+                if want == TypeKind::Text {
+                    paint_type_bbox(canvas, *bbox, transform, colour, 0.0);
+                }
+            }
+            DrawOp::Path {
+                bbox,
+                stroke,
+                width,
+                glyph,
+                ..
+            } => {
+                let kind = if glyph.is_some() {
+                    TypeKind::Text
+                } else {
+                    TypeKind::Vector
+                };
+                if kind != want {
+                    continue;
+                }
+                // A full-page fill is the paper/background, not content.
+                if stroke.is_none() {
+                    if let Some((_, _, w, h)) = device_bounds(*bbox, transform) {
+                        if f64::from(w) * f64::from(h) >= page_area * 0.9 {
+                            continue;
+                        }
+                    }
+                }
+                let margin = if stroke.is_some() {
+                    let scale = transform
+                        .sx
+                        .abs()
+                        .max(transform.sy.abs())
+                        .max(transform.kx.abs())
+                        .max(transform.ky.abs());
+                    (width * scale * 0.5 + 1.0).clamp(1.0, 64.0)
+                } else {
+                    1.0
+                };
+                paint_type_bbox(canvas, *bbox, transform, colour, margin);
+            }
+        }
+    }
+}
+
+fn paint_type_bbox(
+    canvas: &mut tiny_skia::PixmapMut<'_>,
+    bbox: Rect,
+    transform: Transform,
+    colour: [u8; 3],
+    margin: f32,
+) {
+    let Some((min_x, min_y, max_x, max_y)) = device_extents(bbox, transform) else {
+        return;
+    };
+    let (x, y) = (min_x - margin, min_y - margin);
+    let (width, height) = (max_x - min_x + 2.0 * margin, max_y - min_y + 2.0 * margin);
+    if width <= 0.0 || height <= 0.0 {
+        return;
+    }
+    let Some(rect) = tiny_skia::Rect::from_xywh(x, y, width, height) else {
+        return;
+    };
+    let mut paint = Paint::default();
+    paint.set_color_rgba8(colour[0], colour[1], colour[2], 255);
+    paint.anti_alias = false;
+    canvas.fill_rect(rect, &paint, Transform::identity(), None);
+}
+
+/// Device-space extents including degenerate boxes (a horizontal rule has a
+/// zero-height path bbox but still paints its stroke width).
+fn device_extents(bbox: Rect, transform: Transform) -> Option<(f32, f32, f32, f32)> {
+    let width = bbox.right.saturating_sub(bbox.left);
+    let height = bbox.top.saturating_sub(bbox.bottom);
+    if width < 0 || height < 0 {
+        return None;
+    }
+    let mut min_x = f32::INFINITY;
+    let mut min_y = f32::INFINITY;
+    let mut max_x = f32::NEG_INFINITY;
+    let mut max_y = f32::NEG_INFINITY;
+    for (x, y) in [
+        (bbox.left, bbox.bottom),
+        (bbox.left, bbox.top),
+        (bbox.right, bbox.bottom),
+        (bbox.right, bbox.top),
+    ] {
+        let mut point = tiny_skia::Point::from_xy(
+            x as f32 / 1_000_000.0,
+            y as f32 / 1_000_000.0,
+        );
+        transform.map_point(&mut point);
+        if !point.x.is_finite() || !point.y.is_finite() {
+            return None;
+        }
+        min_x = min_x.min(point.x);
+        min_y = min_y.min(point.y);
+        max_x = max_x.max(point.x);
+        max_y = max_y.max(point.y);
+    }
+    Some((min_x, min_y, max_x, max_y))
+}
+
 /// Composites a transparent page raster onto white paper.
 ///
 /// Every group composite inside the page has already been resolved against
@@ -8758,6 +8952,79 @@ mod tests {
         let aa_pixmap = render_one(None, true);
         let aa = &aa_pixmap.data()[offset..offset + 4];
         assert!(aa[1] > 40, "{aa:?}");
+    }
+
+    #[test]
+    fn type_map_marks_text_over_vector_and_skips_page_background() {
+        let list = DisplayList {
+            ops: vec![
+                page_rect([1.0, 1.0, 1.0, 1.0], crate::BlendMode::Normal),
+                DrawOp::Path {
+                    segments: vec![
+                        PathSegment::MoveTo(Point::new(10_000_000, 10_000_000)),
+                        PathSegment::LineTo(Point::new(30_000_000, 10_000_000)),
+                        PathSegment::LineTo(Point::new(30_000_000, 30_000_000)),
+                        PathSegment::LineTo(Point::new(10_000_000, 30_000_000)),
+                        PathSegment::Close,
+                    ],
+                    bbox: Rect::new(10_000_000, 10_000_000, 30_000_000, 30_000_000),
+                    fill: Some([0.0, 0.0, 0.0, 1.0]),
+                    stroke: None,
+                    width: 0.0,
+                    stroke_style: None,
+                    even_odd: false,
+                    glyph: None,
+                    rect_aa: false,
+                    blend: crate::BlendMode::Normal,
+                },
+                DrawOp::Path {
+                    segments: vec![
+                        PathSegment::MoveTo(Point::new(40_000_000, 60_000_000)),
+                        PathSegment::LineTo(Point::new(60_000_000, 60_000_000)),
+                    ],
+                    // A horizontal rule has a zero-height bbox; its stroke
+                    // width still marks the band as vector.
+                    bbox: Rect::new(40_000_000, 60_000_000, 60_000_000, 60_000_000),
+                    fill: None,
+                    stroke: Some([0.0, 0.0, 0.0, 1.0]),
+                    width: 2.0,
+                    stroke_style: None,
+                    even_odd: false,
+                    glyph: None,
+                    rect_aa: false,
+                    blend: crate::BlendMode::Normal,
+                },
+                DrawOp::GlyphRun {
+                    font: "F1".to_string(),
+                    size: 10.0,
+                    origin: Point::new(15_000_000, 15_000_000),
+                    text: "A".to_string(),
+                    bbox: Rect::new(15_000_000, 15_000_000, 25_000_000, 25_000_000),
+                    blend: crate::BlendMode::Normal,
+                },
+            ],
+        };
+        let viewport = Viewport {
+            x: 0.0,
+            y: 0.0,
+            width: 100.0,
+            height: 100.0,
+            scale: 1.0,
+            rotate: 0,
+        };
+        let map = type_map(&list, &viewport).unwrap();
+        let pixel = |x: usize, y: usize| {
+            let offset = (y * map.width() as usize + x) * 4;
+            map.data()[offset..offset + 4].to_vec()
+        };
+        // The full-page white fill is the paper, not content.
+        assert_eq!(pixel(50, 50), [0, 0, 0, 0]);
+        // Vector-only corner of the square (the page y axis is flipped).
+        assert_eq!(pixel(12, 80), [30, 160, 60, 255]);
+        // A text run over the square outranks it.
+        assert_eq!(pixel(20, 80), [220, 30, 30, 255]);
+        // A zero-height stroked rule still labels its stroke band.
+        assert_eq!(pixel(50, 40), [30, 160, 60, 255]);
     }
 
     #[test]
