@@ -624,10 +624,11 @@ impl DeviceClip {
 /// Device-space bounds of a display-list bbox, or `None` when the bbox is
 /// empty/degenerate (conservatively treated as visible).
 
-/// Fills use the analytic coverage rasteriser in the tiny-skia fork.  The
-/// corpus A/B (829 pages, same binary, only the rasteriser changed) has 165
-/// pages better and 66 worse, the worst by 2.5e-5; TORCULAR_SUPERSAMPLE_AA=1
-/// restores the old 4x4 path for a performance/quality comparison.
+/// Fills, stroke outlines and clip coverage use the analytic rasteriser in the
+/// tiny-skia fork.  The 829-page A/B for fills alone (same binary) had 165
+/// pages better and 66 worse, the worst by 2.5e-5; strokes and clip masks were
+/// switched on after their own A/B.  TORCULAR_SUPERSAMPLE_AA=1 restores the old
+/// 4x4 path for a performance/quality comparison.
 fn exact_aa_enabled() -> bool {
     use std::sync::OnceLock;
     static FLAG: OnceLock<bool> = OnceLock::new();
@@ -646,6 +647,39 @@ fn fill_path_with_aa(
         canvas.fill_path_exact_aa(path, paint, rule, transform, mask);
     } else {
         canvas.fill_path(path, paint, rule, transform, mask);
+    }
+}
+
+/// Strokes with the same AA switch as [`fill_path_with_aa`].  Hairline
+/// stroking, dashing and the stroke outline are identical in both modes; only
+/// the outline fill's coverage rasteriser changes.
+fn stroke_path_with_aa(
+    canvas: &mut tiny_skia::PixmapMut<'_>,
+    path: &tiny_skia::Path,
+    paint: &tiny_skia::Paint<'_>,
+    stroke: &Stroke,
+    transform: Transform,
+    mask: Option<&Mask>,
+) {
+    if exact_aa_enabled() {
+        canvas.stroke_path_exact_aa(path, paint, stroke, transform, mask);
+    } else {
+        canvas.stroke_path(path, paint, stroke, transform, mask);
+    }
+}
+
+/// Builds clip coverage with the same AA switch as fills.
+fn mask_fill_path_with_aa(
+    mask: &mut Mask,
+    path: &tiny_skia::Path,
+    rule: FillRule,
+    anti_alias: bool,
+    transform: Transform,
+) {
+    if exact_aa_enabled() {
+        mask.fill_path_exact_aa(path, rule, anti_alias, transform);
+    } else {
+        mask.fill_path(path, rule, anti_alias, transform);
     }
 }
 
@@ -1405,9 +1439,11 @@ fn draw_op(
                             transform,
                             mask,
                         ),
-                        None => canvas.stroke_path(&path, &paint, &spec, transform, mask),
+                        None => {
+                            stroke_path_with_aa(canvas, &path, &paint, &spec, transform, mask)
+                        }
                     },
-                    None => canvas.stroke_path(&path, &paint, &spec, transform, mask),
+                    None => stroke_path_with_aa(canvas, &path, &paint, &spec, transform, mask),
                 };
             }
         }
@@ -2643,8 +2679,14 @@ fn draw_op(
                 paint.set_color(Color::WHITE);
                 paint.anti_alias = true;
                 let spec = stroke_spec(stroke.width, stroke.style.as_deref(), viewport);
-                band.as_mut()
-                    .stroke_path(&clip_path, &paint, &spec, transform, None);
+                stroke_path_with_aa(
+                    &mut band.as_mut(),
+                    &clip_path,
+                    &paint,
+                    &spec,
+                    transform,
+                    None,
+                );
                 local = Mask::from_pixmap(band.as_ref(), tiny_skia::MaskType::Alpha);
             } else if let Some(device_rect) =
                 clip_device_rect(segments, *bbox, transform, canvas.width(), canvas.height())
@@ -2659,7 +2701,7 @@ fn draw_op(
                     local.fill_path(&path, FillRule::Winding, false, Transform::identity());
                 }
             } else {
-                local.fill_path(&clip_path, rule, true, transform);
+                mask_fill_path_with_aa(&mut local, &clip_path, rule, true, transform);
             }
             let combined = match mask {
                 Some(parent) => {
