@@ -623,6 +623,32 @@ impl DeviceClip {
 
 /// Device-space bounds of a display-list bbox, or `None` when the bbox is
 /// empty/degenerate (conservatively treated as visible).
+
+/// Fills use the analytic coverage rasteriser in the tiny-skia fork.  The
+/// corpus A/B (829 pages, same binary, only the rasteriser changed) has 165
+/// pages better and 66 worse, the worst by 2.5e-5; TORCULAR_SUPERSAMPLE_AA=1
+/// restores the old 4x4 path for a performance/quality comparison.
+fn exact_aa_enabled() -> bool {
+    use std::sync::OnceLock;
+    static FLAG: OnceLock<bool> = OnceLock::new();
+    *FLAG.get_or_init(|| std::env::var_os("TORCULAR_SUPERSAMPLE_AA").is_none())
+}
+
+fn fill_path_with_aa(
+    canvas: &mut tiny_skia::PixmapMut<'_>,
+    path: &tiny_skia::Path,
+    paint: &tiny_skia::Paint<'_>,
+    rule: FillRule,
+    transform: Transform,
+    mask: Option<&Mask>,
+) {
+    if exact_aa_enabled() {
+        canvas.fill_path_exact_aa(path, paint, rule, transform, mask);
+    } else {
+        canvas.fill_path(path, paint, rule, transform, mask);
+    }
+}
+
 fn device_bounds(bbox: Rect, transform: Transform) -> Option<(f32, f32, f32, f32)> {
     // Adversarial content can push a corner past i64 range
     // (right - left overflows the subtraction itself, fuzzer
@@ -1352,7 +1378,7 @@ fn draw_op(
                         paint.anti_alias = false;
                         canvas.fill_rect(rect, &paint, Transform::identity(), mask);
                     }
-                    None => canvas.fill_path(&path, &paint, rule, transform, mask),
+                    None => fill_path_with_aa(canvas, &path, &paint, rule, transform, mask),
                 }
             }
             if let Some(color) = stroke {
@@ -1371,7 +1397,8 @@ fn draw_op(
                     .is_some_and(|style| !style.dash.is_empty());
                 match residual.filter(|_| !dashed) {
                     Some(residual) => match anisotropic_outline(&path, residual, &spec) {
-                        Some(outline) => canvas.fill_path(
+                        Some(outline) => fill_path_with_aa(
+                            canvas,
                             &outline,
                             &paint,
                             FillRule::Winding,
