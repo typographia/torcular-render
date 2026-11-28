@@ -88,7 +88,10 @@ impl Viewport {
         pixels.max(1.0) as u32
     }
 
-    fn transform(&self) -> Transform {
+    /// The page-to-device transform for the requested bitmap, including the
+    /// `/Rotate` 0/90/180/270 branch.  QA uses it to map page-space boxes into
+    /// the same device pixels the renderer paints.
+    pub fn transform(&self) -> Transform {
         // pdfium maps the page onto the *requested bitmap*:
         // CPDF_Page::GetDisplayMatrixForRect builds
         // `[size_x / width, 0, 0, -size_y / height, 0, size_y]` for an
