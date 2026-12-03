@@ -1225,6 +1225,11 @@ fn draw_glyph_run(
         }
         draw_op(canvas, &shifted, transform, viewport, mask, clip, root)?;
     }
+    // A single op can outlive the deadline (large image decode/draw); report
+    // cancellation even when it was the last op in the list.
+    if render_cancelled() {
+        return Err(RenderError::cancelled());
+    }
     Ok(())
 }
 
@@ -5042,6 +5047,9 @@ fn decode_raw_image_rgba(image: &ImageData, intent: u8, bpc: Bpc) -> Option<(u32
     });
     let mut rgba = Vec::with_capacity(width * height * 4);
     for y in 0..height {
+        if y & 31 == 0 && render_cancelled() {
+            return None;
+        }
         let row_start = y * row_bytes * 8;
         for x in 0..width {
             let mut samples = [0u32; 4];
@@ -5254,6 +5262,9 @@ fn decode_raw_image_rgba_8(
     };
     let mut rgba = Vec::with_capacity(width * height * 4);
     for y in 0..height {
+        if y & 31 == 0 && render_cancelled() {
+            return None;
+        }
         let row_start = y * row_bytes;
         let row = &image.data[row_start..row_start + row_bytes];
         for x in 0..width {
@@ -6734,6 +6745,37 @@ mod tests {
             &profile.apply_with_options([0, 0, 0, 255], 0, false)
         );
         assert_ne!(&converted[..3], &device[..3]);
+    }
+
+    #[test]
+    fn cancellation_interrupts_a_large_raw_image_decode() {
+        let width = 8000usize;
+        let height = 6000usize;
+        let image = ImageData {
+            lab: false,
+            width: width as u32,
+            height: height as u32,
+            bits_per_component: 16,
+            color_space: ImageColorSpace::Rgb,
+            filter: ImageFilter::Raw,
+            data: Arc::new(vec![0u8; width * height * 3 * 2]),
+            palette: None,
+            cmyk_palette: None,
+            cmyk_palette_icc: None,
+            palette_icc: None,
+            palette_src: None,
+            mask_ranges: None,
+            decode: None,
+            image_mask: false,
+            smask: None,
+            mask_image: None,
+            matte: None,
+            icc: None,
+            interpolate: false,
+        };
+        let deadline = std::time::Instant::now() + std::time::Duration::from_millis(1);
+        let decoded = with_render_deadline(Some(deadline), || decode_image(&image, 0, Bpc::Off));
+        assert!(decoded.is_none(), "decode should stop at the deadline");
     }
 
     #[test]
