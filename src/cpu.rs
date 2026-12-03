@@ -3831,6 +3831,28 @@ pub const IMAGE_DECODE_BUDGET_BYTES: u64 = 256 * 1024 * 1024;
 /// formats (CMYK32 doubles the transient).
 pub const IMAGE_DECODE_MAX_PIXELS: u64 = 64 << 20;
 
+static OVERSIZED_IMAGES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Images skipped because they exceed the decode budget since the last
+/// reset_render_diagnostics().  These are the silent white blocks the reader
+/// used to produce; hosts can surface the counter as a warning.
+pub fn oversized_image_skips() -> u64 {
+    OVERSIZED_IMAGES.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Clear the diagnostics counters (call before a render pass).
+pub fn reset_render_diagnostics() {
+    OVERSIZED_IMAGES.store(0, std::sync::atomic::Ordering::Relaxed);
+}
+
+fn image_decode_over_budget(bytes: u64, pixels: u64) -> bool {
+    let over = bytes > IMAGE_DECODE_BUDGET_BYTES || pixels > IMAGE_DECODE_MAX_PIXELS;
+    if over {
+        OVERSIZED_IMAGES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    }
+    over
+}
+
 /// The declared component count of the base image — the /Matte validity
 /// gate compares the matte array length against this (pdfium
 /// CPDF_DIB::StartLoadMask, cpdf_dib.cpp:880: `pMatte->size() == components_`).
@@ -3849,7 +3871,7 @@ fn image_component_count(image: &ImageData) -> usize {
 fn decode_image_base(image: &ImageData, intent: u8, bpc: Bpc) -> Option<Pixmap> {
     let bytes = u64::from(image.width) * u64::from(image.height) * 4;
     let pixels = u64::from(image.width) * u64::from(image.height);
-    if bytes > IMAGE_DECODE_BUDGET_BYTES || pixels > IMAGE_DECODE_MAX_PIXELS {
+    if image_decode_over_budget(bytes, pixels) {
         return None;
     }
     let (width, height, mut rgba) = decode_image_rgba(image, intent, bpc)?;
@@ -3879,7 +3901,7 @@ fn decode_image_mask_pixels(image: &ImageData) -> Option<Pixmap> {
     let smask = image.smask.as_ref()?;
     let bytes = u64::from(smask.width) * u64::from(smask.height) * 4;
     let pixels = u64::from(smask.width) * u64::from(smask.height);
-    if bytes > IMAGE_DECODE_BUDGET_BYTES || pixels > IMAGE_DECODE_MAX_PIXELS {
+    if image_decode_over_budget(bytes, pixels) {
         return None;
     }
     let (width, height, mut rgba) = decode_image_rgba(smask, 0, Bpc::Off)?;
@@ -4191,7 +4213,7 @@ fn flip_transform(
 fn decode_stencil_pixels(stencil: &ImageData) -> Option<Pixmap> {
     let bytes = u64::from(stencil.width) * u64::from(stencil.height) * 4;
     let pixels = u64::from(stencil.width) * u64::from(stencil.height);
-    if bytes > IMAGE_DECODE_BUDGET_BYTES || pixels > IMAGE_DECODE_MAX_PIXELS {
+    if image_decode_over_budget(bytes, pixels) {
         return None;
     }
     let (width, height, mut rgba) = decode_image_rgba(stencil, 0, Bpc::Off)?;
@@ -4217,7 +4239,7 @@ fn decode_image(image: &ImageData, intent: u8, bpc: Bpc) -> Option<Pixmap> {
     // past 500MB inside the decoder.
     let bytes = u64::from(image.width) * u64::from(image.height) * 4;
     let pixels = u64::from(image.width) * u64::from(image.height);
-    if bytes > IMAGE_DECODE_BUDGET_BYTES || pixels > IMAGE_DECODE_MAX_PIXELS {
+    if image_decode_over_budget(bytes, pixels) {
         return None;
     }
     let (width, height, mut rgba) = decode_image_rgba(image, intent, bpc)?;
@@ -5782,6 +5804,19 @@ fn color_from(rgba: [f32; 4]) -> Color {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn oversized_images_are_counted_instead_of_silently_dropped() {
+        reset_render_diagnostics();
+        assert!(!image_decode_over_budget(1024, 1024));
+        assert_eq!(oversized_image_skips(), 0);
+        assert!(image_decode_over_budget(IMAGE_DECODE_BUDGET_BYTES + 1, 1));
+        assert!(image_decode_over_budget(1, IMAGE_DECODE_MAX_PIXELS + 1));
+        assert_eq!(oversized_image_skips(), 2);
+        reset_render_diagnostics();
+        assert_eq!(oversized_image_skips(), 0);
+    }
+
+
     use super::*;
     use crate::{PathSegment, StrokeStyle};
     use std::sync::Arc;
