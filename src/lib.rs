@@ -19,6 +19,8 @@ pub use cpu::{
     with_image_decode_cap, with_render_deadline, write_png, write_png_with_speed, CancelHandle,
     RenderError, Viewport,
 };
+#[cfg(not(target_arch = "wasm32"))]
+pub use cpu::render_parallel;
 
 /// The ICC version lcms sees for pdfium's conversion target.  pdfium always
 /// converts into a v4 sRGB profile (`cmsCreate_sRGBProfile`), so the default

@@ -547,6 +547,67 @@ pub fn render_tile(
     flatten_over_white(tile)
 }
 
+/// Rasterises one page in horizontal bands on native threads.  Each band is
+/// produced by render_tile, so the display list and per-op work are unchanged;
+/// only scheduling is parallel.  threads is clamped to the page height and to
+/// one, which keeps the serial renderer as the fallback.  The render deadline
+/// and cancel handle are thread-local and therefore do not cross these
+/// workers; callers that need deadline cancellation must use serial render.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn render_parallel(
+    list: &DisplayList,
+    viewport: &Viewport,
+    threads: usize,
+) -> Result<Pixmap, RenderError> {
+    let width = viewport.pixel_width();
+    let height = viewport.pixel_height();
+    let threads = threads.max(1).min(height.max(1) as usize);
+    if threads <= 1 || width == 0 || height == 0 {
+        return render(list, viewport);
+    }
+    let mut output = Pixmap::new(width, height).ok_or_else(|| RenderError {
+        message: format!("cannot allocate a {width}x{height} pixmap"),
+    })?;
+    let band = height.div_ceil(threads as u32);
+    // Image caches are thread-local; split the budget so N bands cannot
+    // multiply the configured image memory by N.
+    let image_budget = image_cache_budget().max(1) / threads;
+    std::thread::scope(|scope| {
+        let mut handles = Vec::new();
+        for index in 0..threads {
+            let y = index as u32 * band;
+            if y >= height {
+                break;
+            }
+            let rows = band.min(height - y);
+            handles.push((
+                y,
+                scope.spawn(move || {
+                    set_image_cache_budget(image_budget);
+                    render_tile(list, viewport, 0, y, width, rows)
+                }),
+            ));
+        }
+        for (y, handle) in handles {
+            let tile = handle
+                .join()
+                .map_err(|_| RenderError {
+                    message: "parallel render worker panicked".to_string(),
+                })??;
+            let row_bytes = width.max(1) as usize * 4;
+            let rows = tile.height().min(height - y) as usize;
+            for row in 0..rows {
+                let src = row * row_bytes;
+                let dst = (y as usize + row) * row_bytes;
+                output.data_mut()[dst..dst + row_bytes]
+                    .copy_from_slice(&tile.data()[src..src + row_bytes]);
+            }
+        }
+        Ok::<(), RenderError>(())
+    })?;
+    Ok(output)
+}
+
 pub fn write_png(pixmap: &Pixmap, path: &Path) -> Result<(), RenderError> {
     write_png_with_speed(pixmap, path, false)
 }
@@ -9182,6 +9243,37 @@ mod tests {
         let pixmap = render(&list, &viewport).unwrap();
         let offset = (50 * pixmap.width() as usize + 50) * 4;
         assert_eq!(&pixmap.data()[offset..offset + 4], &[255, 0, 0, 255]);
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn parallel_bands_match_the_serial_pixmap() {
+        let list = DisplayList {
+            ops: vec![page_rect([0.2, 0.4, 0.6, 1.0], crate::BlendMode::Normal)],
+        };
+        let viewport = Viewport {
+            x: 0.0,
+            y: 0.0,
+            width: 100.0,
+            height: 100.0,
+            scale: 2.0,
+            rotate: 0,
+        };
+        let serial = render(&list, &viewport).unwrap();
+        let parallel = render_parallel(&list, &viewport, 4).unwrap();
+        assert_eq!(serial.width(), parallel.width());
+        assert_eq!(serial.height(), parallel.height());
+        let mut max = 0u8;
+        let mut changed = 0usize;
+        for (left, right) in serial.data().iter().zip(parallel.data()) {
+            let delta = left.abs_diff(*right);
+            max = max.max(delta);
+            if delta != 0 {
+                changed += 1;
+            }
+        }
+        assert!(max <= 1, "max channel delta {max}");
+        assert!(changed < 256, "changed channels {changed}");
     }
 
     fn page_rect(fill: [f32; 4], blend: crate::BlendMode) -> DrawOp {
