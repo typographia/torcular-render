@@ -1468,10 +1468,15 @@ fn draw_op(
                     let blue = (tint[2].clamp(0.0, 1.0) * 255.0).round() as u8;
                     let tint_alpha = tint[3].clamp(0.0, 1.0);
                     for pixel in pixmap.data_mut().as_chunks_mut::<4>().0 {
-                        pixel[0] = red;
-                        pixel[1] = green;
-                        pixel[2] = blue;
-                        pixel[3] = (f32::from(pixel[3]) * tint_alpha).round() as u8;
+                        // The pixmap is premultiplied, so the tint scales by
+                        // the pixel's coverage; writing the straight colour
+                        // makes partial coverage add instead of blend.
+                        let alpha = (f32::from(pixel[3]) * tint_alpha).round() as u8;
+                        let scale = u32::from(alpha);
+                        pixel[0] = ((u32::from(red) * scale + 127) / 255) as u8;
+                        pixel[1] = ((u32::from(green) * scale + 127) / 255) as u8;
+                        pixel[2] = ((u32::from(blue) * scale + 127) / 255) as u8;
+                        pixel[3] = alpha;
                     }
                     pixmap
                 });
