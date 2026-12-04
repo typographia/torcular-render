@@ -24,105 +24,14 @@ use crate::{
     PathSegment, ShadingKind,
 };
 
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub struct Viewport {
-    /// CropBox left, in points.
-    pub x: f32,
-    /// CropBox bottom, in points.
-    pub y: f32,
-    /// CropBox width, in points.
-    pub width: f32,
-    /// CropBox height, in points.
-    pub height: f32,
-    /// Device pixels per point.
-    pub scale: f32,
-    /// Page `/Rotate` in degrees, normalized to 0, 90, 180 or 270.
-    pub rotate: i32,
-}
+pub use torcular_display::Viewport;
 
-impl Viewport {
-    pub fn from_page_box(page: &PageBox, dpi: f32) -> Self {
-        // /UserUnit scales the physical page size; apply it once at the
-        // viewport boundary, never to layout coordinates.
-        let user_unit = page.user_unit_micro as f32 / 1_000_000.0;
-        let scale = dpi / 72.0 * user_unit;
-        Self {
-            x: page.crop.left as f32 / 1_000_000.0,
-            y: page.crop.bottom as f32 / 1_000_000.0,
-            width: page.crop.width() as f32 / 1_000_000.0,
-            height: page.crop.height() as f32 / 1_000_000.0,
-            scale,
-            rotate: page.rotate.rem_euclid(360),
-        }
-    }
-
-    pub fn pixel_width(&self) -> u32 {
-        let width = if self.rotate == 90 || self.rotate == 270 {
-            self.height
-        } else {
-            self.width
-        };
-        let pixels = width * self.scale;
-        let nearest = pixels.round();
-        let pixels = if (pixels - nearest).abs() < 1e-3 {
-            nearest
-        } else {
-            pixels.ceil()
-        };
-        pixels.max(1.0) as u32
-    }
-
-    pub fn pixel_height(&self) -> u32 {
-        let height = if self.rotate == 90 || self.rotate == 270 {
-            self.width
-        } else {
-            self.height
-        };
-        let pixels = height * self.scale;
-        let nearest = pixels.round();
-        let pixels = if (pixels - nearest).abs() < 1e-3 {
-            nearest
-        } else {
-            pixels.ceil()
-        };
-        pixels.max(1.0) as u32
-    }
-
-    /// The page-to-device transform for the requested bitmap, including the
-    /// `/Rotate` 0/90/180/270 branch.  QA uses it to map page-space boxes into
-    /// the same device pixels the renderer paints.
-    pub fn transform(&self) -> Transform {
-        // pdfium maps the page onto the *requested bitmap*:
-        // CPDF_Page::GetDisplayMatrixForRect builds
-        // `[size_x / width, 0, 0, -size_y / height, 0, size_y]` for an
-        // unrotated page.  A 595.276 x 841.89 page rendered into 596 x 842
-        // therefore scales by 1.0012 and 1.0013 instead of 1.0, which decides
-        // glyph phases and origin rounding at the fractional edges.
-        if self.rotate == 0 {
-            let sx = self.pixel_width() as f32 / self.width;
-            let sy = self.pixel_height() as f32 / self.height;
-            return Transform::from_row(
-                sx,
-                0.0,
-                0.0,
-                -sy,
-                -self.x * sx,
-                (self.y + self.height) * sy,
-            );
-        }
-        // Rotated pages mix the two page axes, so the uniform dpi scale stays
-        // until the rotation branch is measured against pdfium page by page.
-        let scale = self.scale;
-        let left = self.x * scale;
-        let bottom = self.y * scale;
-        let right = (self.x + self.width) * scale;
-        let top = (self.y + self.height) * scale;
-        match self.rotate {
-            90 => Transform::from_row(0.0, scale, scale, 0.0, -bottom, -left),
-            180 => Transform::from_row(-scale, 0.0, 0.0, scale, right, -bottom),
-            _ => Transform::from_row(0.0, -scale, -scale, 0.0, top, right),
-        }
-    }
+/// tiny-skia wants its own transform type; the page geometry lives in
+/// torcular-display so every backend shares it.
+pub fn skia_transform(affine: torcular_display::Affine) -> Transform {
+    Transform::from_row(
+        affine.sx, affine.kx, affine.ky, affine.sy, affine.tx, affine.ty,
+    )
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -256,7 +165,7 @@ pub fn render(list: &DisplayList, viewport: &Viewport) -> Result<Pixmap, RenderE
     // reaches bare paper is applied against transparency, not against white
     // (pdfium leaves the page group's backdrop unpainted until flattening;
     // pdf.js starts from a transparent canvas, canvas.js beginDrawing).
-    let transform = viewport.transform();
+    let transform = skia_transform(viewport.transform());
     let mut canvas = pixmap.as_mut();
     draw_ops(&mut canvas, &list.ops, transform, viewport, None)?;
     flatten_over_white(pixmap)
@@ -287,7 +196,7 @@ pub fn type_map(list: &DisplayList, viewport: &Viewport) -> Result<Pixmap, Rende
         message: format!("cannot allocate a {width}x{height} type map"),
     })?;
     let mut canvas = pixmap.as_mut();
-    let transform = viewport.transform();
+    let transform = skia_transform(viewport.transform());
     for (want, colour) in [
         (TypeKind::Shading, TYPE_SHADING),
         (TypeKind::Vector, TYPE_VECTOR),
@@ -508,7 +417,7 @@ pub fn render_tile(
         message: format!("cannot allocate a {width}x{height} tile"),
     })?;
 
-    let full = viewport.transform();
+    let full = skia_transform(viewport.transform());
     let transform = Transform::from_row(
         full.sx,
         full.ky,
@@ -6883,7 +6792,7 @@ mod tests {
         };
         let viewport = Viewport::from_page_box(&page, 72.0);
         assert_eq!((viewport.pixel_width(), viewport.pixel_height()), (596, 842));
-        let t = viewport.transform();
+        let t = skia_transform(viewport.transform());
         let mut bottom_left = tiny_skia::Point::from_xy(0.0, 0.0);
         t.map_point(&mut bottom_left);
         assert!((bottom_left.x - 0.0).abs() < 1e-3, "{bottom_left:?}");
@@ -8885,7 +8794,7 @@ mod tests {
             scale: 1.0,
             rotate: 0,
         };
-        let transform = viewport.transform();
+        let transform = skia_transform(viewport.transform());
         // Device origins 0.2, 0.8, 1.4 snap to 0, 1, 1.  The 0.6 gap against
         // the snapped 0 exceeds half a pixel, so the middle glyph corrects
         // one pixel towards the right (pdfium AdjustGlyphSpace).
