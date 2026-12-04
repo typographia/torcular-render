@@ -13,6 +13,7 @@ freetype-text = ["dep:torcular-freetype"]
 
 [dependencies]
 torcular-layout = { path = "../torcular-layout" }
+torcular-display = { path = "../torcular-display" }
 torcular-freetype = { path = "../torcular-freetype", optional = true }
 tiny-skia = "0.12"
 png = "0.18"
