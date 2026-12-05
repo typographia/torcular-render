@@ -1,10 +1,11 @@
 [package]
 name = "torcular-render"
-version.workspace = true
-edition.workspace = true
-license.workspace = true
-repository.workspace = true
-rust-version.workspace = true
+description = "CPU raster backend for Torcular display lists: tiny-skia paths, JPEG/JPEG 2000, JBIG2 and CCITT."
+version = "0.1.0"
+edition = "2021"
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/typographia/torcular-render"
+rust-version = "1.88"
 
 [features]
 # Rasterise fill-only text from FreeType LCD bitmaps (pdfium's glyph
@@ -12,19 +13,22 @@ rust-version.workspace = true
 freetype-text = ["dep:torcular-freetype"]
 
 [dependencies]
-torcular-layout = { path = "../torcular-layout" }
-torcular-display = { path = "../torcular-display" }
-torcular-freetype = { path = "../torcular-freetype", optional = true }
-tiny-skia = "0.12"
+torcular-layout = { git = "https://github.com/typographia/torcular-layout.git", rev = "871c3bb0cf1a2235d2edb051755edf430de99b55" }
+torcular-display = { git = "https://github.com/typographia/torcular-display.git", rev = "42d632a716f85ffb95b8811418af9691966c3a80" }
+torcular-freetype = { git = "https://github.com/typographia/torcular-freetype.git", rev = "d762b1b203e2952173fe9c5a2ccc0695a8d33e30", optional = true }
+tiny-skia = { git = "https://github.com/typographia/tiny-skia.git", rev = "7df14f8641efbc712b0c79adf5c05b07b3679fc5" }
 png = "0.18"
 jpeg-decoder = "0.3"
-hayro-jbig2 = { version = "0.4", default-features = false, features = ["std"] }
-hayro-jpeg2000 = { version = "0.5", default-features = false, features = ["std"] }
-# Vendored CCITT Group 3/4 fax decoder (MIT); see vendor/README.md.
-fax = { path = "../../vendor/fax" }
+hayro-jbig2 = { git = "https://github.com/typographia/hayro.git", rev = "67886ea2b5c45c2fafc372d35f9b21e9628e47fc", default-features = false, features = ["std"] }
+hayro-jpeg2000 = { git = "https://github.com/typographia/hayro.git", rev = "67886ea2b5c45c2fafc372d35f9b21e9628e47fc", default-features = false, features = ["std"] }
+# Vendored CCITT Group 3/4 fax decoder (MIT).
+fax = { git = "https://github.com/typographia/fax.git", rev = "02de36bd5949cb8ea3f4e22e5644249334ebf9fa" }
 
-[lints]
-workspace = true
+[lints.rust]
+unsafe_code = "forbid"
+
+[lints.clippy]
+all = { level = "warn", priority = -1 }
 
 [[example]]
 name = "thumbnail_test"
