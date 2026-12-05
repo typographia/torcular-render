@@ -9937,7 +9937,7 @@ mod jpx_cmyk_tests {
             color_space: ImageColorSpace::Cmyk,
             filter: ImageFilter::Jpx,
             data: Arc::new(
-                include_bytes!("../../torcular-content/tests/fixtures/cmyk_magenta.jp2")
+                include_bytes!("../tests/fixtures/cmyk_magenta.jp2")
                     .to_vec(),
             ),
             palette: None,
