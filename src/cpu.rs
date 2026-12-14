@@ -370,7 +370,7 @@ fn device_extents(bbox: Rect, transform: Transform) -> Option<(f32, f32, f32, f3
 /// Every group composite inside the page has already been resolved against
 /// the page's real backdrop, so this is a plain source-over of the whole
 /// page: the paper is only materialised at the end.
-fn flatten_over_white(pixmap: Pixmap) -> Result<Pixmap, RenderError> {
+pub(crate) fn flatten_over_white(pixmap: Pixmap) -> Result<Pixmap, RenderError> {
     let (width, height) = (pixmap.width(), pixmap.height());
     let mut flat = Pixmap::new(width, height).ok_or_else(|| RenderError {
         message: format!("cannot allocate a {width}x{height} page"),
@@ -456,6 +456,129 @@ pub fn render_tile(
     flatten_over_white(tile)
 }
 
+/// Renders one horizontal band of `list` into `output`, using the page's
+/// original transform so the band's rows are byte-identical to [`render`].
+///
+/// [`render_tile`] translates the transform by the tile origin, which rounds
+/// sub-pixel coordinates at a different f32 magnitude and can shift analytic
+/// antialiasing by one coverage step at a tile edge.  That is fine for a
+/// viewer's independently composited tiles, but a progressive job must stitch
+/// its bands into one bitmap that equals the synchronous render, so here the
+/// page transform is left untouched: the band is painted into a cleared
+/// full-page scratch pixmap with a device-space cull rectangle and the rows
+/// are copied out.  Ops whose device bounds cannot reach the band are skipped
+/// with the same margin the tiled renderer uses; every op that can touch the
+/// band is drawn in display-list order, so each row is exactly what the
+/// one-shot render produces.
+pub(crate) fn render_band_into(
+    scratch: &mut Pixmap,
+    output: &mut Pixmap,
+    list: &DisplayList,
+    viewport: &Viewport,
+    y: u32,
+    rows: u32,
+) -> Result<(), RenderError> {
+    let width = viewport.pixel_width();
+    if width == 0 || rows == 0 || y >= output.height() {
+        return Ok(());
+    }
+    scratch.fill(Color::TRANSPARENT);
+    let transform = skia_transform(viewport.transform());
+    let clip = DeviceClip {
+        x: 0.0,
+        y: y as f32,
+        width: width as f32,
+        height: rows as f32,
+    };
+    draw_ops_culled(
+        &mut scratch.as_mut(),
+        &list.ops,
+        transform,
+        viewport,
+        None,
+        Some(clip),
+        true,
+    )?;
+    let row_bytes = width as usize * 4;
+    let rows = rows.min(output.height() - y);
+    for row in 0..rows as usize {
+        let offset = (y as usize + row) * row_bytes;
+        output.data_mut()[offset..offset + row_bytes]
+            .copy_from_slice(&scratch.data()[offset..offset + row_bytes]);
+    }
+    Ok(())
+}
+
+/// A page split into horizontal bands.  This is the one scheduling shape the
+/// parallel renderer and the progressive [`crate::RenderJob`] share: both
+/// derive every band's `(y, rows)` range from it, so they cannot disagree on
+/// where a band starts.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct BandSchedule {
+    height: u32,
+    band_height: u32,
+    count: u32,
+}
+
+impl BandSchedule {
+    /// Splits `height` rows into at most `bands` near-equal bands.  A zero
+    /// height produces an empty schedule.
+    pub fn from_count(height: u32, bands: u32) -> Self {
+        if height == 0 {
+            return Self {
+                height,
+                band_height: 0,
+                count: 0,
+            };
+        }
+        let bands = bands.max(1).min(height);
+        let band_height = height.div_ceil(bands);
+        let count = height.div_ceil(band_height);
+        Self {
+            height,
+            band_height,
+            count,
+        }
+    }
+
+    /// Splits `height` rows into bands of at most `band_height` rows.
+    pub fn from_band_height(height: u32, band_height: u32) -> Self {
+        let band_height = band_height.max(1);
+        let count = if height == 0 {
+            0
+        } else {
+            height.div_ceil(band_height)
+        };
+        Self {
+            height,
+            band_height,
+            count,
+        }
+    }
+
+    pub fn count(&self) -> u32 {
+        self.count
+    }
+
+    pub fn band_height(&self) -> u32 {
+        self.band_height
+    }
+
+    /// The `(y, rows)` range of band `index`, or `None` past the last band.
+    pub fn band(&self, index: u32) -> Option<(u32, u32)> {
+        if index >= self.count {
+            return None;
+        }
+        let y = index * self.band_height;
+        let rows = self.band_height.min(self.height - y);
+        if rows == 0 {
+            None
+        } else {
+            Some((y, rows))
+        }
+    }
+}
+
 /// Rasterises one page in horizontal bands on native threads.  Each band is
 /// produced by render_tile, so the display list and per-op work are unchanged;
 /// only scheduling is parallel.  threads is clamped to the page height and to
@@ -477,18 +600,16 @@ pub fn render_parallel(
     let mut output = Pixmap::new(width, height).ok_or_else(|| RenderError {
         message: format!("cannot allocate a {width}x{height} pixmap"),
     })?;
-    let band = height.div_ceil(threads as u32);
+    let schedule = BandSchedule::from_count(height, threads as u32);
     // Image caches are thread-local; split the budget so N bands cannot
     // multiply the configured image memory by N.
     let image_budget = image_cache_budget().max(1) / threads;
     std::thread::scope(|scope| {
         let mut handles = Vec::new();
-        for index in 0..threads {
-            let y = index as u32 * band;
-            if y >= height {
+        for index in 0..schedule.count() {
+            let Some((y, rows)) = schedule.band(index) else {
                 break;
-            }
-            let rows = band.min(height - y);
+            };
             handles.push((
                 y,
                 scope.spawn(move || {
@@ -871,7 +992,7 @@ fn gray_premultiplied(pixmap: &mut Pixmap) {
 /// Device position of one tile of a tiling pattern.
 ///
 /// Every cell is placed at its own pattern-space origin `(col * XStep,
-/// row * YStep)`, transformed to the device and rounded to the pixel — the
+/// row * YStep)`, transformed to the device and rounded to the pixel 鈥?the
 /// rule pdfium's EmbedPDF branch landed in cpdf_rendertiling.cpp:187-235
 /// ("every cell is placed at its own position, rounded to the pixel").
 ///
@@ -1601,7 +1722,7 @@ fn draw_op(
                 // CStretchEngine::Start (cstretchengine.cpp:310) force-enables
                 // bilinear by geometry: dest_height / 8 < src_w * src_h /
                 // dest_width (integer divisions).  It only matters on the
-                // magnify axis — a minify axis keeps the area filter.
+                // magnify axis 鈥?a minify axis keeps the area filter.
                 let interpolate = image.interpolate
                     || pdfium_forces_bilinear(
                         dest_w,
@@ -1960,13 +2081,12 @@ fn draw_op(
             // pdfium's final matrix (cpdf_rendershading.cpp:1062) =
             // mtMatrix * buffer.GetMatrix() where mtMatrix =
             // pattern_to_form * mtObj2Device and the buffer matrix carries
-            // the SAME device transform mtObj2Device already contains —
-            // row-vector products, so the inverse chain the pixel walks is
+            // the SAME device transform mtObj2Device already contains 鈥?            // row-vector products, so the inverse chain the pixel walks is
             // buffer^-1 * device^-1 * ctm^-1 * parent^-1 * Matrix^-1: the
             // device transform applies TWICE.  The recorded shading matrix
             // here is Matrix*ctm (pattern -> page); the viewport rides in
             // `transform`, so on the page canvas the pdfium-faithful
-            // inverse is matrix^-1 * transform^-1 * transform^-1 — the
+            // inverse is matrix^-1 * transform^-1 * transform^-1 鈥?the
             // transform pre-concated twice.  Sub-canvases (tiling cells,
             // groups) render with their recorded matrix + one transform,
             // which is what matches pdfium's degenerate tiling-nested
@@ -2772,7 +2892,7 @@ const PDFIUM_STRETCH_MAX_PIXELS: u64 = 16 << 20;
 /// pdfium's geometric force-bilinear rule (CStretchEngine::
 /// UseInterpolateBilinear, cstretchengine.cpp:127-134): bilinear unless
 /// /Interpolate already set it, evaluated per stretch with the DEST rect
-/// dimensions — `dest_height / 8 < src_width * src_height / dest_width`,
+/// dimensions 鈥?`dest_height / 8 < src_width * src_height / dest_width`,
 /// both integer divisions.
 fn pdfium_forces_bilinear(dest_w: u32, dest_h: u32, src_w: u32, src_h: u32) -> bool {
     dest_w != 0
@@ -3717,7 +3837,7 @@ fn decode_image_cached(
 /// embedded in a letter-size page decodes to a 400 MB transient that
 /// spikes the reader's RSS past any sane bound (the fuzz campaign's
 /// load/render OOM findings, 2026-11-11).  pdfium draws such images when
-/// the host allocator allows; the bounded-memory reader skips them — the
+/// the host allocator allows; the bounded-memory reader skips them 鈥?the
 /// drawn page shows white where the image would be.
 pub const IMAGE_DECODE_BUDGET_BYTES: u64 = 256 * 1024 * 1024;
 
@@ -3752,7 +3872,7 @@ fn image_decode_over_budget(bytes: u64, pixels: u64) -> bool {
     over
 }
 
-/// The declared component count of the base image — the /Matte validity
+/// The declared component count of the base image 鈥?the /Matte validity
 /// gate compares the matte array length against this (pdfium
 /// CPDF_DIB::StartLoadMask, cpdf_dib.cpp:880: `pMatte->size() == components_`).
 fn image_component_count(image: &ImageData) -> usize {
@@ -4000,7 +4120,7 @@ fn draw_smask_image_exact(
             Some(resampled) => Some(resampled),
             // The stretch's None is the 1:1 passthrough; the caller's rect
             // is at least 1x1, so a None with mismatched sizes cannot
-            // happen — clone keeps the exact pixels.
+            // happen 鈥?clone keeps the exact pixels.
             None => {
                 if pixmap.width() == dest_w && pixmap.height() == dest_h {
                     Some(pixmap.clone())
@@ -4470,7 +4590,7 @@ fn decode_jpeg(
     }
     // Thumbnail paths set a decode cap; request it as the target size so
     // the decoder picks the coarsest IDCT scale (1/1..1/8, libjpeg-style)
-    // whose output still covers the cap — the 48 MB transient of a
+    // whose output still covers the cap 鈥?the 48 MB transient of a
     // 4000x3000 photograph collapses to the 1/4 or 1/8 coefficient set.
     if let Some(cap) = cap {
         let _ = decoder.scale(u16::try_from(cap).unwrap_or(u16::MAX), u16::try_from(cap).unwrap_or(u16::MAX));
@@ -5616,7 +5736,7 @@ fn mark_corner(point: Point, corners: &[(i64, i64); 4], seen: &mut [bool; 4]) ->
 /// transform can paint a path whose coordinates are astronomically large;
 /// such coordinates saturate the scan converter's fixed-point conversion
 /// (tiny_skia edge builder, `fdot6_safe`) and break its invariants, and
-/// nothing beyond +-1e6 points can land on a tile anyway — the visible
+/// nothing beyond +-1e6 points can land on a tile anyway 鈥?the visible
 /// result of dropping the segment is a no-op, matching pdfium's skip of
 /// degenerate geometry.
 const MAX_RASTER_COORD: f32 = 1.0e6;
@@ -8249,7 +8369,7 @@ mod tests {
     }
 
     /// Verifies that a gradient with a non-identity fill transform (Y-flip)
-    /// still produces correct colours — matching pdfium's rendering where
+    /// still produces correct colours 鈥?matching pdfium's rendering where
     /// the gradient axis direction accounts for the flip.
     /// 2048-stop gradient with Y-flip: same as above but with many stops,
     /// exercising the general Gradient stage (not EvenlySpaced2StopGradient).
@@ -8259,7 +8379,7 @@ mod tests {
         let stops: Vec<(f32, [f32; 4])> = (0..n)
             .map(|i| {
                 let t = i as f32 / (n - 1) as f32;
-                // Simple red→blue interpolation
+                // Simple red鈫抌lue interpolation
                 let r = 1.0 - t;
                 let b = t;
                 (t, [r, 0.0, b, 1.0])
@@ -8316,7 +8436,7 @@ mod tests {
 
     #[test]
     fn gradient_with_y_flip_transform_produces_correct_colours() {
-        // Gradient from (50, 50) to (450, 465) in µpt (PDF user space, Y-up)
+        // Gradient from (50, 50) to (450, 465) in 碌pt (PDF user space, Y-up)
         let list = DisplayList {
             ops: vec![DrawOp::Shading {
                 bbox: Rect::new(0, 0, 500_000_000, 500_000_000),
@@ -8341,7 +8461,7 @@ mod tests {
                 blend: crate::BlendMode::Normal,
             }],
         };
-        // Viewport transform includes the Y-flip: maps µpt to device pixels (Y-down)
+        // Viewport transform includes the Y-flip: maps 碌pt to device pixels (Y-down)
         let viewport = Viewport {
             x: 0.0,
             y: 0.0,
@@ -8364,9 +8484,9 @@ mod tests {
             "at x=55: r={} b={}; at x=445: r={} b={}",
             r_start, b_start, r_end, b_end
         );
-        // At the start of the gradient (x≈50), red dominates
+        // At the start of the gradient (x鈮?0), red dominates
         assert!(r_start > b_start, "start should be red-dominant");
-        // At the end of the gradient (x≈450), blue dominates
+        // At the end of the gradient (x鈮?50), blue dominates
         assert!(b_end > r_end, "end should be blue-dominant");
     }
 
