@@ -638,6 +638,37 @@ pub fn render_parallel(
     Ok(output)
 }
 
+/// Encodes straight RGBA8 pixels as a PNG with the workspace's canonical
+/// encoder settings.  The same encoder backs [`write_png`], so callers that
+/// hold raw pixels (image extraction) reuse it instead of linking a second
+/// PNG writer.
+pub fn encode_png(width: u32, height: u32, rgba: &[u8]) -> Result<Vec<u8>, RenderError> {
+    let expected = u64::from(width) * u64::from(height) * 4;
+    if rgba.len() as u64 != expected {
+        return Err(RenderError {
+            message: format!(
+                "png: {width}x{height} needs {expected} bytes, got {}",
+                rgba.len()
+            ),
+        });
+    }
+    let mut bytes = Vec::new();
+    {
+        let mut encoder = png::Encoder::new(&mut bytes, width, height);
+        encoder.set_color(png::ColorType::Rgba);
+        encoder.set_depth(png::BitDepth::Eight);
+        let mut writer = encoder.write_header().map_err(|error| RenderError {
+            message: format!("png: {error}"),
+        })?;
+        writer
+            .write_image_data(rgba)
+            .map_err(|error| RenderError {
+                message: format!("png: {error}"),
+            })?;
+    }
+    Ok(bytes)
+}
+
 pub fn write_png(pixmap: &Pixmap, path: &Path) -> Result<(), RenderError> {
     write_png_with_speed(pixmap, path, false)
 }
@@ -4248,7 +4279,16 @@ fn decode_stencil_pixels(stencil: &ImageData) -> Option<Pixmap> {
     Some(pixmap)
 }
 
-fn decode_image(image: &ImageData, intent: u8, bpc: Bpc) -> Option<Pixmap> {
+/// Decodes an image XObject to straight (unpremultiplied) RGBA8, applying the
+/// same codec, `/Decode`, colour, `/SMask`, `/Mask` and `/Matte` steps the
+/// rasteriser runs before it premultiplies for tiny-skia.  This is the single
+/// image-decoding path: callers that need pixels outside a page render (for
+/// example image extraction) use it instead of their own decoder.
+pub fn decode_image_pixels(
+    image: &ImageData,
+    intent: u8,
+    bpc: Bpc,
+) -> Option<(u32, u32, Vec<u8>)> {
     // The budget check runs before any allocation, from the declared
     // dimensions alone: w*h*4 with u64 math (the corrupt-dims corpus has
     // inputs declaring near-u32 sizes that would overflow u32 math).
@@ -4308,6 +4348,11 @@ fn decode_image(image: &ImageData, intent: u8, bpc: Bpc) -> Option<Pixmap> {
             }
         }
     }
+    Some((width, height, rgba))
+}
+
+fn decode_image(image: &ImageData, intent: u8, bpc: Bpc) -> Option<Pixmap> {
+    let (width, height, mut rgba) = decode_image_pixels(image, intent, bpc)?;
     // tiny-skia bitmaps are premultiplied.  Decoders emit straight alpha, so
     // fold the colour channels down here; with an /SMask the alpha can be
     // partial and an unpremultiplied source composites as garbage.
