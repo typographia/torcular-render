@@ -154,3 +154,16 @@ mod tests {
         assert!(bytes < 1_500_000, "{bytes}");
     }
 }
+
+use torcular_display::{Bpc, ImageData, ImageRasterizer};
+
+/// The CPU rasteriser as an [`ImageRasterizer`]: one implementation of the
+/// codec path, shared by page rendering and by image extraction hosts.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct CpuImageRasterizer;
+
+impl ImageRasterizer for CpuImageRasterizer {
+    fn decode(&self, image: &ImageData, intent: u8, bpc: Bpc) -> Option<(u32, u32, Vec<u8>)> {
+        cpu::decode_image_pixels(image, intent, bpc)
+    }
+}
