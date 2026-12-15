@@ -659,6 +659,17 @@ pub fn write_png_with_speed(
         message: format!("{}: {error}", path.display()),
     })?;
     let writer = std::io::BufWriter::new(file);
+    write_png_with_speed_to(pixmap, writer, fast).map_err(|error| RenderError {
+        message: format!("{}: {}", path.display(), error.message),
+    })
+}
+
+/// PNG encoding into any sink, so hosts can return bytes instead of a file.
+pub fn write_png_with_speed_to<W: std::io::Write>(
+    pixmap: &Pixmap,
+    writer: W,
+    fast: bool,
+) -> Result<(), RenderError> {
     let mut encoder = png::Encoder::new(writer, pixmap.width(), pixmap.height());
     encoder.set_color(png::ColorType::Rgba);
     encoder.set_depth(png::BitDepth::Eight);
@@ -666,12 +677,12 @@ pub fn write_png_with_speed(
         encoder.set_compression(png::Compression::Fast);
     }
     let mut writer = encoder.write_header().map_err(|error| RenderError {
-        message: format!("{}: {error}", path.display()),
+        message: format!("png header: {error}"),
     })?;
     writer
         .write_image_data(pixmap.data())
         .map_err(|error| RenderError {
-            message: format!("{}: {error}", path.display()),
+            message: format!("png data: {error}"),
         })?;
     Ok(())
 }
