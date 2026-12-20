@@ -2983,6 +2983,27 @@ fn stretch_weights_with(
 /// Resample a premultiplied RGBA pixmap to `dest_w` x `dest_h` the way
 /// pdfium does (rows first, then columns).  Returns `None` when no
 /// resampling is needed or the destination is too large to buffer.
+
+fn stretch_weights_cached(
+    dest_len: usize,
+    src_len: usize,
+    interpolate: bool,
+) -> Arc<Vec<Vec<StretchWeight>>> {
+    let key = (dest_len, src_len, interpolate);
+    STRETCH_WEIGHTS.with(|cache| {
+        let mut cache = cache.borrow_mut();
+        if let Some(weights) = cache.get(&key) {
+            return Arc::clone(weights);
+        }
+        if cache.len() >= STRETCH_WEIGHT_CACHE {
+            cache.clear();
+        }
+        let weights = Arc::new(stretch_weights_with(dest_len, src_len, interpolate));
+        cache.insert(key, Arc::clone(&weights));
+        weights
+    })
+}
+
 fn pdfium_stretch(
     pixmap: PixmapRef,
     dest_w: u32,
@@ -3002,8 +3023,8 @@ fn pdfium_stretch(
     }
     let src = pixmap.data();
     let src_stride = pixmap.width() as usize * 4;
-    let weights_y = stretch_weights_with(dest_h as usize, src_h, interpolate);
-    let weights_x = stretch_weights_with(dest_w as usize, src_w, interpolate);
+    let weights_y = stretch_weights_cached(dest_h as usize, src_h, interpolate);
+    let weights_x = stretch_weights_cached(dest_w as usize, src_w, interpolate);
     // Nearest-neighbour magnification has one exact tap per axis; copy the
     // source pixels directly instead of running two weighted passes.
     if weights_y.iter().all(|weights| weights.len() == 1 && weights[0].1 == 1 << 16)
@@ -3193,6 +3214,17 @@ thread_local! {
     /// into a 100-pixel sidebar tile otherwise.
     static IMAGE_DECODE_CAP: Cell<Option<u32>> = const { Cell::new(None) };
 }
+
+thread_local! {
+    /// Stretch weight tables keyed by (destination length, source length,
+    /// interpolate).  A page can place thousands of images that share a
+    /// handful of source sizes, so rebuilding the same table per placement
+    /// (f64 area/weight math) is pure work.  Bounded and cleared as a whole.
+    static STRETCH_WEIGHTS: RefCell<HashMap<(usize, usize, bool), Arc<Vec<Vec<StretchWeight>>>>> =
+        RefCell::new(HashMap::new());
+}
+
+const STRETCH_WEIGHT_CACHE: usize = 512;
 
 /// Runs `f` with a decoded-image dimension cap (largest dimension, in
 /// pixels).  Applies only to decodes inside `f`; the page-render paths
