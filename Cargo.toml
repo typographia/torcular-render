@@ -5,7 +5,7 @@ version = "0.1.0"
 edition = "2021"
 license = "MIT OR Apache-2.0"
 repository = "https://github.com/typographia/torcular-render"
-rust-version = "1.88"
+rust-version = "1.89"
 
 [features]
 # Rasterise fill-only text from FreeType LCD bitmaps (pdfium's glyph
@@ -19,8 +19,8 @@ torcular-freetype = { git = "https://github.com/typographia/torcular-freetype.gi
 tiny-skia = { git = "https://github.com/typographia/tiny-skia.git", rev = "7df14f8641efbc712b0c79adf5c05b07b3679fc5" }
 png = "0.18"
 jpeg-decoder = "0.3"
-hayro-jbig2 = { git = "https://github.com/typographia/hayro.git", rev = "67886ea2b5c45c2fafc372d35f9b21e9628e47fc", default-features = false, features = ["std"] }
-hayro-jpeg2000 = { git = "https://github.com/typographia/hayro.git", rev = "67886ea2b5c45c2fafc372d35f9b21e9628e47fc", default-features = false, features = ["std"] }
+hayro-jbig2 = { git = "https://github.com/typographia/hayro.git", rev = "67886ea2b5c45c2fafc372d35f9b21e9628e47fc", default-features = false, features = ["std", "simd"] }
+hayro-jpeg2000 = { git = "https://github.com/typographia/hayro.git", rev = "67886ea2b5c45c2fafc372d35f9b21e9628e47fc", default-features = false, features = ["std", "simd"] }
 # Vendored CCITT Group 3/4 fax decoder (MIT).
 fax = { git = "https://github.com/typographia/fax.git", rev = "02de36bd5949cb8ea3f4e22e5644249334ebf9fa" }
 

@@ -2622,6 +2622,121 @@ fn draw_op(
             } else {
                 build_path(segments).unwrap_or_else(|| rect_path(*bbox))
             };
+            // A clip mask is page-sized (tiny-skia requires Mask and Pixmap
+            // to match), so the old path costs O(clips * page area): the
+            // allocation, the zeroing and any parent/child combine each walk
+            // the whole page.  A figure built from thousands of cell clips
+            // spends almost all of its render time there.
+            //
+            // When the clip has one normal-blend paint under it (the common
+            // `clip -> clip -> image` cell), the masked result is one
+            // premultiplied layer, so rendering it into a pixmap sized to
+            // the clip bounds and compositing that back with SourceOver is
+            // exact: `(paint * mask) over backdrop` is the same either way.
+            // The buffer then costs only the clip area.  An integral
+            // rectangular clip needs no mask at all (pdfium clips it
+            // without AA), and a rectangle covering the canvas is a no-op.
+            let rect_clip = if stroke.is_none() {
+                clip_device_rect(segments, *bbox, transform, canvas.width(), canvas.height())
+            } else {
+                None
+            };
+            let bounds_clip = if stroke.is_none() {
+                clip_device_bounds(*bbox, transform, canvas.width(), canvas.height())
+            } else {
+                None
+            };
+            if let Some(rect) = bounds_clip {
+                let rule = if *even_odd {
+                    FillRule::EvenOdd
+                } else {
+                    FillRule::Winding
+                };
+                let left = rect.left().round() as i32;
+                let top = rect.top().round() as i32;
+                let rect_w = (rect.width().round() as u32).min(canvas.width());
+                let rect_h = (rect.height().round() as u32).min(canvas.height());
+                if rect_w > 0 && rect_h > 0 {
+                    let covers = left == 0
+                        && top == 0
+                        && rect_w == canvas.width()
+                        && rect_h == canvas.height();
+                    if mask.is_none() && covers && rect_clip.is_some() {
+                        draw_ops_culled(canvas, ops, transform, viewport, None, clip, root)?;
+                        return Ok(());
+                    }
+                    let area = u64::from(rect_w) * u64::from(rect_h);
+                    let canvas_area = u64::from(canvas.width()) * u64::from(canvas.height());
+                    let affordable =
+                        area.saturating_mul(4) <= canvas_area && area.saturating_mul(4) <= 16 * 1024 * 1024;
+                    let single = single_normal_leaf(ops);
+                    if mask.is_none() && single && affordable {
+                        let mut cropped =
+                            Pixmap::new(rect_w, rect_h).ok_or_else(|| RenderError {
+                                message: "cannot allocate a cropped clip".to_string(),
+                            })?;
+                        let offset = Transform::from_row(
+                            transform.sx,
+                            transform.ky,
+                            transform.kx,
+                            transform.sy,
+                            transform.tx - left as f32,
+                            transform.ty - top as f32,
+                        );
+                        let region = Some(DeviceClip {
+                            x: 0.0,
+                            y: 0.0,
+                            width: rect_w as f32,
+                            height: rect_h as f32,
+                        });
+                        let cropped_mask;
+                        match rect_clip {
+                            Some(_) => {
+                                draw_ops_culled(
+                                    &mut cropped.as_mut(),
+                                    ops,
+                                    offset,
+                                    viewport,
+                                    None,
+                                    region,
+                                    root,
+                                )?;
+                            }
+                            None => {
+                                let mut local = Mask::new(rect_w, rect_h).ok_or_else(|| {
+                                    RenderError {
+                                        message: "cannot allocate a cropped clip mask".to_string(),
+                                    }
+                                })?;
+                                mask_fill_path_with_aa(&mut local, &clip_path, rule, true, offset);
+                                cropped_mask = local;
+                                draw_ops_culled(
+                                    &mut cropped.as_mut(),
+                                    ops,
+                                    offset,
+                                    viewport,
+                                    Some(&cropped_mask),
+                                    region,
+                                    root,
+                                )?;
+                            }
+                        }
+                        canvas.draw_pixmap(
+                            left,
+                            top,
+                            cropped.as_ref(),
+                            &PixmapPaint {
+                                opacity: 1.0,
+                                blend_mode: tiny_skia::BlendMode::SourceOver,
+                                quality: tiny_skia::FilterQuality::Nearest,
+                            },
+                            Transform::identity(),
+                            None,
+                        );
+                        return Ok(());
+                    }
+                }
+            }
             let mut local =
                 Mask::new(canvas.width(), canvas.height()).ok_or_else(|| RenderError {
                     message: "cannot allocate a clip mask".to_string(),
@@ -3664,10 +3779,13 @@ fn decode_image_cached(
             // document; only a still-live source buffer makes the hit valid.
             entry.data.upgrade().map(|_| entry.pixmap.clone())
         });
-        if hit.is_some() {
-            cache.order.retain(|entry| *entry != key);
-            cache.order.push_back(key);
-        } else if cache.entries.remove(&key).is_some() {
+        // Do not rewrite the eviction order on a hit.  A page can reference
+        // thousands of images and a zoom re-walks them all; the old
+        // `order.retain(...) + push_back` made every hit O(cache size), so a
+        // 12k-image page spent seconds in the cache on each re-render.
+        // Eviction is now insertion-order (FIFO); it is only a performance
+        // cache, and the bounded budget still holds.
+        if hit.is_none() && cache.entries.remove(&key).is_some() {
             // Stale entry: drop it so it cannot grow the budget forever.
             cache.order.retain(|entry| *entry != key);
         }
@@ -5416,17 +5534,64 @@ fn image_device_transform(
 
 /// The integral device rect a rectangular clip collapses to, or `None` when
 /// the clip is a general path (which needs a coverage mask).
-fn clip_device_rect(
-    segments: &[PathSegment],
+/// Whether a clipped subtree is exactly one normal-blend paint (possibly
+/// behind further clips).  Then the clip's mask multiplies one premultiplied
+/// layer, so `(paint * mask) over backdrop` equals rendering the paint into a
+/// cropped buffer, masking it, and compositing that buffer back.
+fn single_normal_leaf(ops: &[DrawOp]) -> bool {
+    fn leaves(ops: &[DrawOp]) -> Option<usize> {
+        let mut count = 0usize;
+        for op in ops {
+            let n = match op {
+                // A path that is both filled and stroked paints twice, so a
+                // single clip mask would land between the two layers instead
+                // of before both; keep those on the Mask path.
+                DrawOp::Path {
+                    blend,
+                    fill,
+                    stroke,
+                    ..
+                } => {
+                    if *blend != crate::BlendMode::Normal
+                        || (fill.is_some() && stroke.is_some())
+                    {
+                        return None;
+                    }
+                    1
+                }
+                DrawOp::Glyph { blend, .. }
+                | DrawOp::GlyphRun { blend, .. }
+                | DrawOp::Image { blend, .. }
+                | DrawOp::Shading { blend, .. }
+                | DrawOp::TilingPattern { blend, .. } => {
+                    if *blend != crate::BlendMode::Normal {
+                        return None;
+                    }
+                    1
+                }
+                DrawOp::Clip { ops, .. } => leaves(ops)?,
+                DrawOp::Group { .. }
+                | DrawOp::CmykGroup { .. }
+                | DrawOp::SoftMask { .. }
+                | DrawOp::StencilMask { .. } => return None,
+            };
+            count += n;
+            if count > 1 {
+                return None;
+            }
+        }
+        Some(count)
+    }
+    leaves(ops) == Some(1)
+}
+
+fn clip_device_bounds(
     bbox: Rect,
     transform: Transform,
     width: u32,
     height: u32,
 ) -> Option<tiny_skia::Rect> {
     if bbox.width() <= 0 || bbox.height() <= 0 {
-        return None;
-    }
-    if !segments.is_empty() && !is_axis_aligned_rectangle(segments, bbox) {
         return None;
     }
     let mut min_x = f32::INFINITY;
@@ -5455,6 +5620,19 @@ fn clip_device_rect(
         return None;
     }
     tiny_skia::Rect::from_ltrb(left, top, right, bottom)
+}
+
+fn clip_device_rect(
+    segments: &[PathSegment],
+    bbox: Rect,
+    transform: Transform,
+    width: u32,
+    height: u32,
+) -> Option<tiny_skia::Rect> {
+    if !segments.is_empty() && !is_axis_aligned_rectangle(segments, bbox) {
+        return None;
+    }
+    clip_device_bounds(bbox, transform, width, height)
 }
 
 /// pdfium fills a path that is a rectangle in device space by snapping it to

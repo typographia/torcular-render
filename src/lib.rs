@@ -21,6 +21,11 @@ pub use cpu::render_parallel;
 pub use torcular_display::*;
 pub use torcular_display::{cmyk, cmyk_icc, icc};
 
+/// The raster container every page render returns.  Re-exported so adapters
+/// can consume a finished pixmap (`Pixmap::take`) instead of copying its
+/// bytes through an intermediate buffer.
+pub use tiny_skia::Pixmap;
+
 /// The only interface a raster backend needs to implement.
 pub trait RenderBackend {
     type Error;
