@@ -1193,6 +1193,10 @@ fn blit_glyph_mask(
     let mask_data = mask.data();
     let stride = canvas_width as usize;
     let pixels = canvas.pixels_mut();
+    let premul_red = red * alpha * 255.0;
+    let premul_green = green * alpha * 255.0;
+    let premul_blue = blue * alpha * 255.0;
+    let alpha_255 = alpha * 255.0;
     for y in start_y..end_y {
         let mask_row = (y - origin_y) as usize * mask_width as usize;
         let pixel_row = y as usize * stride;
@@ -1201,15 +1205,23 @@ fn blit_glyph_mask(
             if coverage == 0 {
                 continue;
             }
-            let coverage_factor = f32::from(coverage) * (1.0 / 255.0);
-            let scaled_alpha = alpha * coverage_factor;
-            let to_u8 = |value: f32| (value * 255.0 + 0.5) as u8;
-            let source_red = to_u8(red * scaled_alpha);
-            let source_green = to_u8(green * scaled_alpha);
-            let source_blue = to_u8(blue * scaled_alpha);
-            let source_alpha = to_u8(scaled_alpha);
-            let inverse = 1.0 - f32::from(source_alpha) * (1.0 / 255.0);
+            let coverage = f32::from(coverage);
+            let source_red = (premul_red * coverage * (1.0 / 255.0) + 0.5) as u8;
+            let source_green = (premul_green * coverage * (1.0 / 255.0) + 0.5) as u8;
+            let source_blue = (premul_blue * coverage * (1.0 / 255.0) + 0.5) as u8;
+            let source_alpha = (alpha_255 * coverage * (1.0 / 255.0) + 0.5) as u8;
             let pixel = &mut pixels[pixel_row + x as usize];
+            if source_alpha == 255 {
+                *pixel = PremultipliedColorU8::from_rgba(
+                    source_red,
+                    source_green,
+                    source_blue,
+                    255,
+                )
+                .unwrap_or(PremultipliedColorU8::TRANSPARENT);
+                continue;
+            }
+            let inverse = 1.0 - f32::from(source_alpha) * (1.0 / 255.0);
             let over_r = f32::from(source_red) * (1.0 / 255.0)
                 + f32::from(pixel.red()) * (1.0 / 255.0) * inverse;
             let over_g = f32::from(source_green) * (1.0 / 255.0)
@@ -1219,10 +1231,10 @@ fn blit_glyph_mask(
             let over_a = f32::from(source_alpha) * (1.0 / 255.0)
                 + f32::from(pixel.alpha()) * (1.0 / 255.0) * inverse;
             *pixel = PremultipliedColorU8::from_rgba(
-                to_u8(over_r),
-                to_u8(over_g),
-                to_u8(over_b),
-                to_u8(over_a),
+                (over_r * 255.0 + 0.5) as u8,
+                (over_g * 255.0 + 0.5) as u8,
+                (over_b * 255.0 + 0.5) as u8,
+                (over_a * 255.0 + 0.5) as u8,
             )
             .unwrap_or(PremultipliedColorU8::TRANSPARENT);
         }
