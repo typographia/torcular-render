@@ -1093,10 +1093,18 @@ fn glyph_bitmap_matrix(device: Transform, rotated_page: bool) -> [f64; 4] {
 /// Cached raster of one fill-only glyph outline.  After `glyph_run_shifts`
 /// every bitmap-path glyph origin lands on an integer device pixel, so the
 /// glyph's raster relative to that origin is identical wherever it appears at
-/// the same scale, rotation and colour.  `left`/`top` are the integer offset
-/// of the pixmap from the snapped origin.
+/// the same scale and rotation.  `left`/`top` are the integer offset from the
+/// snapped origin.  Unclipped glyphs cache the coverage mask (one byte per
+/// pixel, shared across fill colours and pages); a masked draw keeps the
+/// pre-tinted pixmap so the outer clip mask can be applied in one blit.
 struct GlyphCacheEntry {
     pixmap: Arc<Pixmap>,
+    left: i32,
+    top: i32,
+}
+
+struct GlyphMaskEntry {
+    mask: Mask,
     left: i32,
     top: i32,
 }
@@ -1114,12 +1122,117 @@ struct GlyphCacheKey {
     a: u32,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+struct GlyphMaskKey {
+    shape: u64,
+    sx: u32,
+    ky: u32,
+    kx: u32,
+    sy: u32,
+}
+
+struct GlyphCaches {
+    masks: HashMap<GlyphMaskKey, Arc<GlyphMaskEntry>>,
+    colored: HashMap<GlyphCacheKey, Arc<GlyphCacheEntry>>,
+    bytes: usize,
+}
+
+impl GlyphCaches {
+    fn clear(&mut self) {
+        self.masks.clear();
+        self.colored.clear();
+        self.bytes = 0;
+    }
+
+    fn reserve(&mut self, bytes: usize) {
+        if self.bytes.saturating_add(bytes) > GLYPH_CACHE_BYTES {
+            self.clear();
+        }
+    }
+}
+
 thread_local! {
-    static GLYPH_CACHE: RefCell<(HashMap<GlyphCacheKey, Arc<GlyphCacheEntry>>, usize)> =
-        RefCell::new((HashMap::new(), 0));
+    static GLYPH_CACHE: RefCell<GlyphCaches> = RefCell::new(GlyphCaches {
+        masks: HashMap::new(),
+        colored: HashMap::new(),
+        bytes: 0,
+    });
 }
 
 const GLYPH_CACHE_BYTES: usize = 8 * 1024 * 1024;
+
+fn blit_glyph_mask(
+    canvas: &mut tiny_skia::PixmapMut<'_>,
+    mask: &Mask,
+    left: i32,
+    top: i32,
+    snapped_x: i32,
+    snapped_y: i32,
+    fill: [f32; 4],
+) {
+    let canvas_width = canvas.width() as i32;
+    let canvas_height = canvas.height() as i32;
+    let origin_x = snapped_x + left;
+    let origin_y = snapped_y + top;
+    let mask_width = mask.width() as i32;
+    let mask_height = mask.height() as i32;
+    let start_x = origin_x.max(0);
+    let start_y = origin_y.max(0);
+    let end_x = (origin_x + mask_width).min(canvas_width);
+    let end_y = (origin_y + mask_height).min(canvas_height);
+    if start_x >= end_x || start_y >= end_y {
+        return;
+    }
+    let red = fill[0].clamp(0.0, 1.0);
+    let green = fill[1].clamp(0.0, 1.0);
+    let blue = fill[2].clamp(0.0, 1.0);
+    let alpha = fill[3].clamp(0.0, 1.0);
+    if alpha <= 0.0 {
+        return;
+    }
+    let mask_data = mask.data();
+    let stride = canvas_width as usize;
+    let pixels = canvas.pixels_mut();
+    for y in start_y..end_y {
+        let mask_row = (y - origin_y) as usize * mask_width as usize;
+        let pixel_row = y as usize * stride;
+        for x in start_x..end_x {
+            let coverage = mask_data[mask_row + (x - origin_x) as usize];
+            if coverage == 0 {
+                continue;
+            }
+            let coverage_factor = f32::from(coverage) * (1.0 / 255.0);
+            let scaled_alpha = alpha * coverage_factor;
+            let to_u8 = |value: f32| (value * 255.0 + 0.5) as u8;
+            let source_red = to_u8(red * scaled_alpha);
+            let source_green = to_u8(green * scaled_alpha);
+            let source_blue = to_u8(blue * scaled_alpha);
+            let source_alpha = to_u8(scaled_alpha);
+            let inverse = 1.0 - f32::from(source_alpha) * (1.0 / 255.0);
+            let pixel = &mut pixels[pixel_row + x as usize];
+            let over_r = f32::from(source_red) * (1.0 / 255.0)
+                + f32::from(pixel.red()) * (1.0 / 255.0) * inverse;
+            let over_g = f32::from(source_green) * (1.0 / 255.0)
+                + f32::from(pixel.green()) * (1.0 / 255.0) * inverse;
+            let over_b = f32::from(source_blue) * (1.0 / 255.0)
+                + f32::from(pixel.blue()) * (1.0 / 255.0) * inverse;
+            let over_a = f32::from(source_alpha) * (1.0 / 255.0)
+                + f32::from(pixel.alpha()) * (1.0 / 255.0) * inverse;
+            *pixel = PremultipliedColorU8::from_rgba(
+                to_u8(over_r),
+                to_u8(over_g),
+                to_u8(over_b),
+                to_u8(over_a),
+            )
+            .unwrap_or(PremultipliedColorU8::TRANSPARENT);
+        }
+    }
+}
+
+enum GlyphPathSource<'a> {
+    Segments(&'a [PathSegment]),
+    Outline(&'a crate::GlyphOutline),
+}
 
 /// Draws a single fill-only glyph through the raster cache.  Returns false
 /// when the op is not cacheable (stroke, non-Normal blend, huge text, no
@@ -1135,7 +1248,7 @@ fn draw_glyph_cached(
     viewport: &Viewport,
     mask: Option<&Mask>,
 ) -> Result<bool, RenderError> {
-    let (path, relative, fill) = match op {
+    let (fill, source) = match op {
         DrawOp::Path {
             segments,
             fill: Some(fill),
@@ -1146,6 +1259,80 @@ fn draw_glyph_cached(
             if *blend != crate::BlendMode::Normal {
                 return Ok(false);
             }
+            (*fill, GlyphPathSource::Segments(segments))
+        }
+        DrawOp::GlyphPath {
+            outline,
+            fill: Some(fill),
+            blend,
+            ..
+        } => {
+            if *blend != crate::BlendMode::Normal {
+                return Ok(false);
+            }
+            (*fill, GlyphPathSource::Outline(outline))
+        }
+        _ => return Ok(false),
+    };
+    if glyph.shape == 0 || glyph.size * viewport.scale > 50.0 {
+        return Ok(false);
+    }
+    let sx = transform.sx.to_bits();
+    let ky = transform.ky.to_bits();
+    let kx = transform.kx.to_bits();
+    let sy = transform.sy.to_bits();
+    if mask.is_none() {
+        let key = GlyphMaskKey {
+            shape: glyph.shape,
+            sx,
+            ky,
+            kx,
+            sy,
+        };
+        let hit = GLYPH_CACHE.with(|cache| cache.borrow().masks.get(&key).cloned());
+        if let Some(entry) = hit {
+            blit_glyph_mask(
+                canvas,
+                &entry.mask,
+                entry.left,
+                entry.top,
+                snapped_x,
+                snapped_y,
+                fill,
+            );
+            return Ok(true);
+        }
+    } else {
+        let key = GlyphCacheKey {
+            shape: glyph.shape,
+            sx,
+            ky,
+            kx,
+            sy,
+            r: fill[0].to_bits(),
+            g: fill[1].to_bits(),
+            b: fill[2].to_bits(),
+            a: fill[3].to_bits(),
+        };
+        let hit = GLYPH_CACHE.with(|cache| cache.borrow().colored.get(&key).cloned());
+        if let Some(entry) = hit {
+            canvas.draw_pixmap(
+                snapped_x + entry.left,
+                snapped_y + entry.top,
+                entry.pixmap.as_ref().as_ref(),
+                &PixmapPaint {
+                    opacity: 1.0,
+                    blend_mode: tiny_skia::BlendMode::SourceOver,
+                    quality: tiny_skia::FilterQuality::Nearest,
+                },
+                Transform::identity(),
+                mask,
+            );
+            return Ok(true);
+        }
+    }
+    let (path, relative) = match source {
+        GlyphPathSource::Segments(segments) => {
             let Some(path) = build_path(segments) else {
                 return Ok(false);
             };
@@ -1157,17 +1344,9 @@ fn draw_glyph_cached(
                 transform.tx - snapped_x as f32,
                 transform.ty - snapped_y as f32,
             );
-            (path, relative, *fill)
+            (path, relative)
         }
-        DrawOp::GlyphPath {
-            outline,
-            fill: Some(fill),
-            blend,
-            ..
-        } => {
-            if *blend != crate::BlendMode::Normal {
-                return Ok(false);
-            }
+        GlyphPathSource::Outline(outline) => {
             let Some(path) = build_clip_path_segments(&outline.segments) else {
                 return Ok(false);
             };
@@ -1179,40 +1358,9 @@ fn draw_glyph_cached(
                 0.0,
                 0.0,
             );
-            (path, relative, *fill)
+            (path, relative)
         }
-        _ => return Ok(false),
     };
-    if glyph.shape == 0 || glyph.size * viewport.scale > 50.0 {
-        return Ok(false);
-    }
-    let key = GlyphCacheKey {
-        shape: glyph.shape,
-        sx: transform.sx.to_bits(),
-        ky: transform.ky.to_bits(),
-        kx: transform.kx.to_bits(),
-        sy: transform.sy.to_bits(),
-        r: fill[0].to_bits(),
-        g: fill[1].to_bits(),
-        b: fill[2].to_bits(),
-        a: fill[3].to_bits(),
-    };
-    let hit = GLYPH_CACHE.with(|cache| cache.borrow().0.get(&key).cloned());
-    if let Some(entry) = hit {
-        canvas.draw_pixmap(
-            snapped_x + entry.left,
-            snapped_y + entry.top,
-            entry.pixmap.as_ref().as_ref(),
-            &PixmapPaint {
-                opacity: 1.0,
-                blend_mode: tiny_skia::BlendMode::SourceOver,
-                quality: tiny_skia::FilterQuality::Nearest,
-            },
-            Transform::identity(),
-            mask,
-        );
-        return Ok(true);
-    }
     let Some(device) = path.transform(relative) else {
         return Ok(false);
     };
@@ -1224,6 +1372,58 @@ fn draw_glyph_cached(
     if width <= 0 || height <= 0 || width > 4096 || height > 4096 {
         return Ok(false);
     }
+    let local = Transform::from_row(1.0, 0.0, 0.0, 1.0, -left as f32, -top as f32);
+    if mask.is_none() {
+        let key = GlyphMaskKey {
+            shape: glyph.shape,
+            sx,
+            ky,
+            kx,
+            sy,
+        };
+        let Some(mut glyph_mask) = Mask::new(width as u32, height as u32) else {
+            return Ok(false);
+        };
+        if exact_aa_enabled() {
+            glyph_mask.fill_path_exact_aa(&device, FillRule::Winding, true, local);
+        } else {
+            glyph_mask.fill_path(&device, FillRule::Winding, true, local);
+        }
+        let bytes = glyph_mask.data().len();
+        let entry = Arc::new(GlyphMaskEntry {
+            mask: glyph_mask,
+            left,
+            top,
+        });
+        GLYPH_CACHE.with(|cache| {
+            let mut cache = cache.borrow_mut();
+            cache.reserve(bytes);
+            if cache.masks.insert(key, Arc::clone(&entry)).is_none() {
+                cache.bytes += bytes;
+            }
+        });
+        blit_glyph_mask(
+            canvas,
+            &entry.mask,
+            entry.left,
+            entry.top,
+            snapped_x,
+            snapped_y,
+            fill,
+        );
+        return Ok(true);
+    }
+    let key = GlyphCacheKey {
+        shape: glyph.shape,
+        sx,
+        ky,
+        kx,
+        sy,
+        r: fill[0].to_bits(),
+        g: fill[1].to_bits(),
+        b: fill[2].to_bits(),
+        a: fill[3].to_bits(),
+    };
     let Some(mut pixmap) = Pixmap::new(width as u32, height as u32) else {
         return Ok(false);
     };
@@ -1231,7 +1431,6 @@ fn draw_glyph_cached(
     paint.set_color(color_from(fill));
     paint.blend_mode = tiny_skia::BlendMode::SourceOver;
     paint.anti_alias = true;
-    let local = Transform::from_row(1.0, 0.0, 0.0, 1.0, -left as f32, -top as f32);
     if exact_aa_enabled() {
         pixmap
             .as_mut()
@@ -1249,12 +1448,9 @@ fn draw_glyph_cached(
     });
     GLYPH_CACHE.with(|cache| {
         let mut cache = cache.borrow_mut();
-        if cache.1.saturating_add(bytes) > GLYPH_CACHE_BYTES {
-            cache.0.clear();
-            cache.1 = 0;
-        }
-        if cache.0.insert(key, Arc::clone(&entry)).is_none() {
-            cache.1 += bytes;
+        cache.reserve(bytes);
+        if cache.colored.insert(key, Arc::clone(&entry)).is_none() {
+            cache.bytes += bytes;
         }
     });
     canvas.draw_pixmap(
@@ -1301,6 +1497,7 @@ fn draw_glyph_run(
         }
     }
     let shifts = glyph_run_shifts(&glyphs, transform, viewport);
+    let mut cursor = 0usize;
     for op in ops {
         let Some(glyph) = (match op {
             DrawOp::Path { glyph, .. } => glyph.as_ref(),
@@ -1310,12 +1507,17 @@ fn draw_glyph_run(
             draw_op(canvas, op, transform, viewport, mask, clip, root)?;
             continue;
         };
-        let index = glyphs
-            .iter()
-            .position(|candidate| {
-                candidate.origin == glyph.origin && candidate.advance == glyph.advance
-            })
-            .unwrap_or(0);
+        let matches = |candidate: &crate::GlyphSnap| {
+            candidate.origin == glyph.origin && candidate.advance == glyph.advance
+        };
+        let index = if glyphs.get(cursor).is_some_and(matches) {
+            cursor
+        } else if glyphs.get(cursor + 1).is_some_and(matches) {
+            cursor += 1;
+            cursor
+        } else {
+            glyphs.iter().position(matches).unwrap_or(0)
+        };
         let (device_dx, device_dy) = shifts[index];
         let mut device_origin = tiny_skia::Point::from_xy(
             glyph.origin.x as f32 / 1_000_000.0,
@@ -10449,6 +10651,89 @@ mod tests {
         assert!((38..=41).contains(&(max_y - min_y)), "{min_x}..{max_x} x {min_y}..{max_y}");
     }
 
+    #[test]
+    fn glyph_mask_blit_matches_a_tinted_pixmap() {
+        let mut builder = PathBuilder::new();
+        builder.move_to(3.0, 5.0);
+        builder.line_to(29.0, 4.0);
+        builder.cubic_to(36.0, 12.0, 33.0, 28.0, 24.0, 31.0);
+        builder.quad_to(12.0, 35.0, 4.0, 24.0);
+        builder.close();
+        let path = builder.finish().unwrap();
+        let width = 40u32;
+        let height = 40u32;
+        let mut mask = Mask::new(width, height).unwrap();
+        mask.fill_path_exact_aa(&path, FillRule::Winding, true, Transform::identity());
+        let fills = [
+            [0.0f32, 0.0, 0.0, 1.0],
+            [0.8, 0.2, 0.1, 0.6],
+            [0.5, 0.5, 0.5, 1.0],
+        ];
+        let backgrounds = [
+            [1.0f32, 1.0, 1.0, 1.0],
+            [0.0, 0.2, 0.7, 1.0],
+            [0.3, 0.1, 0.0, 0.4],
+        ];
+        for fill in fills {
+            let mut tinted = Pixmap::new(width, height).unwrap();
+            let mut paint = Paint::default();
+            paint.set_color(color_from(fill));
+            paint.blend_mode = tiny_skia::BlendMode::SourceOver;
+            paint.anti_alias = true;
+            tinted
+                .as_mut()
+                .fill_path_exact_aa(&path, &paint, FillRule::Winding, Transform::identity(), None);
+            for background in backgrounds {
+                let mut old = Pixmap::new(64, 64).unwrap();
+                old.fill(tiny_skia::Color::from_rgba(
+                    background[0],
+                    background[1],
+                    background[2],
+                    background[3],
+                )
+                .unwrap());
+                old.as_mut().draw_pixmap(
+                    7,
+                    9,
+                    tinted.as_ref(),
+                    &PixmapPaint {
+                        opacity: 1.0,
+                        blend_mode: tiny_skia::BlendMode::SourceOver,
+                        quality: tiny_skia::FilterQuality::Nearest,
+                    },
+                    Transform::identity(),
+                    None,
+                );
+                let mut new = old.clone();
+                for pixel in new.pixels_mut() {
+                    *pixel = PremultipliedColorU8::TRANSPARENT;
+                }
+                new.fill(
+                    tiny_skia::Color::from_rgba(
+                        background[0],
+                        background[1],
+                        background[2],
+                        background[3],
+                    )
+                    .unwrap(),
+                );
+                let mut new_mut = new.as_mut();
+                blit_glyph_mask(&mut new_mut, &mask, 0, 0, 7, 9, fill);
+                let old_data = old.data();
+                let new_data = new.data();
+                let mut max_diff = 0u8;
+                for (a, b) in old_data.chunks_exact(4).zip(new_data.chunks_exact(4)) {
+                    for channel in 0..4 {
+                        max_diff = max_diff.max(a[channel].abs_diff(b[channel]));
+                    }
+                }
+                assert!(
+                    max_diff <= 1,
+                    "fill {fill:?} background {background:?}: max diff {max_diff}"
+                );
+            }
+        }
+    }
 }
 
 #[cfg(test)]
