@@ -262,7 +262,9 @@ fn paint_type_map(
                     paint_type_bbox(canvas, *bbox, transform, colour, 0.0);
                 }
             }
-            DrawOp::Glyph { bbox, .. } | DrawOp::GlyphRun { bbox, .. } => {
+            DrawOp::Glyph { bbox, .. }
+            | DrawOp::GlyphRun { bbox, .. }
+            | DrawOp::GlyphPath { bbox, .. } => {
                 if want == TypeKind::Text {
                     paint_type_bbox(canvas, *bbox, transform, colour, 0.0);
                 }
@@ -925,7 +927,8 @@ fn draw_ops_culled(
         let run = match &ops[index] {
             DrawOp::Path {
                 glyph: Some(glyph), ..
-            } => Some(glyph.run),
+            }
+            | DrawOp::GlyphPath { glyph, .. } => Some(glyph.run),
             _ => None,
         };
         if let Some(run) = run {
@@ -934,7 +937,12 @@ fn draw_ops_culled(
                 match &ops[end] {
                     DrawOp::Path {
                         glyph: Some(glyph), ..
-                    } if glyph.run == run => end += 1,
+                    }
+                    | DrawOp::GlyphPath { glyph, .. }
+                        if glyph.run == run =>
+                    {
+                        end += 1
+                    }
                     _ => break,
                 }
             }
@@ -1127,20 +1135,55 @@ fn draw_glyph_cached(
     viewport: &Viewport,
     mask: Option<&Mask>,
 ) -> Result<bool, RenderError> {
-    let DrawOp::Path {
-        segments,
-        fill: Some(fill),
-        stroke: None,
-        blend,
-        ..
-    } = op
-    else {
-        return Ok(false);
+    let (path, relative, fill) = match op {
+        DrawOp::Path {
+            segments,
+            fill: Some(fill),
+            stroke: None,
+            blend,
+            ..
+        } => {
+            if *blend != crate::BlendMode::Normal {
+                return Ok(false);
+            }
+            let Some(path) = build_path(segments) else {
+                return Ok(false);
+            };
+            let relative = Transform::from_row(
+                transform.sx,
+                transform.ky,
+                transform.kx,
+                transform.sy,
+                transform.tx - snapped_x as f32,
+                transform.ty - snapped_y as f32,
+            );
+            (path, relative, *fill)
+        }
+        DrawOp::GlyphPath {
+            outline,
+            fill: Some(fill),
+            blend,
+            ..
+        } => {
+            if *blend != crate::BlendMode::Normal {
+                return Ok(false);
+            }
+            let Some(path) = build_clip_path_segments(&outline.segments) else {
+                return Ok(false);
+            };
+            let relative = Transform::from_row(
+                transform.sx,
+                transform.ky,
+                transform.kx,
+                transform.sy,
+                0.0,
+                0.0,
+            );
+            (path, relative, *fill)
+        }
+        _ => return Ok(false),
     };
-    if *blend != crate::BlendMode::Normal
-        || glyph.shape == 0
-        || glyph.size * viewport.scale > 50.0
-    {
+    if glyph.shape == 0 || glyph.size * viewport.scale > 50.0 {
         return Ok(false);
     }
     let key = GlyphCacheKey {
@@ -1170,18 +1213,7 @@ fn draw_glyph_cached(
         );
         return Ok(true);
     }
-    let Some(path) = build_path(segments) else {
-        return Ok(false);
-    };
-    let relative = Transform::from_row(
-        transform.sx,
-        transform.ky,
-        transform.kx,
-        transform.sy,
-        transform.tx - snapped_x as f32,
-        transform.ty - snapped_y as f32,
-    );
-    let Some(device) = path.clone().transform(relative) else {
+    let Some(device) = path.transform(relative) else {
         return Ok(false);
     };
     let bounds = device.bounds();
@@ -1196,7 +1228,7 @@ fn draw_glyph_cached(
         return Ok(false);
     };
     let mut paint = Paint::default();
-    paint.set_color(color_from(*fill));
+    paint.set_color(color_from(fill));
     paint.blend_mode = tiny_skia::BlendMode::SourceOver;
     paint.anti_alias = true;
     let local = Transform::from_row(1.0, 0.0, 0.0, 1.0, -left as f32, -top as f32);
@@ -1255,6 +1287,9 @@ fn draw_glyph_run(
     for op in ops {
         if let DrawOp::Path {
             glyph: Some(glyph), ..
+        }
+        | DrawOp::GlyphPath {
+            glyph, ..
         } = op
         {
             if glyphs
@@ -1269,6 +1304,7 @@ fn draw_glyph_run(
     for op in ops {
         let Some(glyph) = (match op {
             DrawOp::Path { glyph, .. } => glyph.as_ref(),
+            DrawOp::GlyphPath { glyph, .. } => Some(glyph),
             _ => None,
         }) else {
             draw_op(canvas, op, transform, viewport, mask, clip, root)?;
@@ -1294,8 +1330,15 @@ fn draw_glyph_run(
         } else {
             let (page_dx, page_dy) = page_delta(transform, device_dx, device_dy);
             let mut copy = op.clone();
-            if let DrawOp::Path { segments, .. } = &mut copy {
-                translate_segments(segments, page_dx, page_dy);
+            match &mut copy {
+                DrawOp::Path { segments, .. } => {
+                    translate_segments(segments, page_dx, page_dy);
+                }
+                DrawOp::GlyphPath { origin, .. } => {
+                    origin.x += (page_dx * 1_000_000.0).round() as i64;
+                    origin.y += (page_dy * 1_000_000.0).round() as i64;
+                }
+                _ => {}
             }
             shifted = copy;
             &shifted
@@ -1505,6 +1548,47 @@ fn draw_op(
                         }
                     }
                 }
+            }
+        }
+        DrawOp::GlyphPath {
+            outline,
+            origin,
+            fill,
+            blend,
+            ..
+        } => {
+            let Some(path) = build_clip_path_segments(&outline.segments) else {
+                return Ok(());
+            };
+            if let Some(color) = fill {
+                let mut paint = Paint::default();
+                paint.set_color(color_from(*color));
+                paint.blend_mode = blend_mode(*blend);
+                paint.anti_alias = true;
+                // The outline is normalised to the glyph origin; place it by
+                // mapping that origin through the page transform and keeping
+                // the transform's linear part for the outline points.
+                let mut mapped = tiny_skia::Point::from_xy(
+                    origin.x as f32 / 1_000_000.0,
+                    origin.y as f32 / 1_000_000.0,
+                );
+                transform.map_point(&mut mapped);
+                let placed = Transform::from_row(
+                    transform.sx,
+                    transform.ky,
+                    transform.kx,
+                    transform.sy,
+                    mapped.x,
+                    mapped.y,
+                );
+                fill_path_with_aa(
+                    canvas,
+                    &path,
+                    &paint,
+                    FillRule::Winding,
+                    placed,
+                    mask,
+                );
             }
         }
         DrawOp::Path {
@@ -5683,6 +5767,14 @@ fn coverage_op(op: &DrawOp) -> DrawOp {
             }
             *blend = crate::BlendMode::Normal;
         }
+        DrawOp::GlyphPath { fill, blend, .. } => {
+            if let Some(color) = fill {
+                if color[3] > 0.0 {
+                    color[3] = 1.0;
+                }
+            }
+            *blend = crate::BlendMode::Normal;
+        }
         DrawOp::Image {
             alpha, tint, blend, ..
         } => {
@@ -5773,6 +5865,7 @@ fn single_normal_leaf(ops: &[DrawOp]) -> bool {
                 }
                 DrawOp::Glyph { blend, .. }
                 | DrawOp::GlyphRun { blend, .. }
+                | DrawOp::GlyphPath { blend, .. }
                 | DrawOp::Image { blend, .. }
                 | DrawOp::Shading { blend, .. }
                 | DrawOp::TilingPattern { blend, .. } => {
