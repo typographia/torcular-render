@@ -3149,10 +3149,13 @@ fn draw_op(
                         area.saturating_mul(4) <= canvas_area && area.saturating_mul(4) <= 16 * 1024 * 1024;
                     let single = single_normal_leaf(ops);
                     if mask.is_none() && single && affordable {
-                        let mut cropped =
-                            Pixmap::new(rect_w, rect_h).ok_or_else(|| RenderError {
+                        let Some((mut cropped, mut cropped_mask)) =
+                            take_clip_buffers(rect_w, rect_h)
+                        else {
+                            return Err(RenderError {
                                 message: "cannot allocate a cropped clip".to_string(),
-                            })?;
+                            });
+                        };
                         let offset = Transform::from_row(
                             transform.sx,
                             transform.ky,
@@ -3167,27 +3170,24 @@ fn draw_op(
                             width: rect_w as f32,
                             height: rect_h as f32,
                         });
-                        let cropped_mask;
-                        match rect_clip {
-                            Some(_) => {
-                                draw_ops_culled(
-                                    &mut cropped.as_mut(),
-                                    ops,
-                                    offset,
-                                    viewport,
-                                    None,
-                                    region,
-                                    root,
-                                )?;
-                            }
+                        let draw_result = match rect_clip {
+                            Some(_) => draw_ops_culled(
+                                &mut cropped.as_mut(),
+                                ops,
+                                offset,
+                                viewport,
+                                None,
+                                region,
+                                root,
+                            ),
                             None => {
-                                let mut local = Mask::new(rect_w, rect_h).ok_or_else(|| {
-                                    RenderError {
-                                        message: "cannot allocate a cropped clip mask".to_string(),
-                                    }
-                                })?;
-                                mask_fill_path_with_aa(&mut local, &clip_path, rule, true, offset);
-                                cropped_mask = local;
+                                mask_fill_path_with_aa(
+                                    &mut cropped_mask,
+                                    &clip_path,
+                                    rule,
+                                    true,
+                                    offset,
+                                );
                                 draw_ops_culled(
                                     &mut cropped.as_mut(),
                                     ops,
@@ -3196,21 +3196,27 @@ fn draw_op(
                                     Some(&cropped_mask),
                                     region,
                                     root,
-                                )?;
+                                )
                             }
+                        };
+                        if draw_result.is_ok() {
+                            canvas.draw_pixmap(
+                                left,
+                                top,
+                                cropped.as_ref(),
+                                &PixmapPaint {
+                                    opacity: 1.0,
+                                    blend_mode: tiny_skia::BlendMode::SourceOver,
+                                    quality: tiny_skia::FilterQuality::Nearest,
+                                },
+                                Transform::identity(),
+                                None,
+                            );
                         }
-                        canvas.draw_pixmap(
-                            left,
-                            top,
-                            cropped.as_ref(),
-                            &PixmapPaint {
-                                opacity: 1.0,
-                                blend_mode: tiny_skia::BlendMode::SourceOver,
-                                quality: tiny_skia::FilterQuality::Nearest,
-                            },
-                            Transform::identity(),
-                            None,
-                        );
+                        let pixmap_data = cropped.take();
+                        let mask_data = cropped_mask.take();
+                        return_clip_buffers(pixmap_data, mask_data);
+                        draw_result?;
                         return Ok(());
                     }
                 }
@@ -6056,6 +6062,42 @@ fn image_device_transform(
 /// behind further clips).  Then the clip's mask multiplies one premultiplied
 /// layer, so `(paint * mask) over backdrop` equals rendering the paint into a
 /// cropped buffer, masking it, and compositing that buffer back.
+thread_local! {
+    /// Reusable cropped-pixmap and clip-mask buffers for single-leaf clips.
+    /// Figure-heavy pages run thousands of small clip->image cells; each one
+    /// used to allocate and zero a fresh pair.  Buffers are returned after the
+    /// cell is composited, keeping at most a few small pairs per thread.
+    static CLIP_BUFFERS: RefCell<Vec<(Vec<u8>, Vec<u8>)>> = RefCell::new(Vec::new());
+}
+
+fn take_clip_buffers(width: u32, height: u32) -> Option<(Pixmap, Mask)> {
+    let pixels = (width as usize).checked_mul(height as usize)?.checked_mul(4)?;
+    let mask_len = width as usize * height as usize;
+    let (mut pixmap_data, mut mask_data) = CLIP_BUFFERS
+        .with(|pool| pool.borrow_mut().pop())
+        .unwrap_or_default();
+    pixmap_data.resize(pixels, 0);
+    pixmap_data.fill(0);
+    mask_data.resize(mask_len, 0);
+    mask_data.fill(0);
+    let size = IntSize::from_wh(width, height)?;
+    let pixmap = Pixmap::from_vec(pixmap_data, size)?;
+    let mask = Mask::from_vec(mask_data, size)?;
+    Some((pixmap, mask))
+}
+
+fn return_clip_buffers(pixmap_data: Vec<u8>, mask_data: Vec<u8>) {
+    if pixmap_data.len() > 1024 * 1024 {
+        return;
+    }
+    CLIP_BUFFERS.with(|pool| {
+        let mut pool = pool.borrow_mut();
+        if pool.len() < 8 {
+            pool.push((pixmap_data, mask_data));
+        }
+    });
+}
+
 fn single_normal_leaf(ops: &[DrawOp]) -> bool {
     fn leaves(ops: &[DrawOp]) -> Option<usize> {
         let mut count = 0usize;
