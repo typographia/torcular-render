@@ -2620,7 +2620,7 @@ fn draw_op(
             let clip_path = if segments.is_empty() {
                 rect_path(*bbox)
             } else {
-                build_path(segments).unwrap_or_else(|| rect_path(*bbox))
+                build_clip_path(segments).unwrap_or_else(|| rect_path(*bbox))
             };
             // A clip mask is page-sized (tiny-skia requires Mask and Pixmap
             // to match), so the old path costs O(clips * page area): the
@@ -5655,13 +5655,13 @@ fn clip_device_bounds(
 }
 
 fn clip_device_rect(
-    segments: &[PathSegment],
+    segments: &crate::ClipPath,
     bbox: Rect,
     transform: Transform,
     width: u32,
     height: u32,
 ) -> Option<tiny_skia::Rect> {
-    if !segments.is_empty() && !is_axis_aligned_rectangle(segments, bbox) {
+    if !segments.is_empty() && !is_axis_aligned_rectangle(segments.as_slice(), bbox) {
         return None;
     }
     clip_device_bounds(bbox, transform, width, height)
@@ -5770,16 +5770,17 @@ fn snapped_fill_rect(segments: &[PathSegment], transform: Transform) -> Option<t
 }
 
 /// Whether the path is a simple axis-aligned rectangle matching `bbox`.
-fn is_axis_aligned_rectangle(segments: &[PathSegment], bbox: Rect) -> bool {
+fn is_axis_aligned_rectangle(segments: &[PathSegment<crate::ClipPoint>], bbox: Rect) -> bool {
+    let as_f32 = |value: i64| value as f32 / 1_000_000.0;
     let corners = [
-        (bbox.left, bbox.bottom),
-        (bbox.right, bbox.bottom),
-        (bbox.right, bbox.top),
-        (bbox.left, bbox.top),
+        (as_f32(bbox.left), as_f32(bbox.bottom)),
+        (as_f32(bbox.right), as_f32(bbox.bottom)),
+        (as_f32(bbox.right), as_f32(bbox.top)),
+        (as_f32(bbox.left), as_f32(bbox.top)),
     ];
     let mut seen = [false; 4];
     let mut count = 0;
-    let mut previous: Option<Point> = None;
+    let mut previous: Option<crate::ClipPoint> = None;
     for (index, segment) in segments.iter().enumerate() {
         match segment {
             PathSegment::MoveTo(point) => {
@@ -5809,7 +5810,7 @@ fn is_axis_aligned_rectangle(segments: &[PathSegment], bbox: Rect) -> bool {
     count == 4 && seen.iter().all(|seen| *seen)
 }
 
-fn mark_corner(point: Point, corners: &[(i64, i64); 4], seen: &mut [bool; 4]) -> bool {
+fn mark_corner(point: crate::ClipPoint, corners: &[(f32, f32); 4], seen: &mut [bool; 4]) -> bool {
     for (index, (x, y)) in corners.iter().enumerate() {
         if point.x == *x && point.y == *y {
             if seen[index] {
@@ -5883,6 +5884,62 @@ fn build_path(segments: &[PathSegment]) -> Option<tiny_skia::Path> {
     } else {
         None
     }
+}
+
+
+fn build_clip_path(segments: &crate::ClipPath) -> Option<tiny_skia::Path> {
+    build_clip_path_segments(segments.as_slice())
+}
+
+fn build_clip_path_segments(segments: &[PathSegment<crate::ClipPoint>]) -> Option<tiny_skia::Path> {
+    let safe = |point: crate::ClipPoint| {
+        point.x.is_finite()
+            && point.y.is_finite()
+            && point.x.abs() < MAX_RASTER_COORD
+            && point.y.abs() < MAX_RASTER_COORD
+    };
+    if !segments.iter().all(|segment| match segment {
+        PathSegment::MoveTo(point) | PathSegment::LineTo(point) => safe(*point),
+        PathSegment::CubicTo {
+            control1,
+            control2,
+            to,
+        } => safe(*control1) && safe(*control2) && safe(*to),
+        PathSegment::Close => true,
+    }) {
+        return None;
+    }
+    let mut builder = PathBuilder::new();
+    let mut any = false;
+    for segment in segments {
+        match segment {
+            PathSegment::MoveTo(point) => {
+                builder.move_to(point.x, point.y);
+                any = true;
+            }
+            PathSegment::LineTo(point) => {
+                builder.line_to(point.x, point.y);
+                any = true;
+            }
+            PathSegment::CubicTo {
+                control1,
+                control2,
+                to,
+            } => {
+                builder.cubic_to(
+                    control1.x,
+                    control1.y,
+                    control2.x,
+                    control2.y,
+                    to.x,
+                    to.y,
+                );
+                any = true;
+            }
+            PathSegment::Close => builder.close(),
+        }
+    }
+    any.then(|| builder.finish()).flatten()
 }
 
 fn rect_path(rect: Rect) -> tiny_skia::Path {
@@ -8007,7 +8064,7 @@ mod tests {
             let list = DisplayList {
                 ops: vec![DrawOp::Clip {
                     bbox: Rect::new(0, 0, 100_000_000, 100_000_000),
-                    segments: segments.clone(),
+                    segments: segments.clone().into(),
                     even_odd,
                     stroke: None,
                     ops: vec![fill_page.clone()],
@@ -8296,7 +8353,8 @@ mod tests {
                 PathSegment::LineTo(Point::new(50_000_000, 100_000_000)),
                 PathSegment::LineTo(Point::new(0, 100_000_000)),
                 PathSegment::Close,
-            ],
+            ]
+            .into(),
             even_odd: false,
             stroke: None,
             ops: vec![image_op(red(Some(Arc::new(grayscale(255)))))],
@@ -8683,7 +8741,7 @@ mod tests {
         let list = DisplayList {
             ops: vec![DrawOp::Clip {
                 bbox: Rect::new(0, 0, 10_000_000, 10_000_000),
-                segments: Vec::new(),
+                segments: Vec::new().into(),
                 even_odd: false,
                 stroke: None,
                 ops: vec![DrawOp::Path {
@@ -8735,7 +8793,7 @@ mod tests {
         let list = DisplayList {
             ops: vec![DrawOp::Clip {
                 bbox: Rect::new(10_000_000, 10_000_000, 90_000_000, 90_000_000),
-                segments,
+                segments: segments.into(),
                 even_odd: false,
                 stroke: Some(Arc::new(crate::ClipStroke {
                     width: 10.0,
@@ -8894,7 +8952,7 @@ mod tests {
         let cell = DisplayList {
             ops: vec![DrawOp::Clip {
                 bbox: Rect::new(10_000_000, 423_000_000, 42_000_000, 455_000_000),
-                segments: Vec::new(),
+                segments: Vec::new().into(),
                 even_odd: false,
                 stroke: None,
                 ops: vec![DrawOp::Image {
@@ -9359,7 +9417,8 @@ mod tests {
                     PathSegment::LineTo(Point::new(20_500_000, 20_500_000)),
                     PathSegment::LineTo(Point::new(10_500_000, 20_500_000)),
                     PathSegment::Close,
-                ],
+                ]
+                .into(),
                 even_odd: false,
                 stroke: None,
                 ops: vec![page_rect([1.0, 0.0, 0.0, 1.0], crate::BlendMode::Normal)],
