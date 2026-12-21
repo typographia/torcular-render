@@ -26,6 +26,61 @@ use crate::{
 
 pub use torcular_display::Viewport;
 
+/// Small non-cryptographic hasher for the renderer's hot pointer/key caches.
+/// The std SipHash default is measurable next to a tiny glyph or image blit.
+#[derive(Default)]
+struct FastHasher(u64);
+
+impl std::hash::Hasher for FastHasher {
+    #[inline]
+    fn finish(&self) -> u64 {
+        let mut value = self.0;
+        value ^= value >> 33;
+        value = value.wrapping_mul(0xff51_afd7_ed55_8ccd);
+        value ^= value >> 33;
+        value
+    }
+
+    #[inline]
+    fn write(&mut self, bytes: &[u8]) {
+        debug_assert!(bytes.len() < 8);
+        for &byte in bytes {
+            self.0 = (self.0.rotate_left(8) ^ u64::from(byte))
+                .wrapping_mul(0x9e37_79b9_7f4a_7c15);
+        }
+    }
+
+    #[inline]
+    fn write_u8(&mut self, value: u8) {
+        self.0 = (self.0.rotate_left(8) ^ u64::from(value))
+            .wrapping_mul(0x9e37_79b9_7f4a_7c15);
+    }
+
+    #[inline]
+    fn write_u16(&mut self, value: u16) {
+        self.0 = (self.0.rotate_left(16) ^ u64::from(value))
+            .wrapping_mul(0x9e37_79b9_7f4a_7c15);
+    }
+
+    #[inline]
+    fn write_u32(&mut self, value: u32) {
+        self.0 = (self.0.rotate_left(32) ^ u64::from(value))
+            .wrapping_mul(0x9e37_79b9_7f4a_7c15);
+    }
+
+    #[inline]
+    fn write_u64(&mut self, value: u64) {
+        self.0 = (self.0.rotate_left(5) ^ value).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+    }
+
+    #[inline]
+    fn write_usize(&mut self, value: usize) {
+        self.write_u64(value as u64);
+    }
+}
+
+type FastBuildHasher = std::hash::BuildHasherDefault<FastHasher>;
+
 /// tiny-skia wants its own transform type; the page geometry lives in
 /// torcular-display so every backend shares it.
 pub fn skia_transform(affine: torcular_display::Affine) -> Transform {
@@ -372,21 +427,35 @@ fn device_extents(bbox: Rect, transform: Transform) -> Option<(f32, f32, f32, f3
 /// Every group composite inside the page has already been resolved against
 /// the page's real backdrop, so this is a plain source-over of the whole
 /// page: the paper is only materialised at the end.
-fn flatten_over_white(pixmap: Pixmap) -> Result<Pixmap, RenderError> {
-    let (width, height) = (pixmap.width(), pixmap.height());
-    let mut flat = Pixmap::new(width, height).ok_or_else(|| RenderError {
-        message: format!("cannot allocate a {width}x{height} page"),
-    })?;
-    flat.fill(Color::WHITE);
-    flat.as_mut().draw_pixmap(
-        0,
-        0,
-        pixmap.as_ref(),
-        &PixmapPaint::default(),
-        Transform::identity(),
-        None,
-    );
-    Ok(flat)
+fn flatten_over_white(mut pixmap: Pixmap) -> Result<Pixmap, RenderError> {
+    // Equivalent to drawing the premultiplied pixmap over an opaque white
+    // bitmap with SourceOver, matching tiny-skia's high-precision stages
+    // (`load_8888` normalization, `mad(dst, 1 - src_a, src)`, round ties-even)
+    // but in place and without a second full-page allocation or pattern
+    // pipeline pass.
+    const FACTOR: f32 = 1.0 / 255.0;
+    let white = 255.0f32 * FACTOR;
+    let round_u8 = |value: f32| -> u8 {
+        (value.max(0.0).min(1.0) * 255.0).round_ties_even() as u8
+    };
+    let data = pixmap.data_mut();
+    for pixel in data.as_chunks_mut::<4>().0 {
+        let source_alpha = pixel[3];
+        if source_alpha == 255 {
+            continue;
+        }
+        let sa = f32::from(source_alpha) * FACTOR;
+        let white_term = white * (1.0 - sa);
+        let out_r = white_term + f32::from(pixel[0]) * FACTOR;
+        let out_g = white_term + f32::from(pixel[1]) * FACTOR;
+        let out_b = white_term + f32::from(pixel[2]) * FACTOR;
+        let out_a = white_term + sa;
+        pixel[0] = round_u8(out_r);
+        pixel[1] = round_u8(out_g);
+        pixel[2] = round_u8(out_b);
+        pixel[3] = round_u8(out_a);
+    }
+    Ok(pixmap)
 }
 
 /// Rasterises one device-space tile of a page.
@@ -1005,21 +1074,18 @@ fn glyph_run_shifts(
     if glyphs[0].size * viewport.scale > 50.0 {
         return shifts;
     }
-    let device = glyphs
-        .iter()
-        .map(|glyph| {
-            let mut point = tiny_skia::Point::from_xy(
-                glyph.origin.x as f32 / 1_000_000.0,
-                glyph.origin.y as f32 / 1_000_000.0,
-            );
-            transform.map_point(&mut point);
-            point
-        })
-        .collect::<Vec<_>>();
-    let mut snapped = device
-        .iter()
-        .map(|point| (point.x.round() as i32, point.y.round() as i32))
-        .collect::<Vec<_>>();
+    // Reuse the output vector for the unsnapped device origins instead of
+    // allocating a third per-run Vec.
+    let mut snapped = Vec::with_capacity(glyphs.len());
+    for (shift, glyph) in shifts.iter_mut().zip(glyphs.iter()) {
+        let mut point = tiny_skia::Point::from_xy(
+            glyph.origin.x as f32 / 1_000_000.0,
+            glyph.origin.y as f32 / 1_000_000.0,
+        );
+        transform.map_point(&mut point);
+        *shift = (point.x, point.y);
+        snapped.push((point.x.round() as i32, point.y.round() as i32));
+    }
     let vertical = snapped.last().map(|last| last.0) == snapped.first().map(|first| first.0);
     let same_row = snapped.last().map(|last| last.1) == snapped.first().map(|first| first.1);
     if vertical || same_row {
@@ -1032,9 +1098,9 @@ fn glyph_run_shifts(
                 (next.0, current.0)
             };
             let (next_f, current_f) = if vertical {
-                (device[i].y, device[i - 1].y)
+                (shifts[i].1, shifts[i - 1].1)
             } else {
-                (device[i].x, device[i - 1].x)
+                (shifts[i].0, shifts[i - 1].0)
             };
             let space = next_int - current_int;
             let error = (next_f - current_f).abs() - (space as f32).abs();
@@ -1048,10 +1114,11 @@ fn glyph_run_shifts(
             }
         }
     }
-    for ((shift, snapped), device) in shifts.iter_mut().zip(snapped.iter()).zip(device.iter()) {
+    for (shift, snapped) in shifts.iter_mut().zip(snapped.iter()) {
         // Relative to the unsnapped device origin, so the rasteriser moves
         // the path onto the snapped pixel and applies the correction.
-        *shift = (snapped.0 as f32 - device.x, snapped.1 as f32 - device.y);
+        let (device_x, device_y) = *shift;
+        *shift = (snapped.0 as f32 - device_x, snapped.1 as f32 - device_y);
     }
     shifts
 }
@@ -1111,7 +1178,7 @@ struct GlyphMaskKey {
 }
 
 struct GlyphCaches {
-    masks: HashMap<GlyphMaskKey, GlyphMaskEntry>,
+    masks: HashMap<GlyphMaskKey, GlyphMaskEntry, FastBuildHasher>,
     data: Vec<u8>,
     bytes: usize,
 }
@@ -1132,7 +1199,7 @@ impl GlyphCaches {
 
 thread_local! {
     static GLYPH_CACHE: RefCell<GlyphCaches> = RefCell::new(GlyphCaches {
-        masks: HashMap::new(),
+        masks: HashMap::default(),
         data: Vec::new(),
         bytes: 0,
     });
@@ -1141,6 +1208,55 @@ thread_local! {
 const GLYPH_CACHE_BYTES: usize = 8 * 1024 * 1024;
 
 #[allow(clippy::too_many_arguments)]
+type GlyphSourceTable = [[u8; 4]; 256];
+
+thread_local! {
+    /// Precomputed source bytes by 8-bit coverage for a fill colour.  Text
+    /// runs reuse a handful of colours, so this avoids repeating the four
+    /// f32 source computations for every glyph pixel.
+    static GLYPH_SOURCE_TABLES: RefCell<Vec<([u32; 4], std::rc::Rc<GlyphSourceTable>)>> =
+        const { RefCell::new(Vec::new()) };
+}
+
+fn glyph_source_table(fill: [f32; 4]) -> std::rc::Rc<GlyphSourceTable> {
+    let key = [
+        fill[0].to_bits(),
+        fill[1].to_bits(),
+        fill[2].to_bits(),
+        fill[3].to_bits(),
+    ];
+    GLYPH_SOURCE_TABLES.with(|cache| {
+        let mut cache = cache.borrow_mut();
+        if let Some((_, table)) = cache.iter().find(|(candidate, _)| *candidate == key) {
+            return std::rc::Rc::clone(table);
+        }
+        if cache.len() >= 64 {
+            cache.clear();
+        }
+        let red = fill[0].clamp(0.0, 1.0);
+        let green = fill[1].clamp(0.0, 1.0);
+        let blue = fill[2].clamp(0.0, 1.0);
+        let alpha = fill[3].clamp(0.0, 1.0);
+        let premul_red = red * alpha * 255.0;
+        let premul_green = green * alpha * 255.0;
+        let premul_blue = blue * alpha * 255.0;
+        let alpha_255 = alpha * 255.0;
+        let mut table = [[0u8; 4]; 256];
+        for (coverage, slot) in table.iter_mut().enumerate() {
+            let coverage = coverage as f32;
+            *slot = [
+                (premul_red * coverage * (1.0 / 255.0) + 0.5) as u8,
+                (premul_green * coverage * (1.0 / 255.0) + 0.5) as u8,
+                (premul_blue * coverage * (1.0 / 255.0) + 0.5) as u8,
+                (alpha_255 * coverage * (1.0 / 255.0) + 0.5) as u8,
+            ];
+        }
+        let table = std::rc::Rc::new(table);
+        cache.push((key, std::rc::Rc::clone(&table)));
+        table
+    })
+}
+
 fn blit_glyph_mask(
     canvas: &mut tiny_skia::PixmapMut<'_>,
     mask_data: &[u8],
@@ -1181,60 +1297,73 @@ fn blit_glyph_mask(
     }
     let stride = canvas_width as usize;
     let pixels = canvas.pixels_mut();
-    let premul_red = red * alpha * 255.0;
-    let premul_green = green * alpha * 255.0;
-    let premul_blue = blue * alpha * 255.0;
-    let alpha_255 = alpha * 255.0;
+    let source_table = glyph_source_table([red, green, blue, alpha]);
+    let width = (end_x - start_x) as usize;
     for y in start_y..end_y {
-        let mask_row = (y - origin_y) as usize * mask_width as usize;
-        let pixel_row = y as usize * stride;
-        for x in start_x..end_x {
-            let coverage = mask_data[mask_row + (x - origin_x) as usize];
-            if coverage == 0 {
-                continue;
+        let mask_start = (y - origin_y) as usize * mask_width as usize + (start_x - origin_x) as usize;
+        let mask_slice = &mask_data[mask_start..mask_start + width];
+        let row_start = y as usize * stride + start_x as usize;
+        let row_pixels = &mut pixels[row_start..row_start + width];
+        if let Some(outer_data) = outer_data {
+            let outer_slice = &outer_data[row_start..row_start + width];
+            for ((&coverage, pixel), &outer_coverage) in mask_slice
+                .iter()
+                .zip(row_pixels.iter_mut())
+                .zip(outer_slice.iter())
+            {
+                if coverage == 0 || outer_coverage == 0 {
+                    continue;
+                }
+                blend_glyph_source(pixel, source_table[coverage as usize], outer_coverage);
             }
-            let outer_coverage = match outer_data {
-                Some(data) => data[pixel_row + x as usize],
-                None => 255,
-            };
-            if outer_coverage == 0 {
-                continue;
+        } else {
+            for (&coverage, pixel) in mask_slice.iter().zip(row_pixels.iter_mut()) {
+                if coverage == 0 {
+                    continue;
+                }
+                blend_glyph_source(pixel, source_table[coverage as usize], 255);
             }
-            let coverage = f32::from(coverage);
-            let source_red = (premul_red * coverage * (1.0 / 255.0) + 0.5) as u8;
-            let source_green = (premul_green * coverage * (1.0 / 255.0) + 0.5) as u8;
-            let source_blue = (premul_blue * coverage * (1.0 / 255.0) + 0.5) as u8;
-            let source_alpha = (alpha_255 * coverage * (1.0 / 255.0) + 0.5) as u8;
-            let pixel = &mut pixels[pixel_row + x as usize];
-            if source_alpha == 255 && outer_coverage == 255 {
-                *pixel = PremultipliedColorU8::from_rgba(
-                    source_red,
-                    source_green,
-                    source_blue,
-                    255,
-                )
-                .unwrap_or(PremultipliedColorU8::TRANSPARENT);
-                continue;
-            }
-            let outer_factor = f32::from(outer_coverage) * (1.0 / 255.0);
-            let source_alpha = f32::from(source_alpha) * (1.0 / 255.0) * outer_factor;
-            let inverse = 1.0 - source_alpha;
-            let over_r = f32::from(source_red) * (1.0 / 255.0) * outer_factor
-                + f32::from(pixel.red()) * (1.0 / 255.0) * inverse;
-            let over_g = f32::from(source_green) * (1.0 / 255.0) * outer_factor
-                + f32::from(pixel.green()) * (1.0 / 255.0) * inverse;
-            let over_b = f32::from(source_blue) * (1.0 / 255.0) * outer_factor
-                + f32::from(pixel.blue()) * (1.0 / 255.0) * inverse;
-            let over_a = source_alpha + f32::from(pixel.alpha()) * (1.0 / 255.0) * inverse;
-            *pixel = PremultipliedColorU8::from_rgba(
-                (over_r * 255.0 + 0.5) as u8,
-                (over_g * 255.0 + 0.5) as u8,
-                (over_b * 255.0 + 0.5) as u8,
-                (over_a * 255.0 + 0.5) as u8,
-            )
-            .unwrap_or(PremultipliedColorU8::TRANSPARENT);
         }
     }
+}
+
+#[inline(always)]
+fn blend_glyph_source(
+    pixel: &mut PremultipliedColorU8,
+    source: [u8; 4],
+    outer_coverage: u8,
+) {
+    let source_red = source[0];
+    let source_green = source[1];
+    let source_blue = source[2];
+    let source_alpha = source[3];
+    if source_alpha == 255 && outer_coverage == 255 {
+        *pixel = PremultipliedColorU8::from_rgba(
+            source_red,
+            source_green,
+            source_blue,
+            255,
+        )
+        .unwrap_or(PremultipliedColorU8::TRANSPARENT);
+        return;
+    }
+    let outer_factor = f32::from(outer_coverage) * (1.0 / 255.0);
+    let source_alpha = f32::from(source_alpha) * (1.0 / 255.0) * outer_factor;
+    let inverse = 1.0 - source_alpha;
+    let over_r = f32::from(source_red) * (1.0 / 255.0) * outer_factor
+        + f32::from(pixel.red()) * (1.0 / 255.0) * inverse;
+    let over_g = f32::from(source_green) * (1.0 / 255.0) * outer_factor
+        + f32::from(pixel.green()) * (1.0 / 255.0) * inverse;
+    let over_b = f32::from(source_blue) * (1.0 / 255.0) * outer_factor
+        + f32::from(pixel.blue()) * (1.0 / 255.0) * inverse;
+    let over_a = source_alpha + f32::from(pixel.alpha()) * (1.0 / 255.0) * inverse;
+    *pixel = PremultipliedColorU8::from_rgba(
+        (over_r * 255.0 + 0.5) as u8,
+        (over_g * 255.0 + 0.5) as u8,
+        (over_b * 255.0 + 0.5) as u8,
+        (over_a * 255.0 + 0.5) as u8,
+    )
+    .unwrap_or(PremultipliedColorU8::TRANSPARENT);
 }
 
 enum GlyphPathSource<'a> {
@@ -1292,25 +1421,28 @@ fn draw_glyph_cached(
         kx: transform.kx.to_bits(),
         sy: transform.sy.to_bits(),
     };
-    let hit = GLYPH_CACHE.with(|cache| cache.borrow().masks.get(&key).copied());
-    if let Some(entry) = hit {
-        GLYPH_CACHE.with(|cache| {
-            let cache = cache.borrow();
-            let start = entry.offset;
-            let end = start + entry.width as usize * entry.height as usize;
-            blit_glyph_mask(
-                canvas,
-                &cache.data[start..end],
-                entry.width,
-                entry.height,
-                entry.left,
-                entry.top,
-                snapped_x,
-                snapped_y,
-                fill,
-                mask,
-            );
-        });
+    let hit = GLYPH_CACHE.with(|cache| {
+        let cache = cache.borrow();
+        let Some(entry) = cache.masks.get(&key).copied() else {
+            return false;
+        };
+        let start = entry.offset;
+        let end = start + entry.width as usize * entry.height as usize;
+        blit_glyph_mask(
+            canvas,
+            &cache.data[start..end],
+            entry.width,
+            entry.height,
+            entry.left,
+            entry.top,
+            snapped_x,
+            snapped_y,
+            fill,
+            mask,
+        );
+        true
+    });
+    if hit {
         return Ok(true);
     }
     let (path, relative) = match source {
@@ -1457,9 +1589,9 @@ fn draw_glyph_run(
                 DrawOp::Path { segments, .. } => {
                     translate_segments(segments, page_dx, page_dy);
                 }
-                DrawOp::GlyphPath { origin, .. } => {
-                    origin.x += (page_dx * 1_000_000.0).round() as i64;
-                    origin.y += (page_dy * 1_000_000.0).round() as i64;
+                DrawOp::GlyphPath { glyph, .. } => {
+                    glyph.origin.x += (page_dx * 1_000_000.0).round() as i64;
+                    glyph.origin.y += (page_dy * 1_000_000.0).round() as i64;
                 }
                 _ => {}
             }
@@ -1529,6 +1661,329 @@ fn translate_segments(segments: &mut [PathSegment], dx: f32, dy: f32) {
 use torcular_display::TEXT_GAMMA;
 
 #[allow(clippy::too_many_arguments)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+struct ClipMaskKey {
+    width: u32,
+    height: u32,
+    lo: u64,
+    hi: u64,
+}
+
+struct ClipMaskCache {
+    entries: HashMap<ClipMaskKey, Arc<Mask>, FastBuildHasher>,
+    order: VecDeque<ClipMaskKey>,
+    bytes: usize,
+}
+
+const CLIP_MASK_CACHE_BYTES: usize = 8 * 1024 * 1024;
+const CLIP_MASK_CACHE_ENTRIES: usize = 8192;
+const CLIP_MASK_CACHE_MAX_MASK: usize = 256 * 1024;
+
+thread_local! {
+    static CLIP_MASK_CACHE: RefCell<ClipMaskCache> = RefCell::new(ClipMaskCache {
+        entries: HashMap::default(),
+        order: VecDeque::new(),
+        bytes: 0,
+    });
+}
+
+fn mix_clip_hash(lo: &mut u64, hi: &mut u64, value: u64) {
+    const PRIME1: u64 = 0x0000_0100_0000_01b3;
+    const PRIME2: u64 = 0x9e37_79b9_7f4a_7c15;
+    *lo = (*lo ^ value).wrapping_mul(PRIME1);
+    *hi = (*hi ^ value.rotate_left(17)).wrapping_mul(PRIME2);
+}
+
+fn hash_clip_point(
+    lo: &mut u64,
+    hi: &mut u64,
+    transform: Transform,
+    x: f32,
+    y: f32,
+) {
+    let mut point = tiny_skia::Point::from_xy(x, y);
+    transform.map_point(&mut point);
+    mix_clip_hash(lo, hi, u64::from(point.x.to_bits()));
+    mix_clip_hash(lo, hi, u64::from(point.y.to_bits()));
+}
+
+fn clip_mask_key(
+    segments: &crate::ClipPath,
+    bbox: Rect,
+    even_odd: bool,
+    transform: Transform,
+    width: u32,
+    height: u32,
+) -> ClipMaskKey {
+    let mut lo = 0xcbf2_9ce4_8422_2325u64;
+    let mut hi = 0x9e37_79b9_7f4a_7c15u64;
+    mix_clip_hash(&mut lo, &mut hi, u64::from(width));
+    mix_clip_hash(&mut lo, &mut hi, u64::from(height));
+    mix_clip_hash(&mut lo, &mut hi, u64::from(even_odd));
+    for segment in segments.iter() {
+        match segment {
+            torcular_display::PathSegment::MoveTo(point) => {
+                mix_clip_hash(&mut lo, &mut hi, 0);
+                hash_clip_point(&mut lo, &mut hi, transform, point.x, point.y);
+            }
+            torcular_display::PathSegment::LineTo(point) => {
+                mix_clip_hash(&mut lo, &mut hi, 1);
+                hash_clip_point(&mut lo, &mut hi, transform, point.x, point.y);
+            }
+            torcular_display::PathSegment::CubicTo {
+                control1,
+                control2,
+                to,
+            } => {
+                mix_clip_hash(&mut lo, &mut hi, 2);
+                hash_clip_point(&mut lo, &mut hi, transform, control1.x, control1.y);
+                hash_clip_point(&mut lo, &mut hi, transform, control2.x, control2.y);
+                hash_clip_point(&mut lo, &mut hi, transform, to.x, to.y);
+            }
+            torcular_display::PathSegment::Close => {
+                mix_clip_hash(&mut lo, &mut hi, 3);
+            }
+        }
+    }
+    // Include the transformed bbox as well: a path that fails to build falls
+    // back to its bbox rectangle, and two distinct paths can share points.
+    let corners = [
+        (bbox.left as f32 / 1_000_000.0, bbox.bottom as f32 / 1_000_000.0),
+        (bbox.right as f32 / 1_000_000.0, bbox.bottom as f32 / 1_000_000.0),
+        (bbox.right as f32 / 1_000_000.0, bbox.top as f32 / 1_000_000.0),
+        (bbox.left as f32 / 1_000_000.0, bbox.top as f32 / 1_000_000.0),
+    ];
+    for (x, y) in corners {
+        hash_clip_point(&mut lo, &mut hi, transform, x, y);
+    }
+    ClipMaskKey {
+        width,
+        height,
+        lo,
+        hi,
+    }
+}
+
+fn clip_mask_cache_get(key: &ClipMaskKey) -> Option<Arc<Mask>> {
+    CLIP_MASK_CACHE.with(|cache| cache.borrow().entries.get(key).cloned())
+}
+
+fn clip_mask_cache_insert(key: ClipMaskKey, mask: &Mask) {
+    let bytes = mask.data().len();
+    if bytes == 0 || bytes > CLIP_MASK_CACHE_MAX_MASK {
+        return;
+    }
+    CLIP_MASK_CACHE.with(|cache| {
+        let mut cache = cache.borrow_mut();
+        if cache.entries.contains_key(&key) {
+            return;
+        }
+        while cache.bytes + bytes > CLIP_MASK_CACHE_BYTES
+            || cache.entries.len() >= CLIP_MASK_CACHE_ENTRIES
+        {
+            let Some(old) = cache.order.pop_front() else {
+                break;
+            };
+            if let Some(entry) = cache.entries.remove(&old) {
+                cache.bytes = cache.bytes.saturating_sub(entry.data().len());
+            }
+        }
+        cache.bytes += bytes;
+        cache.entries.insert(key, Arc::new(mask.clone()));
+        cache.order.push_back(key);
+    });
+}
+
+fn pixmap_is_opaque(pixmap: PixmapRef) -> bool {
+    let (pixels, _) = pixmap.data().as_chunks::<4>();
+    pixels.iter().all(|pixel| pixel[3] == 255)
+}
+
+/// Copies an opaque pixmap onto the canvas at an integer translation.  For a
+/// fully opaque source with Normal blend, opacity 1 and no mask, SourceOver
+/// is an exact replacement, so the pipeline and path setup are unnecessary.
+fn blit_opaque_pixmap(
+    canvas: &mut tiny_skia::PixmapMut<'_>,
+    source: PixmapRef,
+    x: i32,
+    y: i32,
+) {
+    let canvas_w = canvas.width() as i32;
+    let canvas_h = canvas.height() as i32;
+    let source_w = source.width() as i32;
+    let source_h = source.height() as i32;
+    let left = x.max(0);
+    let top = y.max(0);
+    let right = (x + source_w).min(canvas_w);
+    let bottom = (y + source_h).min(canvas_h);
+    if left >= right || top >= bottom {
+        return;
+    }
+    let start_x = (left - x) as usize;
+    let start_y = (top - y) as usize;
+    let width = (right - left) as usize;
+    let height = (bottom - top) as usize;
+    let src = source.data();
+    let src_stride = source_w as usize * 4;
+    let dst_stride = canvas_w as usize * 4;
+    let dst = canvas.data_mut();
+    for row in 0..height {
+        let s_off = (start_y + row) * src_stride + start_x * 4;
+        let d_off = (top as usize + row) * dst_stride + left as usize * 4;
+        dst[d_off..d_off + width * 4].copy_from_slice(&src[s_off..s_off + width * 4]);
+    }
+}
+
+/// Masked SourceOver for an opaque pixmap at an integer translation.  Mirrors
+/// tiny-skia's high-precision pipeline for a `Pattern` shader: normalize to
+/// f32, multiply by the 8-bit mask, blend SourceOver, then round to 8 bits.
+/// Returns false when the mask does not cover the canvas (caller falls back).
+fn blit_opaque_pixmap_masked(
+    canvas: &mut tiny_skia::PixmapMut<'_>,
+    source: PixmapRef,
+    x: i32,
+    y: i32,
+    mask: &tiny_skia::Mask,
+) -> bool {
+    let canvas_w = canvas.width();
+    let canvas_h = canvas.height();
+    if mask.width() != canvas_w || mask.height() != canvas_h {
+        return false;
+    }
+    let source_w = source.width() as i32;
+    let source_h = source.height() as i32;
+    let left = x.max(0);
+    let top = y.max(0);
+    let right = (x + source_w).min(canvas_w as i32);
+    let bottom = (y + source_h).min(canvas_h as i32);
+    if left >= right || top >= bottom {
+        return true;
+    }
+    const FACTOR: f32 = 1.0 / 255.0;
+    const COVERAGE: [f32; 256] = {
+        let mut table = [0.0f32; 256];
+        let mut index = 0;
+        while index < 256 {
+            table[index] = index as f32 / 255.0;
+            index += 1;
+        }
+        table
+    };
+    let round_u8 = |value: f32| -> u8 {
+        (value.max(0.0).min(1.0) * 255.0).round_ties_even() as u8
+    };
+    let start_x = (left - x) as usize;
+    let start_y = (top - y) as usize;
+    let width = (right - left) as usize;
+    let height = (bottom - top) as usize;
+    let src = source.data();
+    let src_stride = source_w as usize * 4;
+    let dst_stride = canvas_w as usize * 4;
+    let mask_data = mask.data();
+    let dst = canvas.data_mut();
+    for row in 0..height {
+        let sy = start_y + row;
+        let cy = top as usize + row;
+        let s_row = sy * src_stride + start_x * 4;
+        let d_row = cy * dst_stride + left as usize * 4;
+        let m_row = cy * canvas_w as usize + left as usize;
+        for column in 0..width {
+            let coverage = mask_data[m_row + column];
+            if coverage == 0 {
+                continue;
+            }
+            let source_pixel = &src[s_row + column * 4..s_row + column * 4 + 4];
+            if coverage == 255 {
+                let d_off = d_row + column * 4;
+                dst[d_off..d_off + 4].copy_from_slice(source_pixel);
+                continue;
+            }
+            let c = COVERAGE[coverage as usize];
+            let s_r = (source_pixel[0] as f32 * FACTOR) * c;
+            let s_g = (source_pixel[1] as f32 * FACTOR) * c;
+            let s_b = (source_pixel[2] as f32 * FACTOR) * c;
+            let s_a = (source_pixel[3] as f32 * FACTOR) * c;
+            let dest = &mut dst[d_row + column * 4..d_row + column * 4 + 4];
+            let inv = 1.0 - s_a;
+            let d_r = dest[0] as f32 * FACTOR;
+            let d_g = dest[1] as f32 * FACTOR;
+            let d_b = dest[2] as f32 * FACTOR;
+            let d_a = dest[3] as f32 * FACTOR;
+            dest[0] = round_u8(d_r * inv + s_r);
+            dest[1] = round_u8(d_g * inv + s_g);
+            dest[2] = round_u8(d_b * inv + s_b);
+            dest[3] = round_u8(d_a * inv + s_a);
+        }
+    }
+    true
+}
+
+/// Unmasked SourceOver for a possibly-transparent pixmap at an integer
+/// translation, mirroring tiny-skia's high-precision pattern pipeline.  Only
+/// worth using for small pixmaps where compiling a pipeline per draw costs
+/// more than the scalar loop.
+fn blit_pixmap_source_over(
+    canvas: &mut tiny_skia::PixmapMut<'_>,
+    source: PixmapRef,
+    x: i32,
+    y: i32,
+) {
+    let canvas_w = canvas.width() as i32;
+    let canvas_h = canvas.height() as i32;
+    let source_w = source.width() as i32;
+    let source_h = source.height() as i32;
+    let left = x.max(0);
+    let top = y.max(0);
+    let right = (x + source_w).min(canvas_w);
+    let bottom = (y + source_h).min(canvas_h);
+    if left >= right || top >= bottom {
+        return;
+    }
+    const FACTOR: f32 = 1.0 / 255.0;
+    let round_u8 = |value: f32| -> u8 {
+        (value.max(0.0).min(1.0) * 255.0).round_ties_even() as u8
+    };
+    let start_x = (left - x) as usize;
+    let start_y = (top - y) as usize;
+    let width = (right - left) as usize;
+    let height = (bottom - top) as usize;
+    let src = source.data();
+    let src_stride = source_w as usize * 4;
+    let dst_stride = canvas_w as usize * 4;
+    let dst = canvas.data_mut();
+    for row in 0..height {
+        let sy = start_y + row;
+        let cy = top as usize + row;
+        let s_row = sy * src_stride + start_x * 4;
+        let d_row = cy * dst_stride + left as usize * 4;
+        for column in 0..width {
+            let source_pixel = &src[s_row + column * 4..s_row + column * 4 + 4];
+            if source_pixel[3] == 0 {
+                continue;
+            }
+            if source_pixel[3] == 255 {
+                let d_off = d_row + column * 4;
+                dst[d_off..d_off + 4].copy_from_slice(source_pixel);
+                continue;
+            }
+            let s_r = source_pixel[0] as f32 * FACTOR;
+            let s_g = source_pixel[1] as f32 * FACTOR;
+            let s_b = source_pixel[2] as f32 * FACTOR;
+            let s_a = source_pixel[3] as f32 * FACTOR;
+            let dest = &mut dst[d_row + column * 4..d_row + column * 4 + 4];
+            let inv = 1.0 - s_a;
+            let d_r = dest[0] as f32 * FACTOR;
+            let d_g = dest[1] as f32 * FACTOR;
+            let d_b = dest[2] as f32 * FACTOR;
+            let d_a = dest[3] as f32 * FACTOR;
+            dest[0] = round_u8(d_r * inv + s_r);
+            dest[1] = round_u8(d_g * inv + s_g);
+            dest[2] = round_u8(d_b * inv + s_b);
+            dest[3] = round_u8(d_a * inv + s_a);
+        }
+    }
+}
+
 fn draw_op(
     canvas: &mut tiny_skia::PixmapMut<'_>,
     op: &DrawOp,
@@ -1675,11 +2130,12 @@ fn draw_op(
         }
         DrawOp::GlyphPath {
             outline,
-            origin,
             fill,
             blend,
+            glyph,
             ..
         } => {
+            let origin = glyph.origin;
             let Some(path) = build_clip_path_segments(&outline.segments) else {
                 return Ok(());
             };
@@ -1767,7 +2223,7 @@ fn draw_op(
             }
             if let Some(color) = stroke {
                 let mut paint = Paint::default();
-                paint.set_color(color_from(*color));
+                paint.set_color(color_from(**color));
                 paint.blend_mode = blend_mode(*blend);
                 paint.anti_alias = true;
                 let spec = stroke_spec(*width, stroke_style.as_deref(), viewport);
@@ -2067,22 +2523,68 @@ fn draw_op(
                             ),
                         ),
                     };
-                canvas.draw_pixmap(
-                    0,
-                    0,
-                    pixmap,
-                    &PixmapPaint {
-                        opacity,
-                        blend_mode: blend_mode(*blend),
-                        quality: if interpolate {
-                            tiny_skia::FilterQuality::Bilinear
-                        } else {
-                            tiny_skia::FilterQuality::Nearest
+                let integer_origin = (image_transform.sx == 1.0
+                    && image_transform.sy == 1.0
+                    && image_transform.kx == 0.0
+                    && image_transform.ky == 0.0
+                    && image_transform.tx.fract() == 0.0
+                    && image_transform.ty.fract() == 0.0)
+                    .then_some((image_transform.tx as i32, image_transform.ty as i32));
+                if let Some((ix, iy)) = integer_origin {
+                    if opacity == 1.0 && *blend == crate::BlendMode::Normal {
+                        match mask {
+                            None => {
+                                if pixmap_is_opaque(pixmap) {
+                                    blit_opaque_pixmap(canvas, pixmap, ix, iy);
+                                    return Ok(());
+                                }
+                            }
+                            // The scalar masked blend avoids a per-image
+                            // pipeline compile for tiny images; larger ones
+                            // stay on tiny-skia's vectorised path.
+                            Some(mask)
+                                if u64::from(pixmap.width()) * u64::from(pixmap.height())
+                                    <= 256 =>
+                            {
+                                if pixmap_is_opaque(pixmap)
+                                    && blit_opaque_pixmap_masked(canvas, pixmap, ix, iy, mask)
+                                {
+                                    return Ok(());
+                                }
+                            }
+                            Some(_) => {}
+                        }
+                    }
+                    canvas.draw_pixmap(
+                        ix,
+                        iy,
+                        pixmap,
+                        &PixmapPaint {
+                            opacity,
+                            blend_mode: blend_mode(*blend),
+                            quality: tiny_skia::FilterQuality::Nearest,
                         },
-                    },
-                    image_transform,
-                    mask,
-                );
+                        Transform::identity(),
+                        mask,
+                    );
+                } else {
+                    canvas.draw_pixmap(
+                        0,
+                        0,
+                        pixmap,
+                        &PixmapPaint {
+                            opacity,
+                            blend_mode: blend_mode(*blend),
+                            quality: if interpolate {
+                                tiny_skia::FilterQuality::Bilinear
+                            } else {
+                                tiny_skia::FilterQuality::Nearest
+                            },
+                        },
+                        image_transform,
+                        mask,
+                    );
+                }
             }
             // A failed image decode paints nothing: pdfium
             // cpdf_imagerenderer.cpp:86-88 and pdf.js canvas.js:4138-4143
@@ -3002,13 +3504,6 @@ fn draw_op(
             stroke,
             ops,
         } => {
-            // Build a device mask from the exact clip path, or its bbox when
-            // the content supplied no segments.
-            let clip_path = if segments.is_empty() {
-                rect_path(*bbox)
-            } else {
-                build_clip_path(segments).unwrap_or_else(|| rect_path(*bbox))
-            };
             // A clip mask is page-sized (tiny-skia requires Mask and Pixmap
             // to match), so the old path costs O(clips * page area): the
             // allocation, the zeroing and any parent/child combine each walk
@@ -3090,37 +3585,62 @@ fn draw_op(
                                 root,
                             ),
                             None => {
-                                mask_fill_path_with_aa(
-                                    &mut cropped_mask,
-                                    &clip_path,
-                                    rule,
-                                    true,
-                                    offset,
-                                );
+                                let area = u64::from(rect_w) * u64::from(rect_h);
+                                let mask_key = (area <= CLIP_MASK_CACHE_MAX_MASK as u64).then(|| {
+                                    clip_mask_key(
+                                        segments, *bbox, *even_odd, offset, rect_w, rect_h,
+                                    )
+                                });
+                                let shared = mask_key.and_then(|key| {
+                                    clip_mask_cache_get(&key).map(|mask| (key, mask))
+                                });
+                                let mask_ref: &Mask = match shared.as_ref() {
+                                    Some((_, mask)) => mask.as_ref(),
+                                    None => {
+                                        let clip_path = clip_path_from(segments, *bbox);
+                                        mask_fill_path_with_aa(
+                                            &mut cropped_mask,
+                                            &clip_path,
+                                            rule,
+                                            true,
+                                            offset,
+                                        );
+                                        if let Some(key) = mask_key {
+                                            clip_mask_cache_insert(key, &cropped_mask);
+                                        }
+                                        &cropped_mask
+                                    }
+                                };
                                 draw_ops_culled(
                                     &mut cropped.as_mut(),
                                     ops,
                                     offset,
                                     viewport,
-                                    Some(&cropped_mask),
+                                    Some(mask_ref),
                                     region,
                                     root,
                                 )
                             }
                         };
                         if draw_result.is_ok() {
-                            canvas.draw_pixmap(
-                                left,
-                                top,
-                                cropped.as_ref(),
-                                &PixmapPaint {
-                                    opacity: 1.0,
-                                    blend_mode: tiny_skia::BlendMode::SourceOver,
-                                    quality: tiny_skia::FilterQuality::Nearest,
-                                },
-                                Transform::identity(),
-                                None,
-                            );
+                            if rect_clip.is_some() && pixmap_is_opaque(cropped.as_ref()) {
+                                blit_opaque_pixmap(canvas, cropped.as_ref(), left, top);
+                            } else if u64::from(rect_w) * u64::from(rect_h) <= 256 {
+                                blit_pixmap_source_over(canvas, cropped.as_ref(), left, top);
+                            } else {
+                                canvas.draw_pixmap(
+                                    left,
+                                    top,
+                                    cropped.as_ref(),
+                                    &PixmapPaint {
+                                        opacity: 1.0,
+                                        blend_mode: tiny_skia::BlendMode::SourceOver,
+                                        quality: tiny_skia::FilterQuality::Nearest,
+                                    },
+                                    Transform::identity(),
+                                    None,
+                                );
+                            }
                         }
                         let pixmap_data = cropped.take();
                         let mask_data = cropped_mask.take();
@@ -3130,10 +3650,6 @@ fn draw_op(
                     }
                 }
             }
-            let mut local =
-                Mask::new(canvas.width(), canvas.height()).ok_or_else(|| RenderError {
-                    message: "cannot allocate a clip mask".to_string(),
-                })?;
             let rule = if *even_odd {
                 FillRule::EvenOdd
             } else {
@@ -3142,70 +3658,132 @@ fn draw_op(
             // pdfium collapses a rectangular clip to an integral device rect
             // with no anti-aliasing (`SetClip_Rect`, cfx_renderdevice.cpp);
             // any other path becomes an 8-bpp coverage mask.
-            if let Some(stroke) = stroke {
-                // A pattern used as a stroke colour is painted through the
-                // stroked path (`SetClip_PathStroke`, cpdf_renderstatus.cpp
-                // `ClipPattern`), so the clip is the stroke band rather than
-                // the filled path.
-                let mut band =
-                    Pixmap::new(canvas.width(), canvas.height()).ok_or_else(|| RenderError {
-                        message: "cannot allocate a stroke clip mask".to_string(),
-                    })?;
-                let mut paint = Paint::default();
-                paint.set_color(Color::WHITE);
-                paint.anti_alias = true;
-                let spec = stroke_spec(stroke.width, stroke.style.as_deref(), viewport);
-                stroke_path_with_aa(
-                    &mut band.as_mut(),
-                    &clip_path,
-                    &paint,
-                    &spec,
-                    transform,
-                    None,
-                );
-                local = Mask::from_pixmap(band.as_ref(), tiny_skia::MaskType::Alpha);
-            } else if let Some(device_rect) =
+            let device_rect = if stroke.is_none() {
                 clip_device_rect(segments, *bbox, transform, canvas.width(), canvas.height())
-            {
-                let mut builder = PathBuilder::new();
-                builder.move_to(device_rect.left(), device_rect.top());
-                builder.line_to(device_rect.right(), device_rect.top());
-                builder.line_to(device_rect.right(), device_rect.bottom());
-                builder.line_to(device_rect.left(), device_rect.bottom());
-                builder.close();
-                if let Some(path) = builder.finish() {
-                    local.fill_path(&path, FillRule::Winding, false, Transform::identity());
-                }
             } else {
-                mask_fill_path_with_aa(&mut local, &clip_path, rule, true, transform);
-            }
-            let combined = match mask {
-                Some(parent) => {
-                    let mut combined =
-                        Mask::new(canvas.width(), canvas.height()).ok_or_else(|| RenderError {
-                            message: "cannot allocate a clip mask".to_string(),
-                        })?;
-                    for ((dst, a), b) in combined
-                        .data_mut()
-                        .iter_mut()
-                        .zip(parent.data())
-                        .zip(local.data())
-                    {
-                        *dst = (*a).min(*b);
-                    }
-                    combined
-                }
-                None => local,
+                None
             };
-            draw_ops_culled(
+            let cache_key = if stroke.is_none()
+                && device_rect.is_none()
+                && u64::from(canvas.width()) * u64::from(canvas.height())
+                    <= CLIP_MASK_CACHE_MAX_MASK as u64
+            {
+                Some(clip_mask_key(
+                    segments,
+                    *bbox,
+                    *even_odd,
+                    transform,
+                    canvas.width(),
+                    canvas.height(),
+                ))
+            } else {
+                None
+            };
+            let cached = cache_key.and_then(|key| clip_mask_cache_get(&key));
+            let mut local = if cached.is_none() {
+                Some(take_mask_scratch(canvas.width(), canvas.height()).ok_or_else(|| {
+                    RenderError {
+                        message: "cannot allocate a clip mask".to_string(),
+                    }
+                })?)
+            } else {
+                None
+            };
+            if let Some(local) = local.as_mut() {
+                if let Some(stroke) = stroke {
+                    let clip_path = clip_path_from(segments, *bbox);
+                    // A pattern used as a stroke colour is painted through the
+                    // stroked path (`SetClip_PathStroke`, cpdf_renderstatus.cpp
+                    // `ClipPattern`), so the clip is the stroke band rather than
+                    // the filled path.
+                    let mut band = Pixmap::new(canvas.width(), canvas.height()).ok_or_else(
+                        || RenderError {
+                            message: "cannot allocate a stroke clip mask".to_string(),
+                        },
+                    )?;
+                    let mut paint = Paint::default();
+                    paint.set_color(Color::WHITE);
+                    paint.anti_alias = true;
+                    let spec = stroke_spec(stroke.width, stroke.style.as_deref(), viewport);
+                    stroke_path_with_aa(
+                        &mut band.as_mut(),
+                        &clip_path,
+                        &paint,
+                        &spec,
+                        transform,
+                        None,
+                    );
+                    *local = Mask::from_pixmap(band.as_ref(), tiny_skia::MaskType::Alpha);
+                } else if let Some(device_rect) = device_rect {
+                    let mut builder = PathBuilder::new();
+                    builder.move_to(device_rect.left(), device_rect.top());
+                    builder.line_to(device_rect.right(), device_rect.top());
+                    builder.line_to(device_rect.right(), device_rect.bottom());
+                    builder.line_to(device_rect.left(), device_rect.bottom());
+                    builder.close();
+                    if let Some(path) = builder.finish() {
+                        local.fill_path(&path, FillRule::Winding, false, Transform::identity());
+                    }
+                } else {
+                    let clip_path = clip_path_from(segments, *bbox);
+                    mask_fill_path_with_aa(local, &clip_path, rule, true, transform);
+                    if let Some(key) = cache_key {
+                        clip_mask_cache_insert(key, local);
+                    }
+                }
+            }
+            if let (Some(parent), Some(local)) = (mask, local.as_mut()) {
+                for (dst, source) in local.data_mut().iter_mut().zip(parent.data()) {
+                    *dst = (*dst).min(*source);
+                }
+            }
+            let mut combined = if mask.is_some() && local.is_none() {
+                let parent = mask.expect("checked");
+                let source = cached
+                    .as_deref()
+                    .expect("clip mask is either cached or allocated");
+                let mut combined = take_mask_scratch(canvas.width(), canvas.height()).ok_or_else(
+                    || RenderError {
+                        message: "cannot allocate a clip mask".to_string(),
+                    },
+                )?;
+                for ((dst, a), b) in combined
+                    .data_mut()
+                    .iter_mut()
+                    .zip(parent.data())
+                    .zip(source.data())
+                {
+                    *dst = (*a).min(*b);
+                }
+                Some(combined)
+            } else {
+                None
+            };
+            let mask_for_draw: &Mask = if let Some(local) = local.as_ref() {
+                local
+            } else if let Some(combined) = combined.as_ref() {
+                combined
+            } else {
+                cached
+                    .as_deref()
+                    .expect("clip mask is either cached or allocated")
+            };
+            let draw_result = draw_ops_culled(
                 canvas,
                 ops,
                 transform,
                 viewport,
-                Some(&combined),
+                Some(mask_for_draw),
                 clip,
                 root,
-            )?;
+            );
+            if let Some(local) = local.take() {
+                return_mask_scratch(local);
+            }
+            if let Some(combined) = combined.take() {
+                return_mask_scratch(combined);
+            }
+            draw_result?;
         }
     }
     Ok(())
@@ -3418,6 +3996,28 @@ fn stretch_weights_cached(
     })
 }
 
+thread_local! {
+    static STRETCH_SCRATCH: RefCell<Vec<u8>> = const { RefCell::new(Vec::new()) };
+}
+
+const STRETCH_SCRATCH_RETAIN: usize = 256 * 1024;
+
+fn take_stretch_scratch(len: usize) -> Vec<u8> {
+    let mut scratch = STRETCH_SCRATCH.with(|cell| std::mem::take(&mut *cell.borrow_mut()));
+    if scratch.len() < len {
+        scratch.resize(len, 0);
+    } else {
+        scratch.truncate(len);
+    }
+    scratch
+}
+
+fn release_stretch_scratch(scratch: Vec<u8>) {
+    if scratch.capacity() <= STRETCH_SCRATCH_RETAIN {
+        STRETCH_SCRATCH.with(|cell| *cell.borrow_mut() = scratch);
+    }
+}
+
 fn pdfium_stretch(
     pixmap: PixmapRef,
     dest_w: u32,
@@ -3457,43 +4057,140 @@ fn pdfium_stretch(
         }
         return Some(out);
     }
-    // Vertical pass into an intermediate buffer at source width.
-    let mut intermediate = vec![0u8; dest_h as usize * src_w * 4];
-    // One accumulator for every destination row: allocating a source-width
-    // u32 buffer per row was a measurable part of image scaling.
-    let mut acc = vec![0u32; src_w * 4];
+    // Vertical pass into an intermediate buffer at source width.  The common
+    // area-average filters are 1-4 taps; keeping them in registers avoids a
+    // read/write of the u32 accumulator row for every destination row and
+    // lets the simple tap loops vectorise.
+    let mut intermediate = take_stretch_scratch(dest_h as usize * src_w * 4);
+    let mut acc: Vec<u32> = Vec::new();
     for (dy, weights) in weights_y.taps.iter().enumerate() {
         let out = &mut intermediate[dy * src_w * 4..(dy + 1) * src_w * 4];
-        acc.fill(0);
-        for &(sy, weight) in weights {
-            let row = &src[sy * src_stride..(sy + 1) * src_stride];
-            for (x, cell) in acc.iter_mut().enumerate() {
-                *cell += weight * u32::from(row[x]);
+        let row = |sy: usize| &src[sy * src_stride..(sy + 1) * src_stride];
+        match weights.as_slice() {
+            [(sy0, w0)] => {
+                let row0 = row(*sy0);
+                for (dst, &byte) in out.iter_mut().zip(row0.iter()) {
+                    *dst = ((*w0 * u32::from(byte)) >> 16) as u8;
+                }
             }
-        }
-        for (x, cell) in acc.iter().enumerate() {
-            out[x] = (cell >> 16) as u8;
+            [(sy0, w0), (sy1, w1)] => {
+                let row0 = row(*sy0);
+                let row1 = row(*sy1);
+                for ((dst, &b0), &b1) in out.iter_mut().zip(row0.iter()).zip(row1.iter()) {
+                    let cell = *w0 * u32::from(b0) + *w1 * u32::from(b1);
+                    *dst = (cell >> 16) as u8;
+                }
+            }
+            [(sy0, w0), (sy1, w1), (sy2, w2)] => {
+                let row0 = row(*sy0);
+                let row1 = row(*sy1);
+                let row2 = row(*sy2);
+                for (((dst, &b0), &b1), &b2) in out
+                    .iter_mut()
+                    .zip(row0.iter())
+                    .zip(row1.iter())
+                    .zip(row2.iter())
+                {
+                    let cell =
+                        *w0 * u32::from(b0) + *w1 * u32::from(b1) + *w2 * u32::from(b2);
+                    *dst = (cell >> 16) as u8;
+                }
+            }
+            [(sy0, w0), (sy1, w1), (sy2, w2), (sy3, w3)] => {
+                let row0 = row(*sy0);
+                let row1 = row(*sy1);
+                let row2 = row(*sy2);
+                let row3 = row(*sy3);
+                for ((((dst, &b0), &b1), &b2), &b3) in out
+                    .iter_mut()
+                    .zip(row0.iter())
+                    .zip(row1.iter())
+                    .zip(row2.iter())
+                    .zip(row3.iter())
+                {
+                    let cell = *w0 * u32::from(b0)
+                        + *w1 * u32::from(b1)
+                        + *w2 * u32::from(b2)
+                        + *w3 * u32::from(b3);
+                    *dst = (cell >> 16) as u8;
+                }
+            }
+            _ => {
+                let stride4 = src_w * 4;
+                if acc.len() != stride4 {
+                    acc.resize(stride4, 0);
+                }
+                acc.fill(0);
+                for &(sy, weight) in weights {
+                    let row = row(sy);
+                    for (cell, &byte) in acc.iter_mut().zip(row.iter()) {
+                        *cell += weight * u32::from(byte);
+                    }
+                }
+                for (dst, &cell) in out.iter_mut().zip(acc.iter()) {
+                    *dst = (cell >> 16) as u8;
+                }
+            }
         }
     }
     // Horizontal pass into the destination pixmap.
-    let mut out = Pixmap::new(dest_w, dest_h)?;
+    let mut out = match Pixmap::new(dest_w, dest_h) {
+        Some(out) => out,
+        None => {
+            release_stretch_scratch(intermediate);
+            return None;
+        }
+    };
     let out_data = out.data_mut();
     let out_stride = dest_w as usize * 4;
     for dy in 0..dest_h as usize {
         let row = &intermediate[dy * src_w * 4..(dy + 1) * src_w * 4];
+        let out_row = &mut out_data[dy * out_stride..(dy + 1) * out_stride];
         for (dx, weights) in weights_x.taps.iter().enumerate() {
-            let mut acc = [0u32; 4];
-            for &(sx, weight) in weights {
-                for (c, cell) in acc.iter_mut().enumerate() {
-                    *cell += weight * u32::from(row[sx * 4 + c]);
+            let dst = &mut out_row[dx * 4..dx * 4 + 4];
+            match weights.as_slice() {
+                [(sx0, w0)] => {
+                    let source = &row[sx0 * 4..sx0 * 4 + 4];
+                    for c in 0..4 {
+                        dst[c] = ((*w0 * u32::from(source[c])) >> 16) as u8;
+                    }
                 }
-            }
-            let out_row = &mut out_data[dy * out_stride..(dy + 1) * out_stride];
-            for (c, cell) in acc.iter().enumerate() {
-                out_row[dx * 4 + c] = (cell >> 16) as u8;
+                [(sx0, w0), (sx1, w1)] => {
+                    let source0 = &row[sx0 * 4..sx0 * 4 + 4];
+                    let source1 = &row[sx1 * 4..sx1 * 4 + 4];
+                    for c in 0..4 {
+                        let cell =
+                            *w0 * u32::from(source0[c]) + *w1 * u32::from(source1[c]);
+                        dst[c] = (cell >> 16) as u8;
+                    }
+                }
+                [(sx0, w0), (sx1, w1), (sx2, w2)] => {
+                    let source0 = &row[sx0 * 4..sx0 * 4 + 4];
+                    let source1 = &row[sx1 * 4..sx1 * 4 + 4];
+                    let source2 = &row[sx2 * 4..sx2 * 4 + 4];
+                    for c in 0..4 {
+                        let cell = *w0 * u32::from(source0[c])
+                            + *w1 * u32::from(source1[c])
+                            + *w2 * u32::from(source2[c]);
+                        dst[c] = (cell >> 16) as u8;
+                    }
+                }
+                _ => {
+                    let mut acc = [0u32; 4];
+                    for &(sx, weight) in weights {
+                        let source = &row[sx * 4..sx * 4 + 4];
+                        for (c, cell) in acc.iter_mut().enumerate() {
+                            *cell += weight * u32::from(source[c]);
+                        }
+                    }
+                    for (c, cell) in acc.iter().enumerate() {
+                        dst[c] = (cell >> 16) as u8;
+                    }
+                }
             }
         }
     }
+    release_stretch_scratch(intermediate);
     Some(out)
 }
 
@@ -3592,7 +4289,7 @@ struct ImageCacheEntry {
 
 #[derive(Default)]
 struct ImageCache {
-    entries: HashMap<ImageCacheKey, ImageCacheEntry>,
+    entries: HashMap<ImageCacheKey, ImageCacheEntry, FastBuildHasher>,
     order: VecDeque<ImageCacheKey>,
     bytes: usize,
 }
@@ -3633,8 +4330,9 @@ thread_local! {
     /// interpolate).  A page can place thousands of images that share a
     /// handful of source sizes, so rebuilding the same table per placement
     /// (f64 area/weight math) is pure work.  Bounded and cleared as a whole.
-    static STRETCH_WEIGHTS: RefCell<HashMap<(usize, usize, bool), Arc<StretchTable>>> =
-        RefCell::new(HashMap::new());
+    static STRETCH_WEIGHTS: RefCell<
+        HashMap<(usize, usize, bool), Arc<StretchTable>, FastBuildHasher>,
+    > = RefCell::new(HashMap::default());
 }
 
 const STRETCH_WEIGHT_CACHE: usize = 512;
@@ -4337,13 +5035,19 @@ fn decode_image_base(image: &ImageData, intent: u8, bpc: Bpc) -> Option<Pixmap> 
         return None;
     }
     let (width, height, mut rgba) = decode_image_rgba(image, intent, bpc)?;
-    // Decoders emit straight alpha; fold it like decode_image does (the
-    // base is opaque, so this is a no-op for well-formed images).
-    for pixel in rgba.as_chunks_mut::<4>().0 {
-        let alpha = pixel[3] as u16;
-        if alpha != 255 {
-            for channel in &mut pixel[..3] {
-                *channel = (u16::from(*channel) * alpha / 255) as u8;
+    // Decoders emit straight alpha; fold it like decode_image does.  Most
+    // images have no alpha source at all, so skip scanning the whole buffer
+    // when the colour decoder is known to produce alpha 255.
+    let may_have_alpha = image.image_mask
+        || image.mask_ranges.is_some()
+        || matches!(image.filter, ImageFilter::Jpx);
+    if may_have_alpha {
+        for pixel in rgba.as_chunks_mut::<4>().0 {
+            let alpha = pixel[3] as u16;
+            if alpha != 255 {
+                for channel in &mut pixel[..3] {
+                    *channel = (u16::from(*channel) * alpha / 255) as u8;
+                }
             }
         }
     }
@@ -4753,12 +5457,21 @@ fn decode_image(image: &ImageData, intent: u8, bpc: Bpc) -> Option<Pixmap> {
     }
     // tiny-skia bitmaps are premultiplied.  Decoders emit straight alpha, so
     // fold the colour channels down here; with an /SMask the alpha can be
-    // partial and an unpremultiplied source composites as garbage.
-    for pixel in rgba.as_chunks_mut::<4>().0 {
-        let alpha = pixel[3] as u16;
-        if alpha != 255 {
-            for channel in &mut pixel[..3] {
-                *channel = (u16::from(*channel) * alpha / 255) as u8;
+    // partial and an unpremultiplied source composites as garbage.  Skip the
+    // full pass for the common opaque base decode.
+    let may_have_alpha = image.smask.is_some()
+        || image.mask_image.is_some()
+        || image.matte.is_some()
+        || image.image_mask
+        || image.mask_ranges.is_some()
+        || matches!(image.filter, ImageFilter::Jpx);
+    if may_have_alpha {
+        for pixel in rgba.as_chunks_mut::<4>().0 {
+            let alpha = pixel[3] as u16;
+            if alpha != 255 {
+                for channel in &mut pixel[..3] {
+                    *channel = (u16::from(*channel) * alpha / 255) as u8;
+                }
             }
         }
     }
@@ -5922,7 +6635,7 @@ fn coverage_op(op: &DrawOp) -> DrawOp {
             blend,
             ..
         } => {
-            for color in [fill.as_mut(), stroke.as_mut()].into_iter().flatten() {
+            for color in [fill.as_mut(), stroke.as_deref_mut()].into_iter().flatten() {
                 if color[3] > 0.0 {
                     color[3] = 1.0;
                 }
@@ -6010,6 +6723,36 @@ thread_local! {
     /// used to allocate and zero a fresh pair.  Buffers are returned after the
     /// cell is composited, keeping at most a few small pairs per thread.
     static CLIP_BUFFERS: RefCell<Vec<(Vec<u8>, Vec<u8>)>> = RefCell::new(Vec::new());
+}
+
+thread_local! {
+    /// Reusable standalone clip masks for the general/nested clip path; the
+    /// stacked clip recursion returns buffers in LIFO order.
+    static MASK_SCRATCH: RefCell<Vec<Vec<u8>>> = const { RefCell::new(Vec::new()) };
+}
+
+fn take_mask_scratch(width: u32, height: u32) -> Option<Mask> {
+    let len = (width as usize).checked_mul(height as usize)?;
+    let mut data = MASK_SCRATCH
+        .with(|pool| pool.borrow_mut().pop())
+        .unwrap_or_default();
+    data.resize(len, 0);
+    data.fill(0);
+    let size = IntSize::from_wh(width, height)?;
+    Mask::from_vec(data, size)
+}
+
+fn return_mask_scratch(mask: Mask) {
+    let data = mask.take();
+    if data.capacity() > 256 * 1024 {
+        return;
+    }
+    MASK_SCRATCH.with(|pool| {
+        let mut pool = pool.borrow_mut();
+        if pool.len() < 8 {
+            pool.push(data);
+        }
+    });
 }
 
 fn take_clip_buffers(width: u32, height: u32) -> Option<(Pixmap, Mask)> {
@@ -6418,6 +7161,14 @@ fn build_clip_path_iter(
         builder.finish()
     } else {
         None
+    }
+}
+
+fn clip_path_from(segments: &crate::ClipPath, bbox: Rect) -> tiny_skia::Path {
+    if segments.is_empty() {
+        rect_path(bbox)
+    } else {
+        build_clip_path(segments).unwrap_or_else(|| rect_path(bbox))
     }
 }
 
@@ -7602,7 +8353,7 @@ mod tests {
                 segments: vec![PathSegment::MoveTo(Point::new(10_000_000, 10_000_000))],
                 bbox: Rect::new(10_000_000, 10_000_000, 10_000_000, 10_000_000),
                 fill: Some([0.0, 0.0, 0.0, 1.0]),
-                stroke: Some([0.0, 0.0, 0.0, 1.0]),
+                stroke: Some(Box::new([0.0, 0.0, 0.0, 1.0])),
                 width: 1.0,
                 stroke_style: None,
                 even_odd: false,
@@ -7641,7 +8392,7 @@ mod tests {
             ],
             bbox: Rect::new(50_000_000, 50_000_000, 50_000_000, 50_000_000),
             fill: None,
-            stroke: Some([0.0, 0.0, 0.0, 1.0]),
+            stroke: Some(Box::new([0.0, 0.0, 0.0, 1.0])),
             width: 4.0,
             stroke_style: Some(Arc::new(StrokeStyle {
                 cap,
@@ -8465,7 +9216,7 @@ mod tests {
             ],
             bbox: Rect::new(10_000_000, 49_000_000, 90_000_000, 51_000_000),
             fill: None,
-            stroke: Some([1.0, 0.0, 0.0, 1.0]),
+            stroke: Some(Box::new([1.0, 0.0, 0.0, 1.0])),
             width: 2.0,
             stroke_style: dash.map(|dash| {
                 Arc::new(crate::StrokeStyle {
@@ -9844,7 +10595,7 @@ mod tests {
                     // width still marks the band as vector.
                     bbox: Rect::new(40_000_000, 60_000_000, 60_000_000, 60_000_000),
                     fill: None,
-                    stroke: Some([0.0, 0.0, 0.0, 1.0]),
+                    stroke: Some(Box::new([0.0, 0.0, 0.0, 1.0])),
                     width: 2.0,
                     stroke_style: None,
                     even_odd: false,
