@@ -3354,11 +3354,19 @@ fn stretch_weights_with(
 /// pdfium does (rows first, then columns).  Returns `None` when no
 /// resampling is needed or the destination is too large to buffer.
 
+struct StretchTable {
+    taps: Vec<Vec<StretchWeight>>,
+    nearest: bool,
+    /// For a nearest table, the source index of every destination position as
+    /// a flat array so the magnify hot loop avoids nested `Vec` lookups.
+    indices: Vec<u32>,
+}
+
 fn stretch_weights_cached(
     dest_len: usize,
     src_len: usize,
     interpolate: bool,
-) -> Arc<Vec<Vec<StretchWeight>>> {
+) -> Arc<StretchTable> {
     let key = (dest_len, src_len, interpolate);
     STRETCH_WEIGHTS.with(|cache| {
         let mut cache = cache.borrow_mut();
@@ -3368,7 +3376,20 @@ fn stretch_weights_cached(
         if cache.len() >= STRETCH_WEIGHT_CACHE {
             cache.clear();
         }
-        let weights = Arc::new(stretch_weights_with(dest_len, src_len, interpolate));
+        let taps = stretch_weights_with(dest_len, src_len, interpolate);
+        let nearest = taps
+            .iter()
+            .all(|weights| weights.len() == 1 && weights[0].1 == 1 << 16);
+        let indices = if nearest {
+            taps.iter().map(|weights| weights[0].0 as u32).collect()
+        } else {
+            Vec::new()
+        };
+        let weights = Arc::new(StretchTable {
+            taps,
+            nearest,
+            indices,
+        });
         cache.insert(key, Arc::clone(&weights));
         weights
     })
@@ -3397,19 +3418,18 @@ fn pdfium_stretch(
     let weights_x = stretch_weights_cached(dest_w as usize, src_w, interpolate);
     // Nearest-neighbour magnification has one exact tap per axis; copy the
     // source pixels directly instead of running two weighted passes.
-    if weights_y.iter().all(|weights| weights.len() == 1 && weights[0].1 == 1 << 16)
-        && weights_x.iter().all(|weights| weights.len() == 1 && weights[0].1 == 1 << 16)
-    {
+    if weights_y.nearest && weights_x.nearest {
         let mut out = Pixmap::new(dest_w, dest_h)?;
         let out_data = out.data_mut();
         let out_stride = dest_w as usize * 4;
-        for (dy, weights) in weights_y.iter().enumerate() {
-            let source_row = weights[0].0 * src_stride;
+        let x_indices = &weights_x.indices;
+        for (dy, &sy) in weights_y.indices.iter().enumerate() {
+            let source_row = sy as usize * src_stride;
             let out_row = dy * out_stride;
-            for (dx, weights) in weights_x.iter().enumerate() {
-                let source = source_row + weights[0].0 * 4;
-                out_data[out_row + dx * 4..out_row + dx * 4 + 4]
-                    .copy_from_slice(&src[source..source + 4]);
+            let out_row = &mut out_data[out_row..out_row + out_stride];
+            for (dst, &sx) in out_row.chunks_exact_mut(4).zip(x_indices.iter()) {
+                let source = source_row + sx as usize * 4;
+                dst.copy_from_slice(&src[source..source + 4]);
             }
         }
         return Some(out);
@@ -3419,7 +3439,7 @@ fn pdfium_stretch(
     // One accumulator for every destination row: allocating a source-width
     // u32 buffer per row was a measurable part of image scaling.
     let mut acc = vec![0u32; src_w * 4];
-    for (dy, weights) in weights_y.iter().enumerate() {
+    for (dy, weights) in weights_y.taps.iter().enumerate() {
         let out = &mut intermediate[dy * src_w * 4..(dy + 1) * src_w * 4];
         acc.fill(0);
         for &(sy, weight) in weights {
@@ -3438,7 +3458,7 @@ fn pdfium_stretch(
     let out_stride = dest_w as usize * 4;
     for dy in 0..dest_h as usize {
         let row = &intermediate[dy * src_w * 4..(dy + 1) * src_w * 4];
-        for (dx, weights) in weights_x.iter().enumerate() {
+        for (dx, weights) in weights_x.taps.iter().enumerate() {
             let mut acc = [0u32; 4];
             for &(sx, weight) in weights {
                 for (c, cell) in acc.iter_mut().enumerate() {
@@ -3590,7 +3610,7 @@ thread_local! {
     /// interpolate).  A page can place thousands of images that share a
     /// handful of source sizes, so rebuilding the same table per placement
     /// (f64 area/weight math) is pure work.  Bounded and cleared as a whole.
-    static STRETCH_WEIGHTS: RefCell<HashMap<(usize, usize, bool), Arc<Vec<Vec<StretchWeight>>>>> =
+    static STRETCH_WEIGHTS: RefCell<HashMap<(usize, usize, bool), Arc<StretchTable>>> =
         RefCell::new(HashMap::new());
 }
 
