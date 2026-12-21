@@ -1082,6 +1082,164 @@ fn glyph_bitmap_matrix(device: Transform, rotated_page: bool) -> [f64; 4] {
     ]
 }
 
+/// Cached raster of one fill-only glyph outline.  After `glyph_run_shifts`
+/// every bitmap-path glyph origin lands on an integer device pixel, so the
+/// glyph's raster relative to that origin is identical wherever it appears at
+/// the same scale, rotation and colour.  `left`/`top` are the integer offset
+/// of the pixmap from the snapped origin.
+struct GlyphCacheEntry {
+    pixmap: Arc<Pixmap>,
+    left: i32,
+    top: i32,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+struct GlyphCacheKey {
+    shape: u64,
+    sx: u32,
+    ky: u32,
+    kx: u32,
+    sy: u32,
+    r: u32,
+    g: u32,
+    b: u32,
+    a: u32,
+}
+
+thread_local! {
+    static GLYPH_CACHE: RefCell<(HashMap<GlyphCacheKey, Arc<GlyphCacheEntry>>, usize)> =
+        RefCell::new((HashMap::new(), 0));
+}
+
+const GLYPH_CACHE_BYTES: usize = 8 * 1024 * 1024;
+
+/// Draws a single fill-only glyph through the raster cache.  Returns false
+/// when the op is not cacheable (stroke, non-Normal blend, huge text, no
+/// shape id, degenerate path), leaving the caller to use the direct path.
+#[allow(clippy::too_many_arguments)]
+fn draw_glyph_cached(
+    canvas: &mut tiny_skia::PixmapMut<'_>,
+    op: &DrawOp,
+    glyph: crate::GlyphSnap,
+    snapped_x: i32,
+    snapped_y: i32,
+    transform: Transform,
+    viewport: &Viewport,
+    mask: Option<&Mask>,
+) -> Result<bool, RenderError> {
+    let DrawOp::Path {
+        segments,
+        fill: Some(fill),
+        stroke: None,
+        blend,
+        ..
+    } = op
+    else {
+        return Ok(false);
+    };
+    if *blend != crate::BlendMode::Normal
+        || glyph.shape == 0
+        || glyph.size * viewport.scale > 50.0
+    {
+        return Ok(false);
+    }
+    let key = GlyphCacheKey {
+        shape: glyph.shape,
+        sx: transform.sx.to_bits(),
+        ky: transform.ky.to_bits(),
+        kx: transform.kx.to_bits(),
+        sy: transform.sy.to_bits(),
+        r: fill[0].to_bits(),
+        g: fill[1].to_bits(),
+        b: fill[2].to_bits(),
+        a: fill[3].to_bits(),
+    };
+    let hit = GLYPH_CACHE.with(|cache| cache.borrow().0.get(&key).cloned());
+    if let Some(entry) = hit {
+        canvas.draw_pixmap(
+            snapped_x + entry.left,
+            snapped_y + entry.top,
+            entry.pixmap.as_ref().as_ref(),
+            &PixmapPaint {
+                opacity: 1.0,
+                blend_mode: tiny_skia::BlendMode::SourceOver,
+                quality: tiny_skia::FilterQuality::Nearest,
+            },
+            Transform::identity(),
+            mask,
+        );
+        return Ok(true);
+    }
+    let Some(path) = build_path(segments) else {
+        return Ok(false);
+    };
+    let relative = Transform::from_row(
+        transform.sx,
+        transform.ky,
+        transform.kx,
+        transform.sy,
+        transform.tx - snapped_x as f32,
+        transform.ty - snapped_y as f32,
+    );
+    let Some(device) = path.clone().transform(relative) else {
+        return Ok(false);
+    };
+    let bounds = device.bounds();
+    let left = bounds.left().floor() as i32;
+    let top = bounds.top().floor() as i32;
+    let width = bounds.right().ceil() as i32 - left;
+    let height = bounds.bottom().ceil() as i32 - top;
+    if width <= 0 || height <= 0 || width > 4096 || height > 4096 {
+        return Ok(false);
+    }
+    let Some(mut pixmap) = Pixmap::new(width as u32, height as u32) else {
+        return Ok(false);
+    };
+    let mut paint = Paint::default();
+    paint.set_color(color_from(*fill));
+    paint.blend_mode = tiny_skia::BlendMode::SourceOver;
+    paint.anti_alias = true;
+    let local = Transform::from_row(1.0, 0.0, 0.0, 1.0, -left as f32, -top as f32);
+    if exact_aa_enabled() {
+        pixmap
+            .as_mut()
+            .fill_path_exact_aa(&device, &paint, FillRule::Winding, local, None);
+    } else {
+        pixmap
+            .as_mut()
+            .fill_path(&device, &paint, FillRule::Winding, local, None);
+    }
+    let bytes = pixmap.data().len();
+    let entry = Arc::new(GlyphCacheEntry {
+        pixmap: Arc::new(pixmap),
+        left,
+        top,
+    });
+    GLYPH_CACHE.with(|cache| {
+        let mut cache = cache.borrow_mut();
+        if cache.1.saturating_add(bytes) > GLYPH_CACHE_BYTES {
+            cache.0.clear();
+            cache.1 = 0;
+        }
+        if cache.0.insert(key, Arc::clone(&entry)).is_none() {
+            cache.1 += bytes;
+        }
+    });
+    canvas.draw_pixmap(
+        snapped_x + entry.left,
+        snapped_y + entry.top,
+        entry.pixmap.as_ref().as_ref(),
+        &PixmapPaint {
+            opacity: 1.0,
+            blend_mode: tiny_skia::BlendMode::SourceOver,
+            quality: tiny_skia::FilterQuality::Nearest,
+        },
+        Transform::identity(),
+        mask,
+    );
+    Ok(true)
+}
+
 fn draw_glyph_run(
     canvas: &mut tiny_skia::PixmapMut<'_>,
     ops: &[DrawOp],
@@ -1123,16 +1281,38 @@ fn draw_glyph_run(
             })
             .unwrap_or(0);
         let (device_dx, device_dy) = shifts[index];
-        if device_dx.abs() < 1e-4 && device_dy.abs() < 1e-4 {
-            draw_op(canvas, op, transform, viewport, mask, clip, root)?;
+        let mut device_origin = tiny_skia::Point::from_xy(
+            glyph.origin.x as f32 / 1_000_000.0,
+            glyph.origin.y as f32 / 1_000_000.0,
+        );
+        transform.map_point(&mut device_origin);
+        let snapped_x = (device_origin.x + device_dx).round() as i32;
+        let snapped_y = (device_origin.y + device_dy).round() as i32;
+        let shifted;
+        let effective = if device_dx.abs() < 1e-4 && device_dy.abs() < 1e-4 {
+            op
+        } else {
+            let (page_dx, page_dy) = page_delta(transform, device_dx, device_dy);
+            let mut copy = op.clone();
+            if let DrawOp::Path { segments, .. } = &mut copy {
+                translate_segments(segments, page_dx, page_dy);
+            }
+            shifted = copy;
+            &shifted
+        };
+        if draw_glyph_cached(
+            canvas,
+            effective,
+            *glyph,
+            snapped_x,
+            snapped_y,
+            transform,
+            viewport,
+            mask,
+        )? {
             continue;
         }
-        let (page_dx, page_dy) = page_delta(transform, device_dx, device_dy);
-        let mut shifted = op.clone();
-        if let DrawOp::Path { segments, .. } = &mut shifted {
-            translate_segments(segments, page_dx, page_dy);
-        }
-        draw_op(canvas, &shifted, transform, viewport, mask, clip, root)?;
+        draw_op(canvas, effective, transform, viewport, mask, clip, root)?;
     }
     // A single op can outlive the deadline (large image decode/draw); report
     // cancellation even when it was the last op in the list.
@@ -9043,6 +9223,7 @@ mod tests {
             advance: Point::new((advance * 1_000_000.0).round() as i64, 0),
             run: 1,
             size: 10.0,
+            shape: 0,
         };
         let viewport = Viewport {
             x: 0.0,
@@ -9296,6 +9477,7 @@ mod tests {
             advance: Point::new(1_000_000, 0),
             run: 7,
             size: 10.0,
+            shape: 0,
         };
         let viewport = Viewport {
             x: 0.0,
