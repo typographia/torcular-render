@@ -5657,33 +5657,46 @@ fn decode_raw_image_rgba_8(
         && image.smask.is_none()
     {
         let samples = &image.data[..row_bytes * height];
-        let mut rgba = Vec::with_capacity(width * height * 4);
+        let mut rgba = vec![0u8; width * height * 4];
+        let pixels = rgba.as_chunks_mut::<4>().0;
         match image.color_space {
             ImageColorSpace::Rgb => {
-                for sample in samples.chunks_exact(3) {
-                    rgba.extend_from_slice(&[sample[0], sample[1], sample[2], 255]);
+                for (pixel, sample) in pixels.iter_mut().zip(samples.chunks_exact(3)) {
+                    *pixel = [sample[0], sample[1], sample[2], 255];
                 }
             }
             ImageColorSpace::Gray => {
-                for &value in samples {
-                    rgba.extend_from_slice(&[value, value, value, 255]);
+                for (pixel, &value) in pixels.iter_mut().zip(samples.iter()) {
+                    *pixel = [value, value, value, 255];
                 }
             }
             ImageColorSpace::Cmyk => {
-                for sample in samples.chunks_exact(4) {
+                for (pixel, sample) in pixels.iter_mut().zip(samples.chunks_exact(4)) {
                     let rgb = cmyk_rgb(
                         image,
                         [sample[0], sample[1], sample[2], sample[3]],
                         intent,
                         bpc,
                     );
-                    rgba.extend_from_slice(&[rgb[0], rgb[1], rgb[2], 255]);
+                    *pixel = [rgb[0], rgb[1], rgb[2], 255];
                 }
             }
             ImageColorSpace::Indexed => {
-                for &sample in samples {
-                    let entry = indexed_rgb(image, usize::from(sample), intent, bpc);
-                    rgba.extend_from_slice(&[entry[0], entry[1], entry[2], 255]);
+                let palette_len = image.palette.as_deref().map_or(1, Vec::len);
+                if width * height > 256 && palette_len > 0 && palette_len <= 256 {
+                    let mut lut = [[0u8; 3]; 256];
+                    for (index, entry) in lut.iter_mut().enumerate() {
+                        *entry = indexed_rgb(image, index, intent, bpc);
+                    }
+                    for (pixel, &sample) in pixels.iter_mut().zip(samples.iter()) {
+                        let entry = lut[usize::from(sample)];
+                        *pixel = [entry[0], entry[1], entry[2], 255];
+                    }
+                } else {
+                    for (pixel, &sample) in pixels.iter_mut().zip(samples.iter()) {
+                        let entry = indexed_rgb(image, usize::from(sample), intent, bpc);
+                        *pixel = [entry[0], entry[1], entry[2], 255];
+                    }
                 }
             }
         }
