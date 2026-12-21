@@ -902,6 +902,14 @@ fn tile_origin(
     )
 }
 
+fn op_glyph(op: &DrawOp) -> Option<&crate::GlyphSnap> {
+    match op {
+        DrawOp::Path { glyph: Some(glyph), .. } => Some(glyph.as_ref()),
+        DrawOp::GlyphPath { glyph, .. } => Some(glyph),
+        _ => None,
+    }
+}
+
 fn draw_ops_culled(
     canvas: &mut tiny_skia::PixmapMut<'_>,
     ops: &[DrawOp],
@@ -924,26 +932,14 @@ fn draw_ops_culled(
         if render_cancelled() {
             return Err(RenderError::cancelled());
         }
-        let run = match &ops[index] {
-            DrawOp::Path {
-                glyph: Some(glyph), ..
-            }
-            | DrawOp::GlyphPath { glyph, .. } => Some(glyph.run),
-            _ => None,
-        };
+        let run = op_glyph(&ops[index]).map(|glyph| glyph.run);
         if let Some(run) = run {
             let mut end = index + 1;
             while end < ops.len() {
-                match &ops[end] {
-                    DrawOp::Path {
-                        glyph: Some(glyph), ..
-                    }
-                    | DrawOp::GlyphPath { glyph, .. }
-                        if glyph.run == run =>
-                    {
-                        end += 1
-                    }
-                    _ => break,
+                if op_glyph(&ops[end]).is_some_and(|glyph| glyph.run == run) {
+                    end += 1;
+                } else {
+                    break;
                 }
             }
             let visible = match clip {
@@ -1493,13 +1489,7 @@ fn draw_glyph_run(
     // distinct glyphs in run order for the advance correction.
     let mut glyphs: Vec<crate::GlyphSnap> = Vec::new();
     for op in ops {
-        if let DrawOp::Path {
-            glyph: Some(glyph), ..
-        }
-        | DrawOp::GlyphPath {
-            glyph, ..
-        } = op
-        {
+        if let Some(glyph) = op_glyph(op) {
             if glyphs
                 .last()
                 .is_none_or(|last| last.origin != glyph.origin || last.advance != glyph.advance)
@@ -1511,11 +1501,7 @@ fn draw_glyph_run(
     let shifts = glyph_run_shifts(&glyphs, transform, viewport);
     let mut cursor = 0usize;
     for op in ops {
-        let Some(glyph) = (match op {
-            DrawOp::Path { glyph, .. } => glyph.as_ref(),
-            DrawOp::GlyphPath { glyph, .. } => Some(glyph),
-            _ => None,
-        }) else {
+        let Some(glyph) = op_glyph(op) else {
             draw_op(canvas, op, transform, viewport, mask, clip, root)?;
             continue;
         };
@@ -9811,7 +9797,7 @@ mod tests {
     fn a_glyph_is_painted_at_its_snapped_device_origin() {
         // A 1x1 square at page x=2.3 would leave a 70% coverage edge at
         // device pixel 2; snapping moves it to 2.0 so the pixel is solid.
-        let square = |glyph: Option<crate::GlyphSnap>, rect_aa: bool| DrawOp::Path {
+        let square = |glyph: Option<Box<crate::GlyphSnap>>, rect_aa: bool| DrawOp::Path {
             segments: vec![
                 PathSegment::MoveTo(Point::new(2_300_000, 5_000_000)),
                 PathSegment::LineTo(Point::new(3_300_000, 5_000_000)),
@@ -9850,7 +9836,7 @@ mod tests {
             };
             render(&list, &viewport).unwrap()
         };
-        let snapped_pixmap = render_one(Some(snapped), false);
+        let snapped_pixmap = render_one(Some(Box::new(snapped)), false);
         let offset = (14 * snapped_pixmap.width() as usize + 2) * 4;
         assert_eq!(
             &snapped_pixmap.data()[offset..offset + 4],
