@@ -6148,7 +6148,7 @@ fn clip_device_rect(
     width: u32,
     height: u32,
 ) -> Option<tiny_skia::Rect> {
-    if !segments.is_empty() && !is_axis_aligned_rectangle(segments.as_slice(), bbox) {
+    if !segments.is_empty() && !is_axis_aligned_rectangle(segments, bbox) {
         return None;
     }
     clip_device_bounds(bbox, transform, width, height)
@@ -6257,7 +6257,7 @@ fn snapped_fill_rect(segments: &[PathSegment], transform: Transform) -> Option<t
 }
 
 /// Whether the path is a simple axis-aligned rectangle matching `bbox`.
-fn is_axis_aligned_rectangle(segments: &[PathSegment<crate::ClipPoint>], bbox: Rect) -> bool {
+fn is_axis_aligned_rectangle(segments: &crate::ClipPath, bbox: Rect) -> bool {
     let as_f32 = |value: i64| value as f32 / 1_000_000.0;
     let corners = [
         (as_f32(bbox.left), as_f32(bbox.bottom)),
@@ -6271,11 +6271,11 @@ fn is_axis_aligned_rectangle(segments: &[PathSegment<crate::ClipPoint>], bbox: R
     for (index, segment) in segments.iter().enumerate() {
         match segment {
             PathSegment::MoveTo(point) => {
-                if index != 0 || !mark_corner(*point, &corners, &mut seen) {
+                if index != 0 || !mark_corner(point, &corners, &mut seen) {
                     return false;
                 }
                 count += 1;
-                previous = Some(*point);
+                previous = Some(point);
             }
             PathSegment::LineTo(point) => {
                 let Some(prev) = previous else {
@@ -6284,11 +6284,11 @@ fn is_axis_aligned_rectangle(segments: &[PathSegment<crate::ClipPoint>], bbox: R
                 if prev.x != point.x && prev.y != point.y {
                     return false;
                 }
-                if !mark_corner(*point, &corners, &mut seen) {
+                if !mark_corner(point, &corners, &mut seen) {
                     return false;
                 }
                 count += 1;
-                previous = Some(*point);
+                previous = Some(point);
             }
             PathSegment::CubicTo { .. } => return false,
             PathSegment::Close => {}
@@ -6375,36 +6375,37 @@ fn build_path(segments: &[PathSegment]) -> Option<tiny_skia::Path> {
 
 
 fn build_clip_path(segments: &crate::ClipPath) -> Option<tiny_skia::Path> {
-    build_clip_path_segments(segments.as_slice())
+    build_clip_path_iter(segments.iter())
 }
 
 fn build_clip_path_segments(segments: &[PathSegment<crate::ClipPoint>]) -> Option<tiny_skia::Path> {
+    build_clip_path_iter(segments.iter().copied())
+}
+
+fn build_clip_path_iter(
+    segments: impl Iterator<Item = PathSegment<crate::ClipPoint>>,
+) -> Option<tiny_skia::Path> {
     let safe = |point: crate::ClipPoint| {
         point.x.is_finite()
             && point.y.is_finite()
             && point.x.abs() < MAX_RASTER_COORD
             && point.y.abs() < MAX_RASTER_COORD
     };
-    if !segments.iter().all(|segment| match segment {
-        PathSegment::MoveTo(point) | PathSegment::LineTo(point) => safe(*point),
-        PathSegment::CubicTo {
-            control1,
-            control2,
-            to,
-        } => safe(*control1) && safe(*control2) && safe(*to),
-        PathSegment::Close => true,
-    }) {
-        return None;
-    }
     let mut builder = PathBuilder::new();
     let mut any = false;
     for segment in segments {
         match segment {
             PathSegment::MoveTo(point) => {
+                if !safe(point) {
+                    return None;
+                }
                 builder.move_to(point.x, point.y);
                 any = true;
             }
             PathSegment::LineTo(point) => {
+                if !safe(point) {
+                    return None;
+                }
                 builder.line_to(point.x, point.y);
                 any = true;
             }
@@ -6413,6 +6414,9 @@ fn build_clip_path_segments(segments: &[PathSegment<crate::ClipPoint>]) -> Optio
                 control2,
                 to,
             } => {
+                if !safe(control1) || !safe(control2) || !safe(to) {
+                    return None;
+                }
                 builder.cubic_to(
                     control1.x,
                     control1.y,
@@ -6426,7 +6430,11 @@ fn build_clip_path_segments(segments: &[PathSegment<crate::ClipPoint>]) -> Optio
             PathSegment::Close => builder.close(),
         }
     }
-    any.then(|| builder.finish()).flatten()
+    if any {
+        builder.finish()
+    } else {
+        None
+    }
 }
 
 fn rect_path(rect: Rect) -> tiny_skia::Path {
