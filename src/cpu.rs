@@ -1086,16 +1086,17 @@ fn glyph_bitmap_matrix(device: Transform, rotated_page: bool) -> [f64; 4] {
     ]
 }
 
-/// Cached raster of one fill-only glyph outline.  After `glyph_run_shifts`
-/// every bitmap-path glyph origin lands on an integer device pixel, so the
-/// glyph's raster relative to that origin is identical wherever it appears at
-/// the same scale and rotation.  `left`/`top` are the integer offset from the
-/// snapped origin.  Only the coverage mask is cached (one byte per pixel),
-/// shared across fill colours, pages and clipped/unclipped draws; the fill is
-/// applied while blitting and an outer clip mask is multiplied in the same
-/// pass.
+/// One cached fill-only glyph outline in the packed mask arena.  After
+/// `glyph_run_shifts` every bitmap-path glyph origin lands on an integer device
+/// pixel, so its coverage raster relative to that origin is identical wherever
+/// it appears at the same scale and rotation.  All masks live back-to-back in
+/// `GlyphCaches::data` (one allocation per cache clear instead of one Vec per
+/// glyph); `left`/`top` are the integer offset from the snapped origin.
+#[derive(Clone, Copy)]
 struct GlyphMaskEntry {
-    mask: Mask,
+    offset: usize,
+    width: u32,
+    height: u32,
     left: i32,
     top: i32,
 }
@@ -1110,13 +1111,15 @@ struct GlyphMaskKey {
 }
 
 struct GlyphCaches {
-    masks: HashMap<GlyphMaskKey, Arc<GlyphMaskEntry>>,
+    masks: HashMap<GlyphMaskKey, GlyphMaskEntry>,
+    data: Vec<u8>,
     bytes: usize,
 }
 
 impl GlyphCaches {
     fn clear(&mut self) {
         self.masks.clear();
+        self.data.clear();
         self.bytes = 0;
     }
 
@@ -1130,15 +1133,19 @@ impl GlyphCaches {
 thread_local! {
     static GLYPH_CACHE: RefCell<GlyphCaches> = RefCell::new(GlyphCaches {
         masks: HashMap::new(),
+        data: Vec::new(),
         bytes: 0,
     });
 }
 
 const GLYPH_CACHE_BYTES: usize = 8 * 1024 * 1024;
 
+#[allow(clippy::too_many_arguments)]
 fn blit_glyph_mask(
     canvas: &mut tiny_skia::PixmapMut<'_>,
-    mask: &Mask,
+    mask_data: &[u8],
+    mask_width: u32,
+    mask_height: u32,
     left: i32,
     top: i32,
     snapped_x: i32,
@@ -1150,8 +1157,8 @@ fn blit_glyph_mask(
     let canvas_height = canvas.height() as i32;
     let origin_x = snapped_x + left;
     let origin_y = snapped_y + top;
-    let mask_width = mask.width() as i32;
-    let mask_height = mask.height() as i32;
+    let mask_width = mask_width as i32;
+    let mask_height = mask_height as i32;
     let start_x = origin_x.max(0);
     let start_y = origin_y.max(0);
     let end_x = (origin_x + mask_width).min(canvas_width);
@@ -1172,7 +1179,6 @@ fn blit_glyph_mask(
             return;
         }
     }
-    let mask_data = mask.data();
     let stride = canvas_width as usize;
     let pixels = canvas.pixels_mut();
     let premul_red = red * alpha * 255.0;
@@ -1286,18 +1292,25 @@ fn draw_glyph_cached(
         kx: transform.kx.to_bits(),
         sy: transform.sy.to_bits(),
     };
-    let hit = GLYPH_CACHE.with(|cache| cache.borrow().masks.get(&key).cloned());
+    let hit = GLYPH_CACHE.with(|cache| cache.borrow().masks.get(&key).copied());
     if let Some(entry) = hit {
-        blit_glyph_mask(
-            canvas,
-            &entry.mask,
-            entry.left,
-            entry.top,
-            snapped_x,
-            snapped_y,
-            fill,
-            mask,
-        );
+        GLYPH_CACHE.with(|cache| {
+            let cache = cache.borrow();
+            let start = entry.offset;
+            let end = start + entry.width as usize * entry.height as usize;
+            blit_glyph_mask(
+                canvas,
+                &cache.data[start..end],
+                entry.width,
+                entry.height,
+                entry.left,
+                entry.top,
+                snapped_x,
+                snapped_y,
+                fill,
+                mask,
+            );
+        });
         return Ok(true);
     }
     let (path, relative) = match source {
@@ -1351,28 +1364,38 @@ fn draw_glyph_cached(
         glyph_mask.fill_path(&device, FillRule::Winding, true, local);
     }
     let bytes = glyph_mask.data().len();
-    let entry = Arc::new(GlyphMaskEntry {
-        mask: glyph_mask,
-        left,
-        top,
-    });
-    GLYPH_CACHE.with(|cache| {
+    let entry = GLYPH_CACHE.with(|cache| {
         let mut cache = cache.borrow_mut();
         cache.reserve(bytes);
-        if cache.masks.insert(key, Arc::clone(&entry)).is_none() {
-            cache.bytes += bytes;
-        }
+        let entry = GlyphMaskEntry {
+            offset: cache.data.len(),
+            width: width as u32,
+            height: height as u32,
+            left,
+            top,
+        };
+        cache.data.extend_from_slice(glyph_mask.data());
+        cache.masks.insert(key, entry);
+        cache.bytes += bytes;
+        entry
     });
-    blit_glyph_mask(
-        canvas,
-        &entry.mask,
-        entry.left,
-        entry.top,
-        snapped_x,
-        snapped_y,
-        fill,
-        mask,
-    );
+    GLYPH_CACHE.with(|cache| {
+        let cache = cache.borrow();
+        let start = entry.offset;
+        let end = start + entry.width as usize * entry.height as usize;
+        blit_glyph_mask(
+            canvas,
+            &cache.data[start..end],
+            entry.width,
+            entry.height,
+            entry.left,
+            entry.top,
+            snapped_x,
+            snapped_y,
+            fill,
+            mask,
+        );
+    });
     Ok(true)
 }
 
@@ -10716,7 +10739,18 @@ mod tests {
                     .unwrap(),
                 );
                 let mut new_mut = new.as_mut();
-                blit_glyph_mask(&mut new_mut, &mask, 0, 0, 7, 9, fill, outer);
+                blit_glyph_mask(
+                    &mut new_mut,
+                    mask.data(),
+                    mask.width(),
+                    mask.height(),
+                    0,
+                    0,
+                    7,
+                    9,
+                    fill,
+                    outer,
+                );
                 let old_data = old.data();
                 let new_data = new.data();
                 let mut max_diff = 0u8;
