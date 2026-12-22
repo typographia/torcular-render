@@ -87,12 +87,12 @@ thread_local! {
     /// Wall-clock deadline for the active render.  Unlike the flag this
     /// works on a single thread: a browser worker can bound a pathological
     /// page without any cross-thread signalling.
-    static RENDER_DEADLINE: Cell<Option<std::time::Instant>> = const { Cell::new(None) };
+    static RENDER_DEADLINE: Cell<Option<web_time::Instant>> = const { Cell::new(None) };
 }
 
 /// Runs `f` with a wall-clock deadline: past it, every render in scope
 /// aborts with [`RenderError::cancelled`].
-pub fn with_render_deadline<T>(deadline: Option<std::time::Instant>, f: impl FnOnce() -> T) -> T {
+pub fn with_render_deadline<T>(deadline: Option<web_time::Instant>, f: impl FnOnce() -> T) -> T {
     RENDER_DEADLINE.with(|slot| {
         let previous = slot.replace(deadline);
         let result = f();
@@ -123,7 +123,7 @@ pub(crate) fn render_cancelled() -> bool {
     }) {
         return true;
     }
-    RENDER_DEADLINE.with(Cell::get).is_some_and(|deadline| std::time::Instant::now() >= deadline)
+    RENDER_DEADLINE.with(Cell::get).is_some_and(|deadline| web_time::Instant::now() >= deadline)
 }
 
 pub fn render(list: &DisplayList, viewport: &Viewport) -> Result<Pixmap, RenderError> {

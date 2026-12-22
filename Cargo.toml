@@ -13,6 +13,7 @@ rust-version = "1.89"
 freetype-text = ["dep:torcular-freetype"]
 
 [dependencies]
+web-time = "1"
 torcular-layout = { git = "https://github.com/typographia/torcular-layout.git", rev = "871c3bb0cf1a2235d2edb051755edf430de99b55" }
 torcular-display = { git = "https://github.com/typographia/torcular-display.git", rev = "42d632a716f85ffb95b8811418af9691966c3a80" }
 torcular-freetype = { git = "https://github.com/typographia/torcular-freetype.git", rev = "d762b1b203e2952173fe9c5a2ccc0695a8d33e30", optional = true }
