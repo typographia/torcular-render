@@ -4317,3 +4317,113 @@
             }
         }
     }
+
+    #[test]
+    fn jbig2_image_mask_uses_mask_polarity_and_decode() {
+        let data = include_bytes!("../../tests/fixtures/jbig2-generic-template0.jbig2");
+        let settings = hayro_jbig2::DecodeSettings::default();
+        let file = hayro_jbig2::File::new(data, &settings).expect("jbig2 fixture");
+        let page = file.page(0).expect("jbig2 page");
+        let (width, height) = (page.width(), page.height());
+        // Embedded streams have no 13-byte file header (8-byte ID + flags +
+        // page count); the file header is only for the dimension lookup here.
+        let embedded = &data[13..];
+        let image = |image_mask: bool, decode: Option<Vec<f32>>| ImageData {
+            lab: false,
+            width,
+            height,
+            bits_per_component: 1,
+            color_space: crate::ImageColorSpace::Gray,
+            filter: ImageFilter::Jbig2 { globals: None },
+            data: Arc::new(embedded.to_vec()),
+            palette: None,
+            cmyk_palette: None,
+            cmyk_palette_icc: None,
+            palette_icc: None,
+            palette_src: None,
+            mask_ranges: None,
+            decode: decode.map(Arc::new),
+            image_mask,
+            smask: None,
+            mask_image: None,
+            matte: None,
+            icc: None,
+            interpolate: false,
+        };
+        let (_, _, gray) = decode_jbig2_image_rgba(&image(false, None), None).expect("gray");
+        let (_, _, mask) = decode_jbig2_image_rgba(&image(true, None), None).expect("mask");
+        let (_, _, inverted) =
+            decode_jbig2_image_rgba(&image(true, Some(vec![1.0, 0.0])), None).expect("inverted");
+        let pixels = width as usize * height as usize;
+        assert_eq!(gray.len(), pixels * 4);
+        assert_eq!(mask.len(), pixels * 4);
+        let mut painted = 0usize;
+        for index in 0..pixels {
+            let value = gray[index * 4];
+            assert_eq!(gray[index * 4 + 3], 255);
+            let expected = if value == 0 { 255 } else { 0 };
+            let alpha = mask[index * 4 + 3];
+            assert_eq!(alpha, expected, "pixel {index} gray={value}");
+            assert_eq!(&mask[index * 4..index * 4 + 3], &[255, 255, 255]);
+            assert_eq!(inverted[index * 4 + 3], 255 - alpha);
+            painted += usize::from(alpha != 0);
+        }
+        assert!(painted > 0 && painted < pixels, "fixture must have both states");
+    }
+
+    #[test]
+    fn tile_render_keeps_one_to_one_page_image_unresampled() {
+        let (width, height) = (134u32, 14u32);
+        let page_box = torcular_layout::PageBox {
+            media: Rect::new(0, 0, 100_500_000, 10_500_000),
+            crop: Rect::new(0, 0, 100_500_000, 10_500_000),
+            rotate: 0,
+            user_unit_micro: 1_000_000,
+        };
+        let viewport = torcular_display::Viewport::from_page_box(&page_box, 96.0);
+        assert_eq!((viewport.pixel_width(), viewport.pixel_height()), (width, height));
+        let mut data = Vec::with_capacity((width * height * 3) as usize);
+        for y in 0..height {
+            for x in 0..width {
+                data.extend_from_slice(&[(x * 3) as u8, (y * 11) as u8, ((x + y) * 5) as u8]);
+            }
+        }
+        let image = ImageData {
+            lab: false,
+            width,
+            height,
+            bits_per_component: 8,
+            color_space: crate::ImageColorSpace::Rgb,
+            filter: ImageFilter::Raw,
+            data: Arc::new(data),
+            palette: None,
+            cmyk_palette: None,
+            cmyk_palette_icc: None,
+            palette_icc: None,
+            palette_src: None,
+            mask_ranges: None,
+            decode: None,
+            image_mask: false,
+            smask: None,
+            mask_image: None,
+            matte: None,
+            icc: None,
+            interpolate: false,
+        };
+        let list = DisplayList {
+            ops: vec![DrawOp::Image {
+                bbox: Rect::new(0, 0, 100_500_000, 10_500_000),
+                image: Arc::new(image),
+                matrix: [100.5, 0.0, 0.0, 10.5, 0.0, 0.0],
+                tint: None,
+                ink: None,
+                intent: 0,
+                bpc: None,
+                alpha: 1.0,
+                blend: torcular_display::BlendMode::Normal,
+            }],
+        };
+        let full = crate::render(&list, &viewport).expect("full render");
+        let tile = crate::render_tile(&list, &viewport, 0, 0, width, height).expect("tile");
+        assert_eq!(full.data(), tile.data());
+    }

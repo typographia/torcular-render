@@ -2114,12 +2114,25 @@ pub(crate) fn decode_jbig2_image_rgba(
     struct GrayDecoder {
         data: Vec<u8>,
         position: usize,
+        mask_alpha: Option<[u8; 2]>,
+    }
+
+    impl GrayDecoder {
+        fn byte(&self, black: bool) -> u8 {
+            match self.mask_alpha {
+                // black=true is PDF sample 0 (as in the gray mapping below),
+                // which paints under the default /Decode [0 1].
+                Some(lut) => lut[usize::from(!black)],
+                None => if black { 0 } else { 255 },
+            }
+        }
     }
 
     impl hayro_jbig2::Decoder for GrayDecoder {
         fn push_pixel(&mut self, black: bool) {
+            let value = self.byte(black);
             if let Some(slot) = self.data.get_mut(self.position) {
-                *slot = if black { 0 } else { 255 };
+                *slot = value;
             }
             self.position += 1;
         }
@@ -2128,13 +2141,28 @@ pub(crate) fn decode_jbig2_image_rgba(
             let count = chunk_count as usize * 8;
             let start = self.position.min(self.data.len());
             let end = self.position.saturating_add(count).min(self.data.len());
-            self.data[start..end].fill(if black { 0 } else { 255 });
+            let value = self.byte(black);
+            self.data[start..end].fill(value);
             self.position += count;
         }
 
         fn next_line(&mut self) {}
     }
 
+    // JBIG2 writes black=true for ink; a PDF /ImageMask paints where the
+    // decoded sample is 0 (after /Decode), so the mask polarity is the
+    // inverse of the gray picture.  Reflect /Decode [1 0] through the same
+    // fraction helper as the raw decoder.
+    let mask_alpha = if image.image_mask {
+        let mut lut = [0u8; 2];
+        for (sample, slot) in lut.iter_mut().enumerate() {
+            let fraction = decoded_fraction(image, 0, sample as u32, 1);
+            *slot = ((1.0 - fraction).clamp(0.0, 1.0) * 255.0).round() as u8;
+        }
+        Some(lut)
+    } else {
+        None
+    };
     let settings = hayro_jbig2::DecodeSettings::default();
     let globals = match globals_data {
         Some(data) => Some(hayro_jbig2::Globals::new(data, &settings).ok()?),
@@ -2157,11 +2185,18 @@ pub(crate) fn decode_jbig2_image_rgba(
     let mut decoder = GrayDecoder {
         data: vec![255; width as usize * height as usize],
         position: 0,
+        mask_alpha,
     };
     page.decode(&mut decoder).ok()?;
     let mut rgba = Vec::with_capacity(decoder.data.len() * 4);
-    for value in decoder.data {
-        rgba.extend_from_slice(&[value, value, value, 255]);
+    if mask_alpha.is_some() {
+        for alpha in decoder.data {
+            rgba.extend_from_slice(&[255, 255, 255, alpha]);
+        }
+    } else {
+        for value in decoder.data {
+            rgba.extend_from_slice(&[value, value, value, 255]);
+        }
     }
     Some((width, height, rgba))
 }

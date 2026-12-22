@@ -434,15 +434,25 @@ pub fn render_tile(
     if BLEED == 0 {
         return flatten_over_white(padded);
     }
-    let mut tile = Pixmap::new(width.max(1), height.max(1)).ok_or_else(|| RenderError {
+    // Compact the padded raster in place instead of allocating a second tile
+    // buffer, copying into it and re-zeroing it.  Every destination row starts
+    // before its source row, so the forward copy cannot overwrite unread data.
+    let cols = width.max(1) as usize;
+    let rows = height.max(1) as usize;
+    let dst_stride = cols * 4;
+    let src_stride = padded_width as usize * 4;
+    let mut rgba = padded.take();
+    for row in 0..rows {
+        let src = (row + BLEED as usize) * src_stride + BLEED as usize * 4;
+        rgba.copy_within(src..src + dst_stride, row * dst_stride);
+    }
+    rgba.truncate(rows * dst_stride);
+    let size = IntSize::from_wh(cols as u32, rows as u32).ok_or_else(|| RenderError {
         message: format!("cannot allocate a {width}x{height} tile"),
     })?;
-    for row in 0..height.max(1) {
-        let src = ((row + BLEED) * padded_width + BLEED) as usize * 4;
-        let dst = (row * width.max(1)) as usize * 4;
-        let len = width.max(1) as usize * 4;
-        tile.data_mut()[dst..dst + len].copy_from_slice(&padded.data()[src..src + len]);
-    }
+    let tile = Pixmap::from_vec(rgba, size).ok_or_else(|| RenderError {
+        message: format!("cannot allocate a {width}x{height} tile"),
+    })?;
     flatten_over_white(tile)
 }
 

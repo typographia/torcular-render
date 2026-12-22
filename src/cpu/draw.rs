@@ -1818,10 +1818,24 @@ pub(crate) fn draw_op(
                 // minifying, and nearest-sampled at the destination pixel
                 // centre when magnifying unless `/Interpolate` selects
                 // bilinear.  Pre-scale here so the 1:1 blit is exact.
-                let dest_left = x0.floor();
-                let dest_top = y0.floor();
-                let dest_w = (x1.ceil() - dest_left).max(1.0) as u32;
-                let dest_h = (y1.ceil() - dest_top).max(1.0) as u32;
+                // Snap near-integer device edges before the outer-rect
+                // rounding: a tile transform carries the 1 px bleed and f32
+                // matrix round-off can put a page-aligned edge at
+                // 983.00006, whose ceil would grow the destination rect by
+                // one pixel and resample a 1:1 image.  The tolerance matches
+                // Viewport::pixel_width's integer snap.
+                let snap = |value: f32| {
+                    let nearest = value.round();
+                    if (value - nearest).abs() < 1.0e-3 {
+                        nearest
+                    } else {
+                        value
+                    }
+                };
+                let dest_left = snap(x0).floor();
+                let dest_top = snap(y0).floor();
+                let dest_w = (snap(x1).ceil() - dest_left).max(1.0) as u32;
+                let dest_h = (snap(y1).ceil() - dest_top).max(1.0) as u32;
                 // CStretchEngine::Start (cstretchengine.cpp:310) force-enables
                 // bilinear by geometry: dest_height / 8 < src_w * src_h /
                 // dest_width (integer divisions).  It only matters on the
