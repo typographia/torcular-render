@@ -196,7 +196,9 @@ pub(crate) fn return_mask_scratch(mask: Mask) {
 }
 
 pub(crate) fn take_clip_buffers(width: u32, height: u32) -> Option<(Pixmap, Mask)> {
-    let pixels = (width as usize).checked_mul(height as usize)?.checked_mul(4)?;
+    let pixels = (width as usize)
+        .checked_mul(height as usize)?
+        .checked_mul(4)?;
     let mask_len = width as usize * height as usize;
     let (mut pixmap_data, mut mask_data) = CLIP_BUFFERS
         .with(|pool| pool.borrow_mut().pop())
@@ -237,9 +239,7 @@ pub(crate) fn single_normal_leaf(ops: &[DrawOp]) -> bool {
                     stroke,
                     ..
                 } => {
-                    if *blend != crate::BlendMode::Normal
-                        || (fill.is_some() && stroke.is_some())
-                    {
+                    if *blend != crate::BlendMode::Normal || (fill.is_some() && stroke.is_some()) {
                         return None;
                     }
                     1
@@ -328,7 +328,10 @@ pub(crate) fn clip_device_rect(
 /// which is the default.  Each edge moves to the nearest integer while the
 /// rect keeps ceil(width) x ceil(height) pixels, so an edge at x.375 covers
 /// the whole of pixel x and an edge at x.625 does not.
-pub(crate) fn snapped_fill_rect(segments: &[PathSegment], transform: Transform) -> Option<tiny_skia::Rect> {
+pub(crate) fn snapped_fill_rect(
+    segments: &[PathSegment],
+    transform: Transform,
+) -> Option<tiny_skia::Rect> {
     let device = |point: Point| {
         let mut mapped = tiny_skia::Point::from_xy(points(point).0, points(point).1);
         transform.map_point(&mut mapped);
@@ -540,12 +543,13 @@ pub(crate) fn build_path(segments: &[PathSegment]) -> Option<tiny_skia::Path> {
     }
 }
 
-
 pub(crate) fn build_clip_path(segments: &crate::ClipPath) -> Option<tiny_skia::Path> {
     build_clip_path_iter(segments.iter())
 }
 
-pub(crate) fn build_clip_path_segments(segments: &[PathSegment<crate::ClipPoint>]) -> Option<tiny_skia::Path> {
+pub(crate) fn build_clip_path_segments(
+    segments: &[PathSegment<crate::ClipPoint>],
+) -> Option<tiny_skia::Path> {
     build_clip_path_iter(segments.iter().copied())
 }
 
@@ -584,14 +588,7 @@ pub(crate) fn build_clip_path_iter(
                 if !safe(control1) || !safe(control2) || !safe(to) {
                     return None;
                 }
-                builder.cubic_to(
-                    control1.x,
-                    control1.y,
-                    control2.x,
-                    control2.y,
-                    to.x,
-                    to.y,
-                );
+                builder.cubic_to(control1.x, control1.y, control2.x, control2.y, to.x, to.y);
                 any = true;
             }
             PathSegment::Close => builder.close(),

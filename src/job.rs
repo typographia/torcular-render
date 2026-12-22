@@ -224,9 +224,7 @@ impl RenderJob {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{
-        render, BlendMode, DrawOp, ImageColorSpace, ImageData, ImageFilter, PathSegment,
-    };
+    use crate::{render, BlendMode, DrawOp, ImageColorSpace, ImageData, ImageFilter, PathSegment};
     use std::sync::Arc;
     use torcular_layout::{Point, Rect};
 
@@ -306,12 +304,7 @@ mod tests {
                 size: 9.0,
                 origin: Point::new((10 + i) * 1_000_000, y),
                 text: "Ag".to_string(),
-                bbox: Rect::new(
-                    (10 + i) * 1_000_000,
-                    y,
-                    (20 + i) * 1_000_000,
-                    y + 9_000_000,
-                ),
+                bbox: Rect::new((10 + i) * 1_000_000, y, (20 + i) * 1_000_000, y + 9_000_000),
                 blend: BlendMode::Normal,
             });
         }

@@ -6,17 +6,16 @@
 //! slice.  The renderer says so in the CLI rather than pretending the boxes
 //! are glyphs.
 
-
 use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::Path;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 
 use tiny_skia::{
-    PremultipliedColorU8,
     Color, FillRule, IntSize, LineCap, LineJoin, Mask, Paint, PathBuilder, PathStroker, Pixmap,
-    PixmapPaint, PixmapRef, RadialGradient, SpreadMode, Stroke, StrokeDash, Transform,
+    PixmapPaint, PixmapRef, PremultipliedColorU8, RadialGradient, SpreadMode, Stroke, StrokeDash,
+    Transform,
 };
 use torcular_layout::{PageBox, Point, Rect};
 
@@ -46,27 +45,23 @@ impl std::hash::Hasher for FastHasher {
     fn write(&mut self, bytes: &[u8]) {
         debug_assert!(bytes.len() < 8);
         for &byte in bytes {
-            self.0 = (self.0.rotate_left(8) ^ u64::from(byte))
-                .wrapping_mul(0x9e37_79b9_7f4a_7c15);
+            self.0 = (self.0.rotate_left(8) ^ u64::from(byte)).wrapping_mul(0x9e37_79b9_7f4a_7c15);
         }
     }
 
     #[inline]
     fn write_u8(&mut self, value: u8) {
-        self.0 = (self.0.rotate_left(8) ^ u64::from(value))
-            .wrapping_mul(0x9e37_79b9_7f4a_7c15);
+        self.0 = (self.0.rotate_left(8) ^ u64::from(value)).wrapping_mul(0x9e37_79b9_7f4a_7c15);
     }
 
     #[inline]
     fn write_u16(&mut self, value: u16) {
-        self.0 = (self.0.rotate_left(16) ^ u64::from(value))
-            .wrapping_mul(0x9e37_79b9_7f4a_7c15);
+        self.0 = (self.0.rotate_left(16) ^ u64::from(value)).wrapping_mul(0x9e37_79b9_7f4a_7c15);
     }
 
     #[inline]
     fn write_u32(&mut self, value: u32) {
-        self.0 = (self.0.rotate_left(32) ^ u64::from(value))
-            .wrapping_mul(0x9e37_79b9_7f4a_7c15);
+        self.0 = (self.0.rotate_left(32) ^ u64::from(value)).wrapping_mul(0x9e37_79b9_7f4a_7c15);
     }
 
     #[inline]
@@ -94,10 +89,9 @@ pub use draw::*;
 pub use geometry::*;
 pub use image::*;
 
-
 #[cfg(test)]
-mod tests;
+mod jpx_cmyk_tests;
 #[cfg(test)]
 mod matte_tests;
 #[cfg(test)]
-mod jpx_cmyk_tests;
+mod tests;

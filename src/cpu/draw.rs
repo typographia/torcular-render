@@ -274,8 +274,7 @@ pub(crate) fn combine_cmyk(
         }
         // The tint the pass painted: un-premultiply, then complement back.
         let tint = |value: u8| {
-            let straight =
-                (u32::from(value) * 255 + u32::from(alpha) / 2) / u32::from(alpha);
+            let straight = (u32::from(value) * 255 + u32::from(alpha) / 2) / u32::from(alpha);
             255 - straight.min(255) as u8
         };
         let cmyk = [
@@ -288,9 +287,7 @@ pub(crate) fn combine_cmyk(
             Some(IccProfile::Cmyk(profile)) => profile.apply_with_policy(cmyk, intent, bpc),
             _ => crate::cmyk::to_rgb(cmyk[0], cmyk[1], cmyk[2], cmyk[3]),
         };
-        let premultiply = |value: u8| {
-            ((u32::from(value) * u32::from(alpha) + 127) / 255) as u8
-        };
+        let premultiply = |value: u8| ((u32::from(value) * u32::from(alpha) + 127) / 255) as u8;
         *pixel = [
             premultiply(rgb[0]),
             premultiply(rgb[1]),
@@ -354,7 +351,9 @@ pub(crate) fn tile_origin(
 
 fn op_glyph(op: &DrawOp) -> Option<&crate::GlyphSnap> {
     match op {
-        DrawOp::Path { glyph: Some(glyph), .. } => Some(glyph.as_ref()),
+        DrawOp::Path {
+            glyph: Some(glyph), ..
+        } => Some(glyph.as_ref()),
         DrawOp::GlyphPath { glyph, .. } => Some(glyph),
         _ => None,
     }
@@ -416,7 +415,15 @@ pub(crate) fn draw_ops_culled(
                 None => true,
             };
             if visible {
-                draw_glyph_run(canvas, &ops[index..end], transform, viewport, mask, clip, root)?;
+                draw_glyph_run(
+                    canvas,
+                    &ops[index..end],
+                    transform,
+                    viewport,
+                    mask,
+                    clip,
+                    root,
+                )?;
             }
             index = end;
         } else {
@@ -526,12 +533,7 @@ pub(crate) fn glyph_bitmap_matrix(device: Transform, rotated_page: bool) -> [f64
     } else {
         (device.ky as f64, -(device.kx as f64))
     };
-    [
-        device.sx as f64,
-        xy_term,
-        yx_term,
-        -(device.sy as f64),
-    ]
+    [device.sx as f64, xy_term, yx_term, -(device.sy as f64)]
 }
 
 /// One cached fill-only glyph outline in the packed mask arena.  After
@@ -681,7 +683,8 @@ pub(crate) fn blit_glyph_mask(
     let source_table = glyph_source_table([red, green, blue, alpha]);
     let width = (end_x - start_x) as usize;
     for y in start_y..end_y {
-        let mask_start = (y - origin_y) as usize * mask_width as usize + (start_x - origin_x) as usize;
+        let mask_start =
+            (y - origin_y) as usize * mask_width as usize + (start_x - origin_x) as usize;
         let mask_slice = &mask_data[mask_start..mask_start + width];
         let row_start = y as usize * stride + start_x as usize;
         let row_pixels = &mut pixels[row_start..row_start + width];
@@ -709,23 +712,14 @@ pub(crate) fn blit_glyph_mask(
 }
 
 #[inline(always)]
-fn blend_glyph_source(
-    pixel: &mut PremultipliedColorU8,
-    source: [u8; 4],
-    outer_coverage: u8,
-) {
+fn blend_glyph_source(pixel: &mut PremultipliedColorU8, source: [u8; 4], outer_coverage: u8) {
     let source_red = source[0];
     let source_green = source[1];
     let source_blue = source[2];
     let source_alpha = source[3];
     if source_alpha == 255 && outer_coverage == 255 {
-        *pixel = PremultipliedColorU8::from_rgba(
-            source_red,
-            source_green,
-            source_blue,
-            255,
-        )
-        .unwrap_or(PremultipliedColorU8::TRANSPARENT);
+        *pixel = PremultipliedColorU8::from_rgba(source_red, source_green, source_blue, 255)
+            .unwrap_or(PremultipliedColorU8::TRANSPARENT);
         return;
     }
     let outer_factor = f32::from(outer_coverage) * (1.0 / 255.0);
@@ -980,14 +974,7 @@ pub(crate) fn draw_glyph_run(
             &shifted
         };
         if draw_glyph_cached(
-            canvas,
-            effective,
-            *glyph,
-            snapped_x,
-            snapped_y,
-            transform,
-            viewport,
-            mask,
+            canvas, effective, *glyph, snapped_x, snapped_y, transform, viewport, mask,
         )? {
             continue;
         }
@@ -1075,13 +1062,7 @@ fn mix_clip_hash(lo: &mut u64, hi: &mut u64, value: u64) {
     *hi = (*hi ^ value.rotate_left(17)).wrapping_mul(PRIME2);
 }
 
-fn hash_clip_point(
-    lo: &mut u64,
-    hi: &mut u64,
-    transform: Transform,
-    x: f32,
-    y: f32,
-) {
+fn hash_clip_point(lo: &mut u64, hi: &mut u64, transform: Transform, x: f32, y: f32) {
     let mut point = tiny_skia::Point::from_xy(x, y);
     transform.map_point(&mut point);
     mix_clip_hash(lo, hi, u64::from(point.x.to_bits()));
@@ -1129,10 +1110,22 @@ fn clip_mask_key(
     // Include the transformed bbox as well: a path that fails to build falls
     // back to its bbox rectangle, and two distinct paths can share points.
     let corners = [
-        (bbox.left as f32 / 1_000_000.0, bbox.bottom as f32 / 1_000_000.0),
-        (bbox.right as f32 / 1_000_000.0, bbox.bottom as f32 / 1_000_000.0),
-        (bbox.right as f32 / 1_000_000.0, bbox.top as f32 / 1_000_000.0),
-        (bbox.left as f32 / 1_000_000.0, bbox.top as f32 / 1_000_000.0),
+        (
+            bbox.left as f32 / 1_000_000.0,
+            bbox.bottom as f32 / 1_000_000.0,
+        ),
+        (
+            bbox.right as f32 / 1_000_000.0,
+            bbox.bottom as f32 / 1_000_000.0,
+        ),
+        (
+            bbox.right as f32 / 1_000_000.0,
+            bbox.top as f32 / 1_000_000.0,
+        ),
+        (
+            bbox.left as f32 / 1_000_000.0,
+            bbox.top as f32 / 1_000_000.0,
+        ),
     ];
     for (x, y) in corners {
         hash_clip_point(&mut lo, &mut hi, transform, x, y);
@@ -1183,12 +1176,7 @@ fn pixmap_is_opaque(pixmap: PixmapRef) -> bool {
 /// Copies an opaque pixmap onto the canvas at an integer translation.  For a
 /// fully opaque source with Normal blend, opacity 1 and no mask, SourceOver
 /// is an exact replacement, so the pipeline and path setup are unnecessary.
-fn blit_opaque_pixmap(
-    canvas: &mut tiny_skia::PixmapMut<'_>,
-    source: PixmapRef,
-    x: i32,
-    y: i32,
-) {
+fn blit_opaque_pixmap(canvas: &mut tiny_skia::PixmapMut<'_>, source: PixmapRef, x: i32, y: i32) {
     let canvas_w = canvas.width() as i32;
     let canvas_h = canvas.height() as i32;
     let source_w = source.width() as i32;
@@ -1250,9 +1238,7 @@ fn blit_opaque_pixmap_masked(
         }
         table
     };
-    let round_u8 = |value: f32| -> u8 {
-        (value.max(0.0).min(1.0) * 255.0).round_ties_even() as u8
-    };
+    let round_u8 = |value: f32| -> u8 { (value.max(0.0).min(1.0) * 255.0).round_ties_even() as u8 };
     let start_x = (left - x) as usize;
     let start_y = (top - y) as usize;
     let width = (right - left) as usize;
@@ -1321,9 +1307,7 @@ fn blit_pixmap_source_over(
         return;
     }
     const FACTOR: f32 = 1.0 / 255.0;
-    let round_u8 = |value: f32| -> u8 {
-        (value.max(0.0).min(1.0) * 255.0).round_ties_even() as u8
-    };
+    let round_u8 = |value: f32| -> u8 { (value.max(0.0).min(1.0) * 255.0).round_ties_even() as u8 };
     let start_x = (left - x) as usize;
     let start_y = (top - y) as usize;
     let width = (right - left) as usize;
@@ -1476,16 +1460,14 @@ pub(crate) fn draw_op(
                                     };
                                     // CalcAlpha(TextGammaAdjust(coverage),
                                     // fill_alpha) truncates like pdfium.
-                                    let alpha = (u16::from(TEXT_GAMMA[coverage as usize])
-                                        * fill_alpha
-                                        / 255) as f32;
+                                    let alpha =
+                                        (u16::from(TEXT_GAMMA[coverage as usize]) * fill_alpha
+                                            / 255) as f32;
                                     let alpha = alpha / 255.0;
                                     let index = (row * w as usize + col as usize) * 4;
                                     data[index] = (fill[0] * alpha * 255.0).round() as u8;
-                                    data[index + 1] =
-                                        (fill[1] * alpha * 255.0).round() as u8;
-                                    data[index + 2] =
-                                        (fill[2] * alpha * 255.0).round() as u8;
+                                    data[index + 1] = (fill[1] * alpha * 255.0).round() as u8;
+                                    data[index + 2] = (fill[2] * alpha * 255.0).round() as u8;
                                     data[index + 3] = (alpha * 255.0).round() as u8;
                                 }
                             }
@@ -1541,14 +1523,7 @@ pub(crate) fn draw_op(
                     mapped.x,
                     mapped.y,
                 );
-                fill_path_with_aa(
-                    canvas,
-                    &path,
-                    &paint,
-                    FillRule::Winding,
-                    placed,
-                    mask,
-                );
+                fill_path_with_aa(canvas, &path, &paint, FillRule::Winding, placed, mask);
             }
         }
         DrawOp::Path {
@@ -1626,9 +1601,7 @@ pub(crate) fn draw_op(
                             transform,
                             mask,
                         ),
-                        None => {
-                            stroke_path_with_aa(canvas, &path, &paint, &spec, transform, mask)
-                        }
+                        None => stroke_path_with_aa(canvas, &path, &paint, &spec, transform, mask),
                     },
                     None => stroke_path_with_aa(canvas, &path, &paint, &spec, transform, mask),
                 };
@@ -1742,9 +1715,15 @@ pub(crate) fn draw_op(
                         image_transform.map_point(corner);
                     }
                     let min_x = corners.iter().map(|p| p.x).fold(f32::INFINITY, f32::min);
-                    let max_x = corners.iter().map(|p| p.x).fold(f32::NEG_INFINITY, f32::max);
+                    let max_x = corners
+                        .iter()
+                        .map(|p| p.x)
+                        .fold(f32::NEG_INFINITY, f32::max);
                     let min_y = corners.iter().map(|p| p.y).fold(f32::INFINITY, f32::min);
-                    let max_y = corners.iter().map(|p| p.y).fold(f32::NEG_INFINITY, f32::max);
+                    let max_y = corners
+                        .iter()
+                        .map(|p| p.y)
+                        .fold(f32::NEG_INFINITY, f32::max);
                     let (span_x, span_y) = (max_x - min_x, max_y - min_y);
                     let want_x = (max_x.ceil() - min_x.floor()).max(span_x);
                     let want_y = (max_y.ceil() - min_y.floor()).max(span_y);
@@ -1767,7 +1746,9 @@ pub(crate) fn draw_op(
                     // with destination-in on an offscreen canvas; masking at
                     // source resolution first resamples the mask and a
                     // sheared Type3 glyph came out as a dark slab.
-                    if let Some(layer) = masked_layer(canvas, pixmap.as_ref(), image, image_transform) {
+                    if let Some(layer) =
+                        masked_layer(canvas, pixmap.as_ref(), image, image_transform)
+                    {
                         canvas.draw_pixmap(
                             layer.0,
                             layer.1,
@@ -1841,12 +1822,7 @@ pub(crate) fn draw_op(
                 // dest_width (integer divisions).  It only matters on the
                 // magnify axis 鈥?a minify axis keeps the area filter.
                 let interpolate = image.interpolate
-                    || pdfium_forces_bilinear(
-                        dest_w,
-                        dest_h,
-                        image.width,
-                        image.height,
-                    );
+                    || pdfium_forces_bilinear(dest_w, dest_h, image.width, image.height);
                 // pdfium DrawMaskedImage (cpdf_imagerenderer.cpp:379-427):
                 // an /SMask image is drawn by stretching the base image and
                 // the mask to the outer integer device rect INDEPENDENTLY,
@@ -2330,31 +2306,30 @@ pub(crate) fn draw_op(
 
             // Shading coordinates arrive in micro-points.
             let to_points = |v: f32| f64::from(v) / 1_000_000.0;
-            let (axis_x0, axis_y0, axis_x1, axis_y1, radius0, radius1) =
-                match &shading.kind {
-                    ShadingKind::Axial { start, end } => (
-                        to_points(start[0]),
-                        to_points(start[1]),
-                        to_points(end[0]),
-                        to_points(end[1]),
-                        0.0,
-                        0.0,
-                    ),
-                    ShadingKind::Radial {
-                        start,
-                        start_radius,
-                        end,
-                        end_radius,
-                    } => (
-                        to_points(start[0]),
-                        to_points(start[1]),
-                        to_points(end[0]),
-                        to_points(end[1]),
-                        f64::from(*start_radius) / 1_000_000.0,
-                        f64::from(*end_radius) / 1_000_000.0,
-                    ),
-                    ShadingKind::Sampled { .. } => return Ok(()),
-                };
+            let (axis_x0, axis_y0, axis_x1, axis_y1, radius0, radius1) = match &shading.kind {
+                ShadingKind::Axial { start, end } => (
+                    to_points(start[0]),
+                    to_points(start[1]),
+                    to_points(end[0]),
+                    to_points(end[1]),
+                    0.0,
+                    0.0,
+                ),
+                ShadingKind::Radial {
+                    start,
+                    start_radius,
+                    end,
+                    end_radius,
+                } => (
+                    to_points(start[0]),
+                    to_points(start[1]),
+                    to_points(end[0]),
+                    to_points(end[1]),
+                    f64::from(*start_radius) / 1_000_000.0,
+                    f64::from(*end_radius) / 1_000_000.0,
+                ),
+                ShadingKind::Sampled { .. } => return Ok(()),
+            };
             let dx = axis_x1 - axis_x0;
             let dy = axis_y1 - axis_y0;
             let dr = radius1 - radius0;
@@ -2407,8 +2382,7 @@ pub(crate) fn draw_op(
                     // Rasterisation samples the pixel centre; the shading
                     // function is continuous, so the corner convention only
                     // shifts the gradient by half a device pixel.
-                    let mut point =
-                        tiny_skia::Point::from_xy(px as f32 + 0.5, py as f32 + 0.5);
+                    let mut point = tiny_skia::Point::from_xy(px as f32 + 0.5, py as f32 + 0.5);
                     inverse.map_point(&mut point);
                     let ux = f64::from(point.x);
                     let uy = f64::from(point.y);
@@ -2421,14 +2395,13 @@ pub(crate) fn draw_op(
                             return;
                         };
                         let a = a * alpha.clamp(0.0, 1.0);
-                        row_pixels[col as usize] =
-                            PremultipliedColorU8::from_rgba(
-                                ((r * a) * 255.0).round() as u8,
-                                ((g * a) * 255.0).round() as u8,
-                                ((b * a) * 255.0).round() as u8,
-                                (a * 255.0).round() as u8,
-                            )
-                            .unwrap_or(PremultipliedColorU8::TRANSPARENT);
+                        row_pixels[col as usize] = PremultipliedColorU8::from_rgba(
+                            ((r * a) * 255.0).round() as u8,
+                            ((g * a) * 255.0).round() as u8,
+                            ((b * a) * 255.0).round() as u8,
+                            (a * 255.0).round() as u8,
+                        )
+                        .unwrap_or(PremultipliedColorU8::TRANSPARENT);
                     };
                     if radial {
                         let b = -2.0 * (fx * dx + fy * dy + radius0 * dr);
@@ -2596,7 +2569,14 @@ pub(crate) fn draw_op(
                             let mut temp = allocate_temp()?;
                             {
                                 let mut temp_canvas = temp.as_mut();
-                                draw_ops_sub_canvas(&mut temp_canvas, &run, transform, viewport, None, None)?;
+                                draw_ops_sub_canvas(
+                                    &mut temp_canvas,
+                                    &run,
+                                    transform,
+                                    viewport,
+                                    None,
+                                    None,
+                                )?;
                             }
                             canvas.draw_pixmap(
                                 0,
@@ -2674,15 +2654,12 @@ pub(crate) fn draw_op(
                 {
                     Some(canvas.as_ref().to_owned())
                 } else {
-                    Some(copy_canvas_region(
-                        canvas,
-                        offset_x,
-                        offset_y,
-                        group_width,
-                        group_height,
-                    ).ok_or_else(|| RenderError {
-                        message: "cannot copy the group backdrop".to_string(),
-                    })?)
+                    Some(
+                        copy_canvas_region(canvas, offset_x, offset_y, group_width, group_height)
+                            .ok_or_else(|| RenderError {
+                            message: "cannot copy the group backdrop".to_string(),
+                        })?,
+                    )
                 }
             } else {
                 None
@@ -2943,8 +2920,8 @@ pub(crate) fn draw_op(
                     }
                     let area = u64::from(rect_w) * u64::from(rect_h);
                     let canvas_area = u64::from(canvas.width()) * u64::from(canvas.height());
-                    let affordable =
-                        area.saturating_mul(4) <= canvas_area && area.saturating_mul(4) <= 16 * 1024 * 1024;
+                    let affordable = area.saturating_mul(4) <= canvas_area
+                        && area.saturating_mul(4) <= 16 * 1024 * 1024;
                     let single = single_normal_leaf(ops);
                     if mask.is_none() && single && affordable {
                         let Some((mut cropped, mut cropped_mask)) =
@@ -2980,11 +2957,12 @@ pub(crate) fn draw_op(
                             ),
                             None => {
                                 let area = u64::from(rect_w) * u64::from(rect_h);
-                                let mask_key = (area <= CLIP_MASK_CACHE_MAX_MASK as u64).then(|| {
-                                    clip_mask_key(
-                                        segments, *bbox, *even_odd, offset, rect_w, rect_h,
-                                    )
-                                });
+                                let mask_key =
+                                    (area <= CLIP_MASK_CACHE_MAX_MASK as u64).then(|| {
+                                        clip_mask_key(
+                                            segments, *bbox, *even_odd, offset, rect_w, rect_h,
+                                        )
+                                    });
                                 let shared = mask_key.and_then(|key| {
                                     clip_mask_cache_get(&key).map(|mask| (key, mask))
                                 });
@@ -3075,11 +3053,13 @@ pub(crate) fn draw_op(
             };
             let cached = cache_key.and_then(|key| clip_mask_cache_get(&key));
             let mut local = if cached.is_none() {
-                Some(take_mask_scratch(canvas.width(), canvas.height()).ok_or_else(|| {
-                    RenderError {
-                        message: "cannot allocate a clip mask".to_string(),
-                    }
-                })?)
+                Some(
+                    take_mask_scratch(canvas.width(), canvas.height()).ok_or_else(|| {
+                        RenderError {
+                            message: "cannot allocate a clip mask".to_string(),
+                        }
+                    })?,
+                )
             } else {
                 None
             };
@@ -3090,11 +3070,12 @@ pub(crate) fn draw_op(
                     // stroked path (`SetClip_PathStroke`, cpdf_renderstatus.cpp
                     // `ClipPattern`), so the clip is the stroke band rather than
                     // the filled path.
-                    let mut band = Pixmap::new(canvas.width(), canvas.height()).ok_or_else(
-                        || RenderError {
-                            message: "cannot allocate a stroke clip mask".to_string(),
-                        },
-                    )?;
+                    let mut band =
+                        Pixmap::new(canvas.width(), canvas.height()).ok_or_else(|| {
+                            RenderError {
+                                message: "cannot allocate a stroke clip mask".to_string(),
+                            }
+                        })?;
                     let mut paint = Paint::default();
                     paint.set_color(Color::WHITE);
                     paint.anti_alias = true;
@@ -3131,28 +3112,28 @@ pub(crate) fn draw_op(
                     *dst = (*dst).min(*source);
                 }
             }
-            let mut combined = if mask.is_some() && local.is_none() {
-                let parent = mask.expect("checked");
-                let source = cached
-                    .as_deref()
-                    .expect("clip mask is either cached or allocated");
-                let mut combined = take_mask_scratch(canvas.width(), canvas.height()).ok_or_else(
-                    || RenderError {
-                        message: "cannot allocate a clip mask".to_string(),
-                    },
-                )?;
-                for ((dst, a), b) in combined
-                    .data_mut()
-                    .iter_mut()
-                    .zip(parent.data())
-                    .zip(source.data())
-                {
-                    *dst = (*a).min(*b);
-                }
-                Some(combined)
-            } else {
-                None
-            };
+            let mut combined =
+                if mask.is_some() && local.is_none() {
+                    let parent = mask.expect("checked");
+                    let source = cached
+                        .as_deref()
+                        .expect("clip mask is either cached or allocated");
+                    let mut combined = take_mask_scratch(canvas.width(), canvas.height())
+                        .ok_or_else(|| RenderError {
+                            message: "cannot allocate a clip mask".to_string(),
+                        })?;
+                    for ((dst, a), b) in combined
+                        .data_mut()
+                        .iter_mut()
+                        .zip(parent.data())
+                        .zip(source.data())
+                    {
+                        *dst = (*a).min(*b);
+                    }
+                    Some(combined)
+                } else {
+                    None
+                };
             let mask_for_draw: &Mask = if let Some(local) = local.as_ref() {
                 local
             } else if let Some(combined) = combined.as_ref() {

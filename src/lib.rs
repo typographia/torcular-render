@@ -10,14 +10,15 @@ pub mod job;
 #[allow(unused_imports)]
 pub(crate) use torcular_layout::{Point, Rect};
 
+#[cfg(not(target_arch = "wasm32"))]
+pub use cpu::render_parallel;
 pub use cpu::{
     clear_image_cache, decode_image_pixels, encode_png, image_cache_budget, image_cache_bytes,
     prune_image_cache, render, render_tile, set_image_cache_budget, type_map, with_cancel_handle,
     with_image_cache_disabled, with_image_decode_cap, with_render_deadline, write_png,
-    write_png_with_speed, write_png_with_speed_to, BandSchedule, CancelHandle, RenderError, Viewport,
+    write_png_with_speed, write_png_with_speed_to, BandSchedule, CancelHandle, RenderError,
+    Viewport,
 };
-#[cfg(not(target_arch = "wasm32"))]
-pub use cpu::render_parallel;
 pub use job::{JobState, RenderJob, RenderOptions, DEFAULT_BANDS};
 
 pub use torcular_display::*;

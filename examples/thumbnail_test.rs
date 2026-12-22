@@ -7,7 +7,14 @@ fn main() {
     let mut decoder = jpeg_decoder::Decoder::new(std::io::Cursor::new(&data));
     decoder.scale(1024, 1024).unwrap();
     let info = decoder.info().unwrap();
-    println!("scaled decode: {}x{} (from 5000x5000)", info.width, info.height);
+    println!(
+        "scaled decode: {}x{} (from 5000x5000)",
+        info.width, info.height
+    );
     let pixels = decoder.decode().unwrap();
-    println!("decoded bytes: {} (was {} full-res)", pixels.len(), 5000 * 5000 * 3);
+    println!(
+        "decoded bytes: {} (was {} full-res)",
+        pixels.len(),
+        5000 * 5000 * 3
+    );
 }

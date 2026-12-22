@@ -103,10 +103,7 @@ pub fn with_render_deadline<T>(deadline: Option<web_time::Instant>, f: impl FnOn
 
 /// Installs `handle` for the duration of `f`; nested renders keep the
 /// innermost handle.  Returns the render's result unchanged on success.
-pub fn with_cancel_handle<T>(
-    handle: CancelHandle,
-    f: impl FnOnce() -> T,
-) -> T {
+pub fn with_cancel_handle<T>(handle: CancelHandle, f: impl FnOnce() -> T) -> T {
     ACTIVE_CANCEL.with(|slot| {
         let previous = slot.borrow_mut().replace(handle);
         let result = f();
@@ -123,7 +120,9 @@ pub(crate) fn render_cancelled() -> bool {
     }) {
         return true;
     }
-    RENDER_DEADLINE.with(Cell::get).is_some_and(|deadline| web_time::Instant::now() >= deadline)
+    RENDER_DEADLINE
+        .with(Cell::get)
+        .is_some_and(|deadline| web_time::Instant::now() >= deadline)
 }
 
 pub fn render(list: &DisplayList, viewport: &Viewport) -> Result<Pixmap, RenderError> {
@@ -144,7 +143,6 @@ pub fn render(list: &DisplayList, viewport: &Viewport) -> Result<Pixmap, RenderE
     draw_ops(&mut canvas, &list.ops, transform, viewport, None)?;
     flatten_over_white(pixmap)
 }
-
 
 /// Category colours for [type_map].  Keep in sync with
 /// tools/raster-live-diff.py (KIND_COLORS).
@@ -325,10 +323,7 @@ pub(crate) fn device_extents(bbox: Rect, transform: Transform) -> Option<(f32, f
         (bbox.right, bbox.bottom),
         (bbox.right, bbox.top),
     ] {
-        let mut point = tiny_skia::Point::from_xy(
-            x as f32 / 1_000_000.0,
-            y as f32 / 1_000_000.0,
-        );
+        let mut point = tiny_skia::Point::from_xy(x as f32 / 1_000_000.0, y as f32 / 1_000_000.0);
         transform.map_point(&mut point);
         if !point.x.is_finite() || !point.y.is_finite() {
             return None;
@@ -354,9 +349,7 @@ pub(crate) fn flatten_over_white(mut pixmap: Pixmap) -> Result<Pixmap, RenderErr
     // pipeline pass.
     const FACTOR: f32 = 1.0 / 255.0;
     let white = 255.0f32 * FACTOR;
-    let round_u8 = |value: f32| -> u8 {
-        (value.max(0.0).min(1.0) * 255.0).round_ties_even() as u8
-    };
+    let round_u8 = |value: f32| -> u8 { (value.max(0.0).min(1.0) * 255.0).round_ties_even() as u8 };
     let data = pixmap.data_mut();
     for pixel in data.as_chunks_mut::<4>().0 {
         let source_alpha = pixel[3];
@@ -619,11 +612,9 @@ pub fn render_parallel(
             ));
         }
         for (y, handle) in handles {
-            let tile = handle
-                .join()
-                .map_err(|_| RenderError {
-                    message: "parallel render worker panicked".to_string(),
-                })??;
+            let tile = handle.join().map_err(|_| RenderError {
+                message: "parallel render worker panicked".to_string(),
+            })??;
             let row_bytes = width.max(1) as usize * 4;
             let rows = tile.height().min(height - y) as usize;
             for row in 0..rows {
@@ -660,11 +651,9 @@ pub fn encode_png(width: u32, height: u32, rgba: &[u8]) -> Result<Vec<u8>, Rende
         let mut writer = encoder.write_header().map_err(|error| RenderError {
             message: format!("png: {error}"),
         })?;
-        writer
-            .write_image_data(rgba)
-            .map_err(|error| RenderError {
-                message: format!("png: {error}"),
-            })?;
+        writer.write_image_data(rgba).map_err(|error| RenderError {
+            message: format!("png: {error}"),
+        })?;
     }
     Ok(bytes)
 }
@@ -676,11 +665,7 @@ pub fn write_png(pixmap: &Pixmap, path: &Path) -> Result<(), RenderError> {
 /// Writes a PNG with the canonical encoder settings by default.  `fast`
 /// selects the zlib "fast" level: pixels are identical but the compressed
 /// bytes (and file size) differ, so callers opt in explicitly.
-pub fn write_png_with_speed(
-    pixmap: &Pixmap,
-    path: &Path,
-    fast: bool,
-) -> Result<(), RenderError> {
+pub fn write_png_with_speed(pixmap: &Pixmap, path: &Path, fast: bool) -> Result<(), RenderError> {
     let file = std::fs::File::create(path).map_err(|error| RenderError {
         message: format!("{}: {error}", path.display()),
     })?;
