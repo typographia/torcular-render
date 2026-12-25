@@ -83,11 +83,13 @@ mod api;
 mod draw;
 mod geometry;
 mod image;
+mod layer;
 
 pub use api::*;
 pub use draw::*;
 pub use geometry::*;
 pub use image::*;
+pub use layer::*;
 
 #[cfg(test)]
 mod jpx_cmyk_tests;

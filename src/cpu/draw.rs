@@ -27,28 +27,6 @@ pub(crate) fn draw_ops_sub_canvas(
     draw_ops_culled(canvas, ops, transform, viewport, mask, clip, false)
 }
 
-/// Device-space rectangle `(x, y, width, height)` used to skip operations
-/// that cannot touch a tile.
-#[derive(Clone, Copy)]
-pub(crate) struct DeviceClip {
-    pub(crate) x: f32,
-    pub(crate) y: f32,
-    pub(crate) width: f32,
-    pub(crate) height: f32,
-}
-
-impl DeviceClip {
-    fn intersects(&self, bbox: (f32, f32, f32, f32), margin: f32) -> bool {
-        bbox.0 < self.x + self.width + margin
-            && bbox.0 + bbox.2 > self.x - margin
-            && bbox.1 < self.y + self.height + margin
-            && bbox.1 + bbox.3 > self.y - margin
-    }
-}
-
-/// Device-space bounds of a display-list bbox, or `None` when the bbox is
-/// empty/degenerate (conservatively treated as visible).
-
 /// Fills, stroke outlines and clip coverage use the analytic rasteriser in the
 /// tiny-skia fork.  The 829-page A/B for fills alone (same binary) had 165
 /// pages better and 66 worse, the worst by 2.5e-5; strokes and clip masks were
@@ -106,147 +84,6 @@ pub(crate) fn mask_fill_path_with_aa(
     } else {
         mask.fill_path(path, rule, anti_alias, transform);
     }
-}
-
-pub(crate) fn device_bounds(bbox: Rect, transform: Transform) -> Option<(f32, f32, f32, f32)> {
-    // Adversarial content can push a corner past i64 range
-    // (right - left overflows the subtraction itself, fuzzer
-    // crash-1203c1a3); saturate first, then the f32 conversion bounds
-    // the rest.
-    let width = bbox.right.saturating_sub(bbox.left);
-    let height = bbox.top.saturating_sub(bbox.bottom);
-    if width <= 0 || height <= 0 {
-        return None;
-    }
-    let points = [
-        (
-            bbox.left as f32 / 1_000_000.0,
-            bbox.bottom as f32 / 1_000_000.0,
-        ),
-        (
-            bbox.left as f32 / 1_000_000.0,
-            bbox.top as f32 / 1_000_000.0,
-        ),
-        (
-            bbox.right as f32 / 1_000_000.0,
-            bbox.bottom as f32 / 1_000_000.0,
-        ),
-        (
-            bbox.right as f32 / 1_000_000.0,
-            bbox.top as f32 / 1_000_000.0,
-        ),
-    ];
-    let mut min_x = f32::INFINITY;
-    let mut min_y = f32::INFINITY;
-    let mut max_x = f32::NEG_INFINITY;
-    let mut max_y = f32::NEG_INFINITY;
-    for (x, y) in points {
-        let mut point = tiny_skia::Point::from_xy(x, y);
-        transform.map_point(&mut point);
-        min_x = min_x.min(point.x);
-        min_y = min_y.min(point.y);
-        max_x = max_x.max(point.x);
-        max_y = max_y.max(point.y);
-    }
-    Some((min_x, min_y, max_x - min_x, max_y - min_y))
-}
-
-/// Extra device pixels a marking op can paint outside its path bbox.
-/// Strokes extend by half the line width, and miter joins by up to the miter
-/// limit; culling with a fixed small margin would clip thick strokes when a
-/// tile edge runs near them.
-pub(crate) fn cull_margin(op: &DrawOp, transform: Transform) -> f32 {
-    match op {
-        DrawOp::Path {
-            stroke: Some(_),
-            width,
-            stroke_style,
-            ..
-        } => {
-            let scale = transform
-                .sx
-                .abs()
-                .max(transform.sy.abs())
-                .max(transform.kx.abs())
-                .max(transform.ky.abs());
-            let miter = stroke_style
-                .as_ref()
-                .map_or(10.0, |style| style.miter_limit.clamp(1.0, 20.0));
-            8.0 + width * scale * miter * 2.0
-        }
-        _ => 8.0,
-    }
-}
-
-/// Device-space union of a group's child operations, clamped to the canvas.
-///
-/// `None` means "use the whole canvas": at least one child has no usable
-/// bbox, so a sub-region would risk clipping it.  An empty rectangle means
-/// the group paints nothing.
-pub(crate) fn group_device_bounds(
-    ops: &[DrawOp],
-    transform: Transform,
-    width: u32,
-    height: u32,
-) -> Option<(i32, i32, u32, u32)> {
-    if ops.is_empty() {
-        return Some((0, 0, 0, 0));
-    }
-    let mut left = f32::INFINITY;
-    let mut top = f32::INFINITY;
-    let mut right = f32::NEG_INFINITY;
-    let mut bottom = f32::NEG_INFINITY;
-    for op in ops {
-        let bounds = device_bounds(op.bbox(), transform)?;
-        let margin = cull_margin(op, transform);
-        left = left.min(bounds.0 - margin);
-        top = top.min(bounds.1 - margin);
-        right = right.max(bounds.0 + bounds.2 + margin);
-        bottom = bottom.max(bounds.1 + bounds.3 + margin);
-    }
-    let x0 = left.floor().max(0.0) as i64;
-    let y0 = top.floor().max(0.0) as i64;
-    let x1 = right.ceil().min(width as f32).max(0.0) as i64;
-    let y1 = bottom.ceil().min(height as f32).max(0.0) as i64;
-    if x1 <= x0 || y1 <= y0 {
-        return Some((0, 0, 0, 0));
-    }
-    // A large group is cheaper to render in place than to copy out and back.
-    if (x0 == 0 && y0 == 0 && x1 >= i64::from(width) && y1 >= i64::from(height))
-        || (x1 - x0) as f64 * (y1 - y0) as f64 >= f64::from(width) * f64::from(height) * 0.9
-    {
-        return None;
-    }
-    Some((x0 as i32, y0 as i32, (x1 - x0) as u32, (y1 - y0) as u32))
-}
-
-/// Copies a device-space rectangle out of the page canvas.
-pub(crate) fn copy_canvas_region(
-    canvas: &tiny_skia::PixmapMut<'_>,
-    x: i32,
-    y: i32,
-    width: u32,
-    height: u32,
-) -> Option<tiny_skia::Pixmap> {
-    if render_cancelled() {
-        return None;
-    }
-    let mut out = tiny_skia::Pixmap::new(width, height)?;
-    {
-        let mut out_canvas = out.as_mut();
-        out_canvas.draw_pixmap(
-            -x,
-            -y,
-            canvas.as_ref(),
-            &tiny_skia::PixmapPaint::default(),
-            Transform::identity(),
-            None,
-        );
-    }
-    if render_cancelled() {
-        return None;
-    }
-    Some(out)
 }
 
 /// Combines a CMYK group's two ink passes into colour.
@@ -1439,6 +1276,15 @@ pub(crate) fn draw_op(
     Ok(())
 }
 
+fn layer_error(error: LayerError) -> RenderError {
+    match error {
+        LayerError::Cancelled => RenderError::cancelled(),
+        LayerError::Allocate => RenderError {
+            message: "cannot allocate a cropped layer".to_string(),
+        },
+    }
+}
+
 fn draw_op_inner(
     canvas: &mut tiny_skia::PixmapMut<'_>,
     op: &DrawOp,
@@ -2353,10 +2199,7 @@ fn draw_op_inner(
                 ..
             } = &shading.kind
             {
-                let Some(size) = IntSize::from_wh(*width, *height) else {
-                    return Ok(());
-                };
-                let Some(pixmap) = Pixmap::from_vec((**pixels).clone(), size) else {
+                let Some(pixmap) = PixmapRef::from_bytes(pixels.as_slice(), *width, *height) else {
                     return Ok(());
                 };
                 let left = bbox.left as f32 / 1_000_000.0;
@@ -2385,7 +2228,7 @@ fn draw_op_inner(
                 canvas.draw_pixmap(
                     0,
                     0,
-                    pixmap.as_ref(),
+                    pixmap,
                     &PixmapPaint {
                         opacity: alpha.clamp(0.0, 1.0),
                         blend_mode: blend_mode(*blend),
@@ -2694,79 +2537,120 @@ fn draw_op_inner(
                 blend_mode: blend_mode(*blend),
                 ..PixmapPaint::default()
             };
-            let mut mask_pixmap =
-                Pixmap::new(canvas.width(), canvas.height()).ok_or_else(|| RenderError {
-                    message: "cannot allocate a soft mask".to_string(),
-                })?;
-            if *luminance {
-                // pdfium clears the luminosity mask bitmap to /BC before
-                // rendering the mask group; /BC defaults to opaque black
-                // (cpdf_renderstatus.cpp:1531-1536 and 1604-1638).  The
-                // content layer converts /BC through the mask group's /CS.
-                let color = backdrop
-                    .map(|color| {
-                        Color::from_rgba(
-                            color[0].clamp(0.0, 1.0),
-                            color[1].clamp(0.0, 1.0),
-                            color[2].clamp(0.0, 1.0),
-                            color[3].clamp(0.0, 1.0),
-                        )
-                        .unwrap_or(Color::BLACK)
-                    })
-                    .unwrap_or(Color::BLACK);
-                mask_pixmap.fill(color);
-            }
-            {
-                let mut mask_canvas = mask_pixmap.as_mut();
-                draw_ops_sub_canvas(
-                    &mut mask_canvas,
-                    mask_list.ops.as_slice(),
-                    transform,
-                    viewport,
-                    None,
-                    None,
-                )?;
-            }
-            let mut local = if *luminance {
-                // Rec.601 luminance (pdfium FXRGB2GRAY, fx_dib.h:210), not
-                // the Rec.709 weights tiny-skia's luminance mask uses.
-                luminance_mask(mask_pixmap.as_ref()).ok_or_else(|| {
-                    if render_cancelled() {
-                        RenderError::cancelled()
-                    } else {
-                        RenderError {
-                            message: "cannot build a soft mask".to_string(),
+            let exempt = contains_exempt_image(ops);
+            let pieces = exempt.then(|| split_soft_masked_ops(ops));
+            let has_masked = !exempt
+                || pieces.as_ref().is_some_and(|pieces| {
+                    pieces
+                        .iter()
+                        .any(|piece| matches!(piece, SoftMaskPiece::Masked(_)))
+                });
+            let masked_region = if !has_masked {
+                None
+            } else if let Some(pieces) = &pieces {
+                let mut union = Some((0, 0, 0, 0));
+                for piece in pieces {
+                    let SoftMaskPiece::Masked(run) = piece else {
+                        continue;
+                    };
+                    let region =
+                        ops_device_region(run, transform, canvas.width(), canvas.height(), clip);
+                    match (union, region) {
+                        (Some(previous), Some(region)) => {
+                            union = Some(union_regions(previous, region));
+                        }
+                        _ => {
+                            union = None;
+                            break;
                         }
                     }
-                })?
+                }
+                union
             } else {
-                Mask::from_pixmap(mask_pixmap.as_ref(), tiny_skia::MaskType::Alpha)
+                ops_device_region(ops, transform, canvas.width(), canvas.height(), clip)
             };
-            if let Some(transfer) = transfer {
-                for (chunk_index, chunk) in local.data_mut().chunks_mut(65536).enumerate() {
-                    if chunk_index != 0 && render_cancelled() {
-                        return Err(RenderError::cancelled());
-                    }
-                    for value in chunk {
-                        *value = transfer[*value as usize];
-                    }
+            let target = if !has_masked {
+                None
+            } else {
+                let region = match masked_region {
+                    Some(region) => bounded_layer_region(region, canvas.width(), canvas.height()),
+                    None => (0, 0, canvas.width(), canvas.height()),
+                };
+                (region.2 > 0 && region.3 > 0).then_some(region)
+            };
+            let local = if let Some((x, y, width, height)) = target {
+                let offset_transform = translate_region_transform(transform, (x, y, width, height));
+                let mut mask_pixmap = Pixmap::new(width, height).ok_or_else(|| RenderError {
+                    message: "cannot allocate a soft mask".to_string(),
+                })?;
+                if *luminance {
+                    // pdfium clears the luminosity mask bitmap to /BC before
+                    // rendering the mask group; /BC defaults to opaque black
+                    // (cpdf_renderstatus.cpp:1531-1536 and 1604-1638).  The
+                    // content layer converts /BC through the mask group's /CS.
+                    let color = backdrop
+                        .map(|color| {
+                            Color::from_rgba(
+                                color[0].clamp(0.0, 1.0),
+                                color[1].clamp(0.0, 1.0),
+                                color[2].clamp(0.0, 1.0),
+                                color[3].clamp(0.0, 1.0),
+                            )
+                            .unwrap_or(Color::BLACK)
+                        })
+                        .unwrap_or(Color::BLACK);
+                    mask_pixmap.fill(color);
                 }
-            }
-            if let Some(parent) = mask {
-                for (chunk_index, (local_chunk, parent_chunk)) in local
-                    .data_mut()
-                    .chunks_mut(65536)
-                    .zip(parent.data().chunks(65536))
-                    .enumerate()
                 {
-                    if chunk_index != 0 && render_cancelled() {
+                    let mask_clip =
+                        (x != 0 || y != 0 || width != canvas.width() || height != canvas.height())
+                            .then_some(DeviceClip {
+                                x: 0.0,
+                                y: 0.0,
+                                width: width as f32,
+                                height: height as f32,
+                            });
+                    let mut mask_canvas = mask_pixmap.as_mut();
+                    draw_ops_sub_canvas(
+                        &mut mask_canvas,
+                        mask_list.ops.as_slice(),
+                        offset_transform,
+                        viewport,
+                        None,
+                        mask_clip,
+                    )?;
+                }
+                let mut local = if *luminance {
+                    // Rec.601 luminance (pdfium FXRGB2GRAY, fx_dib.h:210), not
+                    // the Rec.709 weights tiny-skia's luminance mask uses.
+                    luminance_mask(mask_pixmap.as_ref()).ok_or_else(|| {
+                        if render_cancelled() {
+                            RenderError::cancelled()
+                        } else {
+                            RenderError {
+                                message: "cannot build a soft mask".to_string(),
+                            }
+                        }
+                    })?
+                } else {
+                    Mask::from_pixmap(mask_pixmap.as_ref(), tiny_skia::MaskType::Alpha)
+                };
+                if let Some(transfer) = transfer {
+                    if !apply_mask_transfer(&mut local, transfer, || render_cancelled()) {
                         return Err(RenderError::cancelled());
                     }
-                    for (dst, value) in local_chunk.iter_mut().zip(parent_chunk) {
-                        *dst = (*dst).min(*value);
+                }
+                if let Some(parent) = mask {
+                    if !limit_mask_to_region(&mut local, parent, (x, y, width, height), || {
+                        render_cancelled()
+                    }) {
+                        return Err(RenderError::cancelled());
                     }
                 }
-            }
+                Some(local)
+            } else {
+                None
+            };
             // An image carrying its own /SMask discards the ExtGState soft
             // mask for that object while every other mark in the same masked
             // span still receives it (pdfium cpdf_renderstatus.cpp:681-688
@@ -2775,41 +2659,46 @@ fn draw_op_inner(
             // images straight through so z-order is preserved.  A clip is
             // split along the same boundaries so an exempt image keeps its
             // clip while its siblings keep the graphics-state mask.
-            let width = canvas.width();
-            let height = canvas.height();
-            let allocate_temp = || {
-                Pixmap::new(width, height).ok_or_else(|| RenderError {
+            let draw_run = |canvas: &mut tiny_skia::PixmapMut<'_>,
+                            run: &[DrawOp]|
+             -> Result<(), RenderError> {
+                let Some(region) = target else {
+                    return Ok(());
+                };
+                let local = local.as_ref().expect("target implies a built mask");
+                let (x, y, width, height) = region;
+                let offset_transform = translate_region_transform(transform, (x, y, width, height));
+                let mut temp = Pixmap::new(width, height).ok_or_else(|| RenderError {
                     message: "cannot allocate a soft-masked group".to_string(),
-                })
+                })?;
+                {
+                    let mut temp_canvas = temp.as_mut();
+                    draw_ops_sub_canvas(
+                        &mut temp_canvas,
+                        run,
+                        offset_transform,
+                        viewport,
+                        None,
+                        None,
+                    )?;
+                }
+                composite_pixmap_region(
+                    canvas,
+                    temp.as_ref(),
+                    (x, y, width, height),
+                    &paint,
+                    Some(local),
+                    || render_cancelled(),
+                )
+                .map_err(layer_error)
             };
-            if contains_exempt_image(ops) {
-                for piece in split_soft_masked_ops(ops) {
+            if let Some(pieces) = pieces {
+                for piece in pieces {
                     if render_cancelled() {
                         return Err(RenderError::cancelled());
                     }
                     match piece {
-                        SoftMaskPiece::Masked(run) => {
-                            let mut temp = allocate_temp()?;
-                            {
-                                let mut temp_canvas = temp.as_mut();
-                                draw_ops_sub_canvas(
-                                    &mut temp_canvas,
-                                    &run,
-                                    transform,
-                                    viewport,
-                                    None,
-                                    None,
-                                )?;
-                            }
-                            canvas.draw_pixmap(
-                                0,
-                                0,
-                                temp.as_ref(),
-                                &paint,
-                                Transform::identity(),
-                                Some(&local),
-                            );
-                        }
+                        SoftMaskPiece::Masked(run) => draw_run(canvas, &run)?,
                         SoftMaskPiece::Exempt(op) => {
                             // The parent clip/nested mask still applies; only
                             // the graphics-state mask is discarded.
@@ -2818,19 +2707,7 @@ fn draw_op_inner(
                     }
                 }
             } else {
-                let mut temp = allocate_temp()?;
-                {
-                    let mut temp_canvas = temp.as_mut();
-                    draw_ops_sub_canvas(&mut temp_canvas, ops, transform, viewport, None, None)?;
-                }
-                canvas.draw_pixmap(
-                    0,
-                    0,
-                    temp.as_ref(),
-                    &paint,
-                    Transform::identity(),
-                    Some(&local),
-                );
+                draw_run(canvas, ops)?;
             }
         }
         DrawOp::Group {
@@ -2846,7 +2723,7 @@ fn draw_op_inner(
             // thousands of times, and allocating/compositing a page-sized
             // pixmap per form made that quadratic; the child bbox keeps the
             // buffer proportional to what the group can actually paint.
-            let region = group_device_bounds(ops, transform, canvas.width(), canvas.height());
+            let region = group_device_bounds(ops, transform, canvas.width(), canvas.height(), clip);
             let (offset_x, offset_y, group_width, group_height, group_transform) = match region {
                 Some((_, _, 0, 0)) => return Ok(()),
                 Some((x, y, width, height)) => (
@@ -2854,7 +2731,7 @@ fn draw_op_inner(
                     y,
                     width,
                     height,
-                    transform.post_translate(-x as f32, -y as f32),
+                    translate_region_transform(transform, (x, y, width, height)),
                 ),
                 None => (0, 0, canvas.width(), canvas.height(), transform),
             };
@@ -2878,15 +2755,19 @@ fn draw_op_inner(
                     Some(canvas.as_ref().to_owned())
                 } else {
                     Some(
-                        copy_canvas_region(canvas, offset_x, offset_y, group_width, group_height)
-                            .ok_or_else(|| {
-                            if render_cancelled() {
-                                RenderError::cancelled()
-                            } else {
-                                RenderError {
-                                    message: "cannot copy the group backdrop".to_string(),
-                                }
-                            }
+                        copy_canvas_region(
+                            canvas,
+                            offset_x,
+                            offset_y,
+                            group_width,
+                            group_height,
+                            || render_cancelled(),
+                        )
+                        .map_err(|error| match error {
+                            LayerError::Cancelled => RenderError::cancelled(),
+                            LayerError::Allocate => RenderError {
+                                message: "cannot copy the group backdrop".to_string(),
+                            },
                         })?,
                     )
                 }
@@ -2898,13 +2779,22 @@ fn draw_op_inner(
                 // Knockout: each element is composited against the group's
                 // initial backdrop, then merged into the group with its own
                 // coverage (pdfium cfx_agg_devicedriver.cpp:1507-1524,
-                // 540-600; pdf.js #compositeKnockoutSurface).
+                // 540-600; pdf.js #compositeKnockoutSurface).  Each child
+                // reuses the same marks/element/coverage buffers: a group
+                // with many elements otherwise allocated three group-sized
+                // buffers per child.
                 let backdrop = backdrop.as_ref().expect("allocated for knockout");
+                let mut marks = allocate("knockout element")?;
+                let mut element = allocate("knockout element")?;
+                let mut coverage =
+                    Mask::new(group_width, group_height).ok_or_else(|| RenderError {
+                        message: "cannot allocate a knockout coverage".to_string(),
+                    })?;
                 for child in ops {
                     if render_cancelled() {
                         return Err(RenderError::cancelled());
                     }
-                    let mut marks = allocate("knockout element")?;
+                    marks.as_mut().fill(Color::TRANSPARENT);
                     {
                         let mut marks_canvas = marks.as_mut();
                         // Coverage is the element's geometry, not its alpha:
@@ -2922,7 +2812,7 @@ fn draw_op_inner(
                             false,
                         )?;
                     }
-                    let mut element = backdrop.as_ref().to_owned();
+                    element.as_mut().data_mut().copy_from_slice(backdrop.data());
                     {
                         let mut element_canvas = element.as_mut();
                         draw_ops_sub_canvas(
@@ -2934,7 +2824,10 @@ fn draw_op_inner(
                             None,
                         )?;
                     }
-                    let coverage = Mask::from_pixmap(marks.as_ref(), tiny_skia::MaskType::Alpha);
+                    let (pixels, _) = marks.as_ref().data().as_chunks::<4>();
+                    for (destination, pixel) in coverage.data_mut().iter_mut().zip(pixels.iter()) {
+                        *destination = pixel[3];
+                    }
                     let mut content_canvas = content.as_mut();
                     content_canvas.draw_pixmap(
                         0,
@@ -2987,7 +2880,7 @@ fn draw_op_inner(
             // The two ink passes cover the same geometry (they are the same
             // content with different colour encodings), so one bbox serves
             // both.
-            let region = group_device_bounds(cmy, transform, canvas.width(), canvas.height());
+            let region = group_device_bounds(cmy, transform, canvas.width(), canvas.height(), clip);
             let (offset_x, offset_y, group_width, group_height, group_transform) = match region {
                 Some((_, _, 0, 0)) => return Ok(()),
                 Some((x, y, width, height)) => (
@@ -2995,7 +2888,7 @@ fn draw_op_inner(
                     y,
                     width,
                     height,
-                    transform.post_translate(-x as f32, -y as f32),
+                    translate_region_transform(transform, (x, y, width, height)),
                 ),
                 None => (0, 0, canvas.width(), canvas.height(), transform),
             };
@@ -3054,23 +2947,38 @@ fn draw_op_inner(
             let Some(stencil_pixmap) = decode_image_cached(stencil, None, 0, Bpc::Off) else {
                 return Ok(());
             };
-            let mut pattern =
-                Pixmap::new(canvas.width(), canvas.height()).ok_or_else(|| RenderError {
-                    message: "cannot allocate a pattern stencil".to_string(),
-                })?;
+            let region =
+                match ops_device_region(ops, transform, canvas.width(), canvas.height(), clip) {
+                    Some(region) => bounded_layer_region(region, canvas.width(), canvas.height()),
+                    None => (0, 0, canvas.width(), canvas.height()),
+                };
+            let (width, height) = (region.2, region.3);
+            if width == 0 || height == 0 {
+                return Ok(());
+            }
+            let offset_transform = translate_region_transform(transform, region);
+            let mut pattern = Pixmap::new(width, height).ok_or_else(|| RenderError {
+                message: "cannot allocate a pattern stencil".to_string(),
+            })?;
             {
                 let mut pattern_canvas = pattern.as_mut();
-                draw_ops_sub_canvas(&mut pattern_canvas, ops, transform, viewport, None, None)?;
+                draw_ops_sub_canvas(
+                    &mut pattern_canvas,
+                    ops,
+                    offset_transform,
+                    viewport,
+                    None,
+                    None,
+                )?;
             }
-            let mut mask_pixmap =
-                Pixmap::new(canvas.width(), canvas.height()).ok_or_else(|| RenderError {
-                    message: "cannot allocate a stencil mask".to_string(),
-                })?;
+            let mut mask_pixmap = Pixmap::new(width, height).ok_or_else(|| RenderError {
+                message: "cannot allocate a stencil mask".to_string(),
+            })?;
             {
                 let mut mask_canvas = mask_pixmap.as_mut();
                 let image_transform = image_device_transform(
                     *matrix,
-                    transform,
+                    offset_transform,
                     stencil_pixmap.width(),
                     stencil_pixmap.height(),
                 );
@@ -3089,18 +2997,19 @@ fn draw_op_inner(
                 );
             }
             let coverage = Mask::from_pixmap(mask_pixmap.as_ref(), tiny_skia::MaskType::Alpha);
-            canvas.draw_pixmap(
-                0,
-                0,
+            composite_pixmap_region(
+                canvas,
                 pattern.as_ref(),
+                region,
                 &PixmapPaint {
                     opacity: alpha.clamp(0.0, 1.0),
                     blend_mode: blend_mode(*blend),
                     quality: tiny_skia::FilterQuality::Nearest,
                 },
-                Transform::identity(),
                 Some(&coverage),
-            );
+                || render_cancelled(),
+            )
+            .map_err(layer_error)?;
         }
         DrawOp::Clip {
             bbox,
@@ -3267,6 +3176,168 @@ fn draw_op_inner(
                         draw_result?;
                         return Ok(());
                     }
+                }
+            }
+            let cropped_region = if let Some(clip_stroke) = stroke {
+                stroke_clip_device_region(
+                    *bbox,
+                    clip_stroke,
+                    transform,
+                    canvas.width(),
+                    canvas.height(),
+                    clip,
+                )
+                .map(|region| bounded_layer_region(region, canvas.width(), canvas.height()))
+            } else {
+                bbox_device_region(*bbox, transform, canvas.width(), canvas.height(), clip)
+                    .map(|region| bounded_layer_region(region, canvas.width(), canvas.height()))
+            };
+            if let Some(region) = cropped_region {
+                let (x, y, width, height) = region;
+                if width == 0 || height == 0 {
+                    return Ok(());
+                }
+                let full = x == 0 && y == 0 && width == canvas.width() && height == canvas.height();
+                if !full {
+                    let offset_transform = translate_region_transform(transform, region);
+                    let rule = if *even_odd {
+                        FillRule::EvenOdd
+                    } else {
+                        FillRule::Winding
+                    };
+                    let rect_clip = if stroke.is_none() {
+                        clip_device_rect(
+                            segments,
+                            *bbox,
+                            transform,
+                            canvas.width(),
+                            canvas.height(),
+                        )
+                    } else {
+                        None
+                    };
+                    let mut scratch = None;
+                    let cropped_mask = if rect_clip.is_some() {
+                        match mask {
+                            Some(parent) => {
+                                match crop_mask_region(parent, region, || render_cancelled()) {
+                                    Some(masked) => Some(masked),
+                                    None => {
+                                        return Err(if render_cancelled() {
+                                            RenderError::cancelled()
+                                        } else {
+                                            RenderError {
+                                                message: "cannot allocate a cropped clip mask"
+                                                    .to_string(),
+                                            }
+                                        });
+                                    }
+                                }
+                            }
+                            None => None,
+                        }
+                    } else if let Some(clip_stroke) = stroke {
+                        let mut band = Pixmap::new(width, height).ok_or_else(|| {
+                            if render_cancelled() {
+                                RenderError::cancelled()
+                            } else {
+                                RenderError {
+                                    message: "cannot allocate a cropped stroke clip mask"
+                                        .to_string(),
+                                }
+                            }
+                        })?;
+                        let mut paint = Paint::default();
+                        paint.set_color(Color::WHITE);
+                        paint.anti_alias = true;
+                        let clip_path = clip_path_from(segments, *bbox);
+                        let spec =
+                            stroke_spec(clip_stroke.width, clip_stroke.style.as_deref(), viewport);
+                        stroke_path_with_aa(
+                            &mut band.as_mut(),
+                            &clip_path,
+                            &paint,
+                            &spec,
+                            offset_transform,
+                            None,
+                        );
+                        let mut local =
+                            Mask::from_pixmap(band.as_ref(), tiny_skia::MaskType::Alpha);
+                        if let Some(parent) = mask {
+                            if !limit_mask_to_region(&mut local, parent, region, || {
+                                render_cancelled()
+                            }) {
+                                return Err(RenderError::cancelled());
+                            }
+                        }
+                        Some(local)
+                    } else {
+                        let Some(mut local) = take_mask_scratch(width, height) else {
+                            return Err(if render_cancelled() {
+                                RenderError::cancelled()
+                            } else {
+                                RenderError {
+                                    message: "cannot allocate a cropped clip mask".to_string(),
+                                }
+                            });
+                        };
+                        let clip_path = clip_path_from(segments, *bbox);
+                        mask_fill_path_with_aa(
+                            &mut local,
+                            &clip_path,
+                            rule,
+                            true,
+                            offset_transform,
+                        );
+                        if let Some(parent) = mask {
+                            if !limit_mask_to_region(&mut local, parent, region, || {
+                                render_cancelled()
+                            }) {
+                                return_mask_scratch(local);
+                                return Err(RenderError::cancelled());
+                            }
+                        }
+                        scratch = Some(local);
+                        None
+                    };
+                    let mask_ref = cropped_mask.as_ref().or(scratch.as_ref());
+                    let mut destination =
+                        copy_canvas_region(canvas, x, y, width, height, || render_cancelled())
+                            .map_err(layer_error)?;
+                    let draw_result = draw_ops_culled(
+                        &mut destination.as_mut(),
+                        ops,
+                        offset_transform,
+                        viewport,
+                        mask_ref,
+                        Some(DeviceClip {
+                            x: 0.0,
+                            y: 0.0,
+                            width: width as f32,
+                            height: height as f32,
+                        }),
+                        root,
+                    );
+                    let copy_result = if draw_result.is_ok() {
+                        copy_pixmap_into_canvas(
+                            canvas,
+                            destination.as_ref(),
+                            x,
+                            y,
+                            width,
+                            height,
+                            || render_cancelled(),
+                        )
+                        .map_err(layer_error)
+                    } else {
+                        Ok(())
+                    };
+                    if let Some(local) = scratch.take() {
+                        return_mask_scratch(local);
+                    }
+                    draw_result?;
+                    copy_result?;
+                    return Ok(());
                 }
             }
             let rule = if *even_odd {

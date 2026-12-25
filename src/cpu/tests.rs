@@ -4880,3 +4880,994 @@ fn tile_render_keeps_one_to_one_page_image_unresampled() {
     let tile = crate::render_tile(&list, &viewport, 0, 0, width, height).expect("tile");
     assert_eq!(full.data(), tile.data());
 }
+
+fn layer_test_rect(
+    left: f32,
+    bottom: f32,
+    right: f32,
+    top: f32,
+    fill: [f32; 4],
+    rect_aa: bool,
+) -> DrawOp {
+    let coordinate = |value: f32| (value * 1_000_000.0) as i64;
+    let point = |x: f32, y: f32| Point::new(coordinate(x), coordinate(y));
+    DrawOp::Path {
+        segments: vec![
+            PathSegment::MoveTo(point(left, bottom)),
+            PathSegment::LineTo(point(right, bottom)),
+            PathSegment::LineTo(point(right, top)),
+            PathSegment::LineTo(point(left, top)),
+            PathSegment::Close,
+        ],
+        bbox: Rect::new(
+            coordinate(left),
+            coordinate(bottom),
+            coordinate(right),
+            coordinate(top),
+        ),
+        fill: Some(fill),
+        stroke: None,
+        width: 1.0,
+        stroke_style: None,
+        even_odd: false,
+        glyph: None,
+        rect_aa,
+        blend: crate::BlendMode::Normal,
+    }
+}
+
+fn assert_layer_crop_matches_full(ops: Vec<DrawOp>, viewport: &Viewport, label: &str) {
+    let list = DisplayList { ops };
+    let cropped = render(&list, viewport).expect("cropped render");
+    let full = with_full_canvas_layers(|| render(&list, viewport).expect("full render"));
+    assert_eq!(
+        (cropped.width(), cropped.height()),
+        (full.width(), full.height()),
+        "{label}"
+    );
+    let width = cropped.width() as usize;
+    let mut diffs = 0usize;
+    let mut first = None;
+    for (index, (&a, &b)) in cropped.data().iter().zip(full.data().iter()).enumerate() {
+        if a != b {
+            diffs += 1;
+            first.get_or_insert(index / 4);
+        }
+    }
+    if let Some(pixel) = first {
+        let x = pixel % width;
+        let y = pixel / width;
+        let offset = pixel * 4;
+        panic!(
+            "{label}: {diffs} differing bytes, first at ({x},{y}): cropped={:?} full={:?}",
+            &cropped.data()[offset..offset + 4],
+            &full.data()[offset..offset + 4]
+        );
+    }
+}
+
+fn soft_mask_test_op(
+    mask_ops: Vec<DrawOp>,
+    luminance: bool,
+    backdrop: Option<[f32; 4]>,
+    transfer: Option<Arc<[u8; 256]>>,
+    ops: Vec<DrawOp>,
+) -> DrawOp {
+    DrawOp::SoftMask {
+        mask: Arc::new(DisplayList { ops: mask_ops }),
+        luminance,
+        blend: crate::BlendMode::Normal,
+        transfer,
+        backdrop,
+        ops,
+    }
+}
+
+#[test]
+fn cropped_soft_mask_layers_match_full_canvas_across_transforms() {
+    let target = vec![
+        layer_test_rect(30.25, 35.4, 55.6, 62.7, [0.9, 0.1, 0.2, 0.8], true),
+        layer_test_rect(20.5, 20.1, 40.75, 40.3, [0.2, 0.7, 0.4, 0.55], true),
+    ];
+    let mask = vec![
+        layer_test_rect(28.0, 30.0, 52.25, 66.5, [0.8, 0.8, 0.8, 0.85], true),
+        layer_test_rect(32.5, 38.75, 48.25, 58.1, [0.4, 0.4, 0.4, 0.7], true),
+        // Outside the target region: culled from the cropped mask canvas.
+        layer_test_rect(80.0, 70.0, 96.0, 94.0, [0.1, 0.1, 0.1, 1.0], true),
+    ];
+    let mut transfer = [0u8; 256];
+    for (index, value) in transfer.iter_mut().enumerate() {
+        *value = ((index as f32 * 0.82) + 12.0).round() as u8;
+    }
+    let ops = vec![
+        layer_test_rect(0.0, 0.0, 100.0, 100.0, [0.85, 0.9, 1.0, 1.0], false),
+        soft_mask_test_op(
+            mask.clone(),
+            true,
+            Some([0.5, 0.5, 0.5, 1.0]),
+            Some(Arc::new(transfer)),
+            target.clone(),
+        ),
+        soft_mask_test_op(mask, false, None, None, target),
+    ];
+    let cases = [
+        ("identity", 100.0, 100.0, 1.0, 0),
+        ("scaled", 80.0, 60.0, 1.5, 0),
+        ("rotated 90", 100.0, 80.0, 1.25, 90),
+        ("rotated 270", 70.0, 100.0, 0.9, 270),
+    ];
+    for (label, width, height, scale, rotate) in cases {
+        let viewport = Viewport {
+            x: 0.0,
+            y: 0.0,
+            width,
+            height,
+            scale,
+            rotate,
+        };
+        assert_layer_crop_matches_full(ops.clone(), &viewport, label);
+    }
+}
+
+#[test]
+fn cropped_soft_mask_inside_clip_and_nested_groups_matches_full() {
+    let clip_segments = vec![
+        PathSegment::MoveTo(Point::new(12_000_000, 18_000_000)),
+        PathSegment::LineTo(Point::new(74_000_000, 12_000_000)),
+        PathSegment::LineTo(Point::new(82_000_000, 68_000_000)),
+        PathSegment::LineTo(Point::new(20_000_000, 82_000_000)),
+        PathSegment::Close,
+    ];
+    let clip_bbox = Rect::new(12_000_000, 12_000_000, 82_000_000, 82_000_000);
+    let inner_group = DrawOp::Group {
+        alpha: 0.85,
+        blend: crate::BlendMode::Normal,
+        isolated: true,
+        knockout: false,
+        gray: false,
+        ops: vec![
+            layer_test_rect(26.0, 28.0, 48.0, 52.0, [1.0, 0.2, 0.2, 0.9], true),
+            layer_test_rect(34.5, 36.5, 62.5, 60.25, [0.1, 0.2, 1.0, 0.7], true),
+        ],
+    };
+    let masked = soft_mask_test_op(
+        vec![layer_test_rect(
+            24.0,
+            25.0,
+            60.0,
+            55.5,
+            [0.75, 0.75, 0.75, 0.9],
+            true,
+        )],
+        true,
+        Some([0.35, 0.35, 0.35, 1.0]),
+        None,
+        vec![inner_group],
+    );
+    let knockout_group = DrawOp::Group {
+        alpha: 0.9,
+        blend: crate::BlendMode::Multiply,
+        isolated: false,
+        knockout: true,
+        gray: false,
+        ops: vec![
+            masked,
+            layer_test_rect(40.0, 42.0, 68.0, 66.0, [0.2, 0.9, 0.3, 0.6], true),
+        ],
+    };
+    let list = DisplayList {
+        ops: vec![
+            layer_test_rect(0.0, 0.0, 100.0, 100.0, [0.95, 0.85, 0.75, 1.0], false),
+            DrawOp::Clip {
+                bbox: clip_bbox,
+                segments: clip_segments.into(),
+                even_odd: false,
+                stroke: None,
+                ops: vec![knockout_group],
+            },
+        ],
+    };
+    let viewports = [
+        Viewport {
+            x: 0.0,
+            y: 0.0,
+            width: 100.0,
+            height: 100.0,
+            scale: 1.0,
+            rotate: 0,
+        },
+        Viewport {
+            x: 0.0,
+            y: 0.0,
+            width: 90.0,
+            height: 110.0,
+            scale: 1.3,
+            rotate: 90,
+        },
+    ];
+    for viewport in &viewports {
+        let cropped = render(&list, viewport).expect("cropped render");
+        let full = with_full_canvas_layers(|| render(&list, viewport).expect("full render"));
+        assert_eq!(cropped.data(), full.data());
+    }
+}
+
+#[test]
+fn cropped_soft_mask_inside_tiling_cells_matches_full() {
+    let cell = DisplayList {
+        ops: vec![
+            layer_test_rect(0.0, 0.0, 20.0, 20.0, [0.9, 0.9, 0.7, 1.0], false),
+            soft_mask_test_op(
+                vec![layer_test_rect(
+                    2.5,
+                    3.0,
+                    17.25,
+                    18.0,
+                    [0.8, 0.8, 0.8, 1.0],
+                    true,
+                )],
+                true,
+                Some([0.25, 0.25, 0.25, 1.0]),
+                None,
+                vec![layer_test_rect(
+                    4.25,
+                    5.5,
+                    15.75,
+                    16.25,
+                    [0.9, 0.15, 0.1, 0.85],
+                    true,
+                )],
+            ),
+        ],
+    };
+    let pattern = crate::TilingPatternData {
+        cell: Arc::new(cell),
+        matrix: [1.0, 0.0, 0.0, 1.0, 0.0, 0.0],
+        bbox: [0.0, 0.0, 20.0, 20.0],
+        x_step: 20.0,
+        y_step: 20.0,
+        colored: true,
+    };
+    let list = DisplayList {
+        ops: vec![DrawOp::TilingPattern {
+            bbox: Rect::new(0, 0, 60_000_000, 40_000_000),
+            pattern: Arc::new(pattern),
+            tint: None,
+            alpha: 1.0,
+            blend: crate::BlendMode::Normal,
+        }],
+    };
+    let viewports = [
+        Viewport {
+            x: 0.0,
+            y: 0.0,
+            width: 100.0,
+            height: 100.0,
+            scale: 1.0,
+            rotate: 0,
+        },
+        Viewport {
+            x: 0.0,
+            y: 0.0,
+            width: 100.0,
+            height: 80.0,
+            scale: 1.25,
+            rotate: 90,
+        },
+    ];
+    for viewport in &viewports {
+        let cropped = render(&list, viewport).expect("cropped render");
+        let full = with_full_canvas_layers(|| render(&list, viewport).expect("full render"));
+        assert_eq!(cropped.data(), full.data());
+    }
+}
+
+fn test_stencil_image() -> ImageData {
+    ImageData {
+        lab: false,
+        width: 8,
+        height: 8,
+        bits_per_component: 1,
+        color_space: ImageColorSpace::Gray,
+        filter: ImageFilter::Raw,
+        data: Arc::new(vec![0b1010_1010; 8]),
+        palette: None,
+        cmyk_palette: None,
+        cmyk_palette_icc: None,
+        palette_icc: None,
+        palette_src: None,
+        mask_ranges: None,
+        decode: None,
+        image_mask: true,
+        smask: None,
+        mask_image: None,
+        matte: None,
+        icc: None,
+        interpolate: false,
+    }
+}
+
+#[test]
+fn cropped_stencil_mask_layers_match_full_canvas() {
+    let stencil = DrawOp::StencilMask {
+        mask: Arc::new(test_stencil_image()),
+        matrix: [24.0, 0.0, 0.0, 24.0, 28.0, 30.0],
+        bbox: Rect::new(28_000_000, 30_000_000, 52_000_000, 54_000_000),
+        alpha: 0.8,
+        blend: crate::BlendMode::Multiply,
+        ops: vec![
+            layer_test_rect(20.0, 22.0, 58.0, 60.0, [0.2, 0.85, 0.3, 0.9], true),
+            layer_test_rect(30.25, 33.75, 49.5, 51.2, [0.8, 0.2, 0.6, 0.7], true),
+            DrawOp::Shading {
+                bbox: Rect::new(24_000_000, 26_000_000, 56_000_000, 58_000_000),
+                shading: Arc::new(crate::ShadingData {
+                    matrix: [1.0, 0.0, 0.0, 1.0, 0.0, 0.0],
+                    kind: crate::ShadingKind::Axial {
+                        start: [24_000_000.0, 42_000_000.0],
+                        end: [56_000_000.0, 42_000_000.0],
+                    },
+                    stops: vec![(0.0, [1.0, 0.2, 0.1, 0.8]), (1.0, [0.1, 0.2, 1.0, 0.8])],
+                    extend: [true, true],
+                    background: None,
+                    bbox: None,
+                    cmyk_stops: None,
+                    cmyk_background: None,
+                    cmyk_pixels: None,
+                    source: None,
+                    icc: None,
+                }),
+                flip_y: false,
+                alpha: 0.7,
+                blend: crate::BlendMode::Normal,
+            },
+        ],
+    };
+    let list = DisplayList {
+        ops: vec![
+            layer_test_rect(0.0, 0.0, 100.0, 100.0, [0.9, 0.8, 0.95, 1.0], false),
+            stencil,
+        ],
+    };
+    let viewports = [
+        Viewport {
+            x: 0.0,
+            y: 0.0,
+            width: 100.0,
+            height: 100.0,
+            scale: 1.0,
+            rotate: 0,
+        },
+        Viewport {
+            x: 0.0,
+            y: 0.0,
+            width: 100.0,
+            height: 75.0,
+            scale: 1.2,
+            rotate: 180,
+        },
+    ];
+    for viewport in &viewports {
+        let cropped = render(&list, viewport).expect("cropped render");
+        let full = with_full_canvas_layers(|| render(&list, viewport).expect("full render"));
+        assert_eq!(cropped.data(), full.data());
+    }
+}
+
+#[test]
+fn sampled_shading_borrows_its_texture() {
+    let pixels = Arc::new(vec![
+        255, 0, 0, 255, 0, 255, 0, 255, 0, 0, 255, 255, 255, 255, 255, 255,
+    ]);
+    let list = DisplayList {
+        ops: vec![DrawOp::Shading {
+            bbox: Rect::new(20_000_000, 20_000_000, 60_000_000, 60_000_000),
+            shading: Arc::new(crate::ShadingData {
+                matrix: [1.0, 0.0, 0.0, 1.0, 0.0, 0.0],
+                kind: crate::ShadingKind::Sampled {
+                    bounds: Rect::new(20_000_000, 20_000_000, 60_000_000, 60_000_000),
+                    clip: None,
+                    background: None,
+                    width: 2,
+                    height: 2,
+                    bottom_up: false,
+                    pixels,
+                },
+                stops: Vec::new(),
+                extend: [true, true],
+                background: None,
+                bbox: None,
+                cmyk_stops: None,
+                cmyk_background: None,
+                cmyk_pixels: None,
+                source: None,
+                icc: None,
+            }),
+            alpha: 1.0,
+            flip_y: false,
+            blend: crate::BlendMode::Normal,
+        }],
+    };
+    let viewport = Viewport {
+        x: 0.0,
+        y: 0.0,
+        width: 100.0,
+        height: 100.0,
+        scale: 1.0,
+        rotate: 0,
+    };
+    let pixmap = render(&list, &viewport).expect("sampled shading render");
+    let pixel = |x: usize, y: usize| {
+        let offset = (y * pixmap.width() as usize + x) * 4;
+        pixmap.data()[offset..offset + 4].to_vec()
+    };
+    let top_left = pixel(30, 50);
+    let top_right = pixel(50, 50);
+    let bottom_left = pixel(30, 70);
+    let bottom_right = pixel(50, 70);
+    assert!(
+        top_left[0] > 200 && top_left[1] < 40 && top_left[2] < 40,
+        "{top_left:?}"
+    );
+    assert!(top_right[1] > 200 && top_right[0] < 40, "{top_right:?}");
+    assert!(
+        bottom_left[2] > 200 && bottom_left[0] < 40,
+        "{bottom_left:?}"
+    );
+    assert!(
+        bottom_right[..3].iter().all(|channel| *channel > 200),
+        "{bottom_right:?}"
+    );
+    assert_eq!(pixel(5, 5), vec![255, 255, 255, 255]);
+}
+
+#[test]
+fn cropped_general_clip_mask_layers_match_full_canvas() {
+    let outer_diamond = vec![
+        PathSegment::MoveTo(Point::new(50_000_000, 4_000_000)),
+        PathSegment::LineTo(Point::new(96_000_000, 50_000_000)),
+        PathSegment::LineTo(Point::new(50_000_000, 96_000_000)),
+        PathSegment::LineTo(Point::new(4_000_000, 50_000_000)),
+        PathSegment::Close,
+    ];
+    let inner_path = vec![
+        PathSegment::MoveTo(Point::new(20_250_000, 24_750_000)),
+        PathSegment::LineTo(Point::new(74_500_000, 18_125_000)),
+        PathSegment::LineTo(Point::new(68_750_000, 72_500_000)),
+        PathSegment::LineTo(Point::new(25_500_000, 78_250_000)),
+        PathSegment::Close,
+    ];
+    let content = vec![
+        layer_test_rect(10.0, 12.0, 88.0, 86.0, [0.9, 0.2, 0.2, 0.85], true),
+        DrawOp::Shading {
+            bbox: Rect::new(24_000_000, 26_000_000, 62_000_000, 66_000_000),
+            shading: Arc::new(crate::ShadingData {
+                matrix: [1.0, 0.0, 0.0, 1.0, 0.0, 0.0],
+                kind: crate::ShadingKind::Axial {
+                    start: [24_000_000.0, 46_000_000.0],
+                    end: [62_000_000.0, 46_000_000.0],
+                },
+                stops: vec![(0.0, [0.2, 0.9, 0.3, 0.7]), (1.0, [0.9, 0.3, 0.2, 0.7])],
+                extend: [true, true],
+                background: None,
+                bbox: None,
+                cmyk_stops: None,
+                cmyk_background: None,
+                cmyk_pixels: None,
+                source: None,
+                icc: None,
+            }),
+            flip_y: false,
+            alpha: 0.8,
+            blend: crate::BlendMode::Normal,
+        },
+        DrawOp::Path {
+            segments: inner_path.clone(),
+            bbox: Rect::new(18_125_000, 18_125_000, 74_500_000, 78_250_000),
+            fill: Some([0.1, 0.7, 0.3, 0.75]),
+            stroke: Some(Box::new([0.2, 0.2, 0.9, 0.8])),
+            width: 3.25,
+            stroke_style: None,
+            even_odd: false,
+            glyph: None,
+            rect_aa: true,
+            blend: crate::BlendMode::Multiply,
+        },
+    ];
+    let inner_non_rect = DrawOp::Clip {
+        bbox: Rect::new(18_125_000, 18_125_000, 74_500_000, 78_250_000),
+        segments: inner_path.into(),
+        even_odd: true,
+        stroke: None,
+        ops: content.clone(),
+    };
+    let inner_rect = DrawOp::Clip {
+        bbox: Rect::new(28_000_000, 30_000_000, 62_000_000, 64_000_000),
+        segments: Vec::new().into(),
+        even_odd: false,
+        stroke: None,
+        ops: content,
+    };
+    let list = DisplayList {
+        ops: vec![
+            layer_test_rect(0.0, 0.0, 100.0, 100.0, [0.8, 0.9, 0.85, 1.0], false),
+            DrawOp::Clip {
+                bbox: Rect::new(4_000_000, 4_000_000, 96_000_000, 96_000_000),
+                segments: outer_diamond.into(),
+                even_odd: false,
+                stroke: None,
+                ops: vec![inner_non_rect, inner_rect],
+            },
+        ],
+    };
+    let viewports = [
+        Viewport {
+            x: 0.0,
+            y: 0.0,
+            width: 100.0,
+            height: 100.0,
+            scale: 1.0,
+            rotate: 0,
+        },
+        Viewport {
+            x: 0.0,
+            y: 0.0,
+            width: 100.0,
+            height: 80.0,
+            scale: 1.5,
+            rotate: 90,
+        },
+    ];
+    for viewport in &viewports {
+        let cropped = render(&list, viewport).expect("cropped render");
+        let full = with_full_canvas_layers(|| render(&list, viewport).expect("full render"));
+        assert_eq!(cropped.data(), full.data());
+    }
+}
+
+#[test]
+fn cropped_stroke_clip_mask_layers_match_full_canvas() {
+    let segments = vec![
+        PathSegment::MoveTo(Point::new(22_000_000, 18_000_000)),
+        PathSegment::LineTo(Point::new(74_000_000, 28_000_000)),
+        PathSegment::LineTo(Point::new(66_000_000, 78_000_000)),
+        PathSegment::LineTo(Point::new(26_000_000, 70_000_000)),
+        PathSegment::Close,
+    ];
+    let list = DisplayList {
+        ops: vec![
+            layer_test_rect(0.0, 0.0, 100.0, 100.0, [0.9, 0.85, 0.8, 1.0], false),
+            DrawOp::Clip {
+                bbox: Rect::new(22_000_000, 18_000_000, 74_000_000, 78_000_000),
+                segments: segments.into(),
+                even_odd: false,
+                stroke: Some(Arc::new(crate::ClipStroke {
+                    width: 7.5,
+                    style: None,
+                })),
+                ops: vec![
+                    layer_test_rect(10.0, 10.0, 90.0, 90.0, [0.1, 0.3, 0.9, 0.8], true),
+                    layer_test_rect(30.25, 35.5, 65.75, 70.25, [0.9, 0.4, 0.1, 0.65], true),
+                ],
+            },
+        ],
+    };
+    let viewports = [
+        Viewport {
+            x: 0.0,
+            y: 0.0,
+            width: 100.0,
+            height: 100.0,
+            scale: 1.0,
+            rotate: 0,
+        },
+        Viewport {
+            x: 0.0,
+            y: 0.0,
+            width: 90.0,
+            height: 110.0,
+            scale: 1.2,
+            rotate: 270,
+        },
+    ];
+    for viewport in &viewports {
+        let cropped = render(&list, viewport).expect("cropped render");
+        let full = with_full_canvas_layers(|| render(&list, viewport).expect("full render"));
+        assert_eq!(cropped.data(), full.data());
+    }
+}
+
+#[test]
+fn soft_mask_with_shading_image_and_pattern_matches_full_canvas() {
+    let image = ImageData {
+        lab: false,
+        width: 2,
+        height: 2,
+        bits_per_component: 8,
+        color_space: ImageColorSpace::Rgb,
+        filter: ImageFilter::Raw,
+        data: Arc::new(vec![
+            255, 0, 0, 255, 0, 255, 0, 255, 0, 0, 255, 255, 255, 255, 0, 255,
+        ]),
+        palette: None,
+        cmyk_palette: None,
+        cmyk_palette_icc: None,
+        palette_icc: None,
+        palette_src: None,
+        mask_ranges: None,
+        decode: None,
+        image_mask: false,
+        smask: None,
+        mask_image: None,
+        matte: None,
+        icc: None,
+        interpolate: true,
+    };
+    let pattern = crate::TilingPatternData {
+        cell: Arc::new(DisplayList {
+            ops: vec![layer_test_rect(
+                0.0,
+                0.0,
+                10.0,
+                10.0,
+                [0.4, 0.9, 0.2, 1.0],
+                true,
+            )],
+        }),
+        matrix: [1.0, 0.0, 0.0, 1.0, 0.0, 0.0],
+        bbox: [0.0, 0.0, 10.0, 10.0],
+        x_step: 10.0,
+        y_step: 10.0,
+        colored: true,
+    };
+    let target = vec![
+        DrawOp::Image {
+            bbox: Rect::new(24_000_000, 26_000_000, 54_000_000, 58_000_000),
+            image: Arc::new(image),
+            matrix: [30.0, 2.0, -2.0, 32.0, 24.0, 26.0],
+            tint: None,
+            ink: None,
+            intent: 0,
+            bpc: None,
+            alpha: 0.9,
+            blend: crate::BlendMode::Normal,
+        },
+        DrawOp::Shading {
+            bbox: Rect::new(22_000_000, 22_000_000, 62_000_000, 62_000_000),
+            shading: Arc::new(crate::ShadingData {
+                matrix: [1.0, 0.0, 0.0, 1.0, 0.0, 0.0],
+                kind: crate::ShadingKind::Axial {
+                    start: [0.0, 44_000_000.0],
+                    end: [80_000_000.0, 44_000_000.0],
+                },
+                stops: vec![
+                    (0.0, [1.0, 0.2, 0.1, 0.8]),
+                    (0.5, [0.1, 0.9, 0.3, 0.8]),
+                    (1.0, [0.2, 0.1, 1.0, 0.8]),
+                ],
+                extend: [true, true],
+                background: None,
+                bbox: None,
+                cmyk_stops: None,
+                cmyk_background: None,
+                cmyk_pixels: None,
+                source: None,
+                icc: None,
+            }),
+            flip_y: false,
+            alpha: 0.8,
+            blend: crate::BlendMode::Normal,
+        },
+        DrawOp::TilingPattern {
+            bbox: Rect::new(28_000_000, 28_000_000, 68_000_000, 68_000_000),
+            pattern: Arc::new(pattern),
+            tint: None,
+            alpha: 0.5,
+            blend: crate::BlendMode::Normal,
+        },
+    ];
+    let list = DisplayList {
+        ops: vec![
+            layer_test_rect(0.0, 0.0, 100.0, 100.0, [0.95, 0.95, 0.9, 1.0], false),
+            soft_mask_test_op(
+                vec![layer_test_rect(
+                    18.5,
+                    19.25,
+                    72.75,
+                    71.5,
+                    [0.7, 0.7, 0.7, 0.9],
+                    true,
+                )],
+                true,
+                Some([0.4, 0.4, 0.4, 1.0]),
+                None,
+                target,
+            ),
+        ],
+    };
+    let viewport = Viewport {
+        x: 0.0,
+        y: 0.0,
+        width: 100.0,
+        height: 100.0,
+        scale: 1.0,
+        rotate: 0,
+    };
+    let cropped = render(&list, &viewport).expect("cropped render");
+    let full = with_full_canvas_layers(|| render(&list, &viewport).expect("full render"));
+    if cropped.data() != full.data() {
+        let width = cropped.width() as usize;
+        let diffs = cropped
+            .data()
+            .iter()
+            .zip(full.data())
+            .enumerate()
+            .filter(|(_, (a, b))| a != b)
+            .count();
+        let first = cropped
+            .data()
+            .iter()
+            .zip(full.data())
+            .enumerate()
+            .find(|(_, (a, b))| a != b)
+            .map(|(i, _)| (i % 4, i / 4 % width, i / 4 / width))
+            .unwrap();
+        panic!(
+            "{diffs} bytes differ; first channel {} at ({}, {})",
+            first.0, first.1, first.2
+        );
+    }
+}
+
+#[test]
+fn layer_regions_crop_small_targets_and_fallback_for_unknown_bboxes() {
+    let viewport = Viewport {
+        x: 0.0,
+        y: 0.0,
+        width: 100.0,
+        height: 100.0,
+        scale: 1.0,
+        rotate: 0,
+    };
+    let transform = skia_transform(viewport.transform());
+    let target = layer_test_rect(30.0, 35.0, 55.0, 60.0, [1.0, 0.0, 0.0, 1.0], true);
+    let region =
+        ops_device_region(&[target.clone()], transform, 100, 100, None).expect("known bbox");
+    assert!(region.0 >= 0 && region.1 >= 0, "{region:?}");
+    assert!(region.2 < 50 && region.3 < 50, "{region:?}");
+    let bounded = bounded_layer_region(region, 100, 100);
+    assert_eq!(bounded, region, "small layers keep their cropped region");
+
+    let unknown = DrawOp::Path {
+        segments: Vec::new(),
+        bbox: Rect::ZERO,
+        fill: Some([1.0, 0.0, 0.0, 1.0]),
+        stroke: None,
+        width: 1.0,
+        stroke_style: None,
+        even_odd: false,
+        glyph: None,
+        rect_aa: false,
+        blend: crate::BlendMode::Normal,
+    };
+    assert!(ops_device_region(&[unknown], transform, 100, 100, None).is_none());
+    assert!(group_device_bounds(&[target.clone()], transform, 100, 100, None).is_some());
+    let group = DrawOp::Group {
+        alpha: 1.0,
+        blend: crate::BlendMode::Normal,
+        isolated: true,
+        knockout: false,
+        gray: false,
+        ops: vec![target.clone()],
+    };
+    let nested =
+        group_device_bounds(&[group], transform, 100, 100, None).expect("nested group bounds");
+    assert_eq!(nested, bounded_layer_region(region, 100, 100));
+
+    let clip = DeviceClip {
+        x: 38.0,
+        y: 42.0,
+        width: 10.0,
+        height: 9.0,
+    };
+    let clipped =
+        ops_device_region(&[target], transform, 100, 100, Some(clip)).expect("clipped region");
+    assert!(clipped.0 >= 38 && clipped.1 >= 42, "{clipped:?}");
+    assert!(clipped.0 + clipped.2 as i32 <= 48, "{clipped:?}");
+    assert!(clipped.1 + clipped.3 as i32 <= 51, "{clipped:?}");
+}
+
+#[test]
+fn cropped_layers_in_bands_match_serial_render() {
+    let soft = soft_mask_test_op(
+        vec![layer_test_rect(
+            12.0,
+            18.0,
+            74.0,
+            86.0,
+            [0.75, 0.75, 0.75, 0.9],
+            true,
+        )],
+        true,
+        Some([0.5, 0.5, 0.5, 1.0]),
+        None,
+        vec![layer_test_rect(
+            20.25,
+            22.5,
+            62.75,
+            78.25,
+            [0.9, 0.15, 0.2, 0.8],
+            true,
+        )],
+    );
+    let knockout = DrawOp::Group {
+        alpha: 0.85,
+        blend: crate::BlendMode::Normal,
+        isolated: false,
+        knockout: true,
+        gray: false,
+        ops: vec![
+            layer_test_rect(30.0, 30.0, 52.0, 55.0, [1.0, 0.9, 0.1, 0.7], true),
+            layer_test_rect(38.0, 42.0, 68.0, 72.0, [0.1, 0.4, 0.95, 0.7], true),
+        ],
+    };
+    let stencil = DrawOp::StencilMask {
+        mask: Arc::new(test_stencil_image()),
+        matrix: [36.0, 0.0, 0.0, 30.0, 16.0, 14.0],
+        bbox: Rect::new(16_000_000, 14_000_000, 52_000_000, 44_000_000),
+        alpha: 0.75,
+        blend: crate::BlendMode::Normal,
+        ops: vec![layer_test_rect(
+            8.0,
+            6.0,
+            82.0,
+            76.0,
+            [0.2, 0.8, 0.3, 0.7],
+            true,
+        )],
+    };
+    let list = DisplayList {
+        ops: vec![
+            layer_test_rect(0.0, 0.0, 100.0, 100.0, [0.95, 0.92, 0.88, 1.0], false),
+            soft,
+            knockout,
+            stencil,
+            DrawOp::Clip {
+                bbox: Rect::new(18_000_000, 20_000_000, 78_000_000, 84_000_000),
+                segments: vec![
+                    PathSegment::MoveTo(Point::new(22_000_000, 24_000_000)),
+                    PathSegment::LineTo(Point::new(76_000_000, 28_000_000)),
+                    PathSegment::LineTo(Point::new(70_000_000, 80_000_000)),
+                    PathSegment::LineTo(Point::new(24_000_000, 76_000_000)),
+                    PathSegment::Close,
+                ]
+                .into(),
+                even_odd: false,
+                stroke: None,
+                ops: vec![
+                    layer_test_rect(10.0, 10.0, 90.0, 90.0, [0.7, 0.2, 0.8, 0.55], true),
+                    layer_test_rect(32.5, 36.25, 66.75, 70.5, [0.15, 0.75, 0.85, 0.65], true),
+                ],
+            },
+        ],
+    };
+    let viewport = Viewport {
+        x: 0.0,
+        y: 0.0,
+        width: 100.0,
+        height: 100.0,
+        scale: 1.0,
+        rotate: 0,
+    };
+    let serial = render(&list, &viewport).expect("serial render");
+    let mut scratch = Pixmap::new(100, 100).expect("scratch");
+    let mut output = Pixmap::new(100, 100).expect("output");
+    for (y, rows) in [(0, 17), (17, 23), (40, 35), (75, 25)] {
+        render_band_into(&mut scratch, &mut output, &list, &viewport, y, rows)
+            .expect("band render");
+    }
+    let banded = flatten_over_white(output).expect("flatten");
+    assert_eq!(banded.data(), serial.data());
+}
+
+#[test]
+fn cropped_soft_mask_with_exempt_image_matches_full_canvas() {
+    let gray_mask = ImageData {
+        lab: false,
+        width: 1,
+        height: 1,
+        bits_per_component: 8,
+        color_space: ImageColorSpace::Gray,
+        filter: ImageFilter::Raw,
+        data: Arc::new(vec![160]),
+        palette: None,
+        cmyk_palette: None,
+        cmyk_palette_icc: None,
+        palette_icc: None,
+        palette_src: None,
+        mask_ranges: None,
+        decode: None,
+        image_mask: false,
+        smask: None,
+        mask_image: None,
+        matte: None,
+        icc: None,
+        interpolate: false,
+    };
+    let image = ImageData {
+        lab: false,
+        width: 1,
+        height: 1,
+        bits_per_component: 8,
+        color_space: ImageColorSpace::Rgb,
+        filter: ImageFilter::Raw,
+        data: Arc::new(vec![255, 80, 20]),
+        palette: None,
+        cmyk_palette: None,
+        cmyk_palette_icc: None,
+        palette_icc: None,
+        palette_src: None,
+        mask_ranges: None,
+        decode: None,
+        image_mask: false,
+        smask: Some(Arc::new(gray_mask)),
+        mask_image: None,
+        matte: None,
+        icc: None,
+        interpolate: false,
+    };
+    let list = DisplayList {
+        ops: vec![
+            layer_test_rect(0.0, 0.0, 100.0, 100.0, [0.9, 0.9, 0.95, 1.0], false),
+            soft_mask_test_op(
+                vec![layer_test_rect(
+                    18.0,
+                    20.0,
+                    42.0,
+                    48.0,
+                    [0.7, 0.7, 0.7, 0.9],
+                    true,
+                )],
+                true,
+                Some([0.4, 0.4, 0.4, 1.0]),
+                None,
+                vec![
+                    DrawOp::Image {
+                        bbox: Rect::new(62_000_000, 55_000_000, 82_000_000, 78_000_000),
+                        image: Arc::new(image),
+                        matrix: [20.0, 0.0, 0.0, 23.0, 62.0, 55.0],
+                        tint: None,
+                        ink: None,
+                        intent: 0,
+                        bpc: None,
+                        alpha: 0.9,
+                        blend: crate::BlendMode::Normal,
+                    },
+                    layer_test_rect(20.25, 22.5, 40.75, 45.25, [0.15, 0.55, 0.8, 0.8], true),
+                ],
+            ),
+        ],
+    };
+    let viewports = [
+        Viewport {
+            x: 0.0,
+            y: 0.0,
+            width: 100.0,
+            height: 100.0,
+            scale: 1.0,
+            rotate: 0,
+        },
+        Viewport {
+            x: 0.0,
+            y: 0.0,
+            width: 100.0,
+            height: 80.0,
+            scale: 1.1,
+            rotate: 180,
+        },
+    ];
+    for viewport in &viewports {
+        let cropped = render(&list, viewport).expect("cropped render");
+        let full = with_full_canvas_layers(|| render(&list, viewport).expect("full render"));
+        assert_eq!(cropped.data(), full.data());
+    }
+}
