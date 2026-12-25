@@ -23,7 +23,10 @@ pub(crate) fn split_soft_masked_ops(ops: &[DrawOp]) -> Vec<SoftMaskPiece> {
     }
     let mut pieces = Vec::new();
     let mut masked: Vec<DrawOp> = Vec::new();
-    for op in ops {
+    for (index, op) in ops.iter().enumerate() {
+        if index & 1023 == 0 && render_cancelled() {
+            break;
+        }
         match op {
             DrawOp::Image { image, .. } if image.smask.is_some() => {
                 flush(&mut pieces, &mut masked);
@@ -228,7 +231,10 @@ pub(crate) fn return_clip_buffers(pixmap_data: Vec<u8>, mask_data: Vec<u8>) {
 pub(crate) fn single_normal_leaf(ops: &[DrawOp]) -> bool {
     fn leaves(ops: &[DrawOp]) -> Option<usize> {
         let mut count = 0usize;
-        for op in ops {
+        for (index, op) in ops.iter().enumerate() {
+            if index & 1023 == 0 && render_cancelled() {
+                return None;
+            }
             let n = match op {
                 // A path that is both filled and stroked paints twice, so a
                 // single clip mask would land between the two layers instead
@@ -339,7 +345,10 @@ pub(crate) fn snapped_fill_rect(
     };
     let mut corners: Vec<(f32, f32)> = Vec::with_capacity(5);
     let mut closed = false;
-    for segment in segments {
+    for (index, segment) in segments.iter().enumerate() {
+        if index & 1023 == 0 && render_cancelled() {
+            return None;
+        }
         match segment {
             PathSegment::MoveTo(point) => {
                 if !corners.is_empty() || closed {
@@ -439,6 +448,9 @@ pub(crate) fn is_axis_aligned_rectangle(segments: &crate::ClipPath, bbox: Rect) 
     let mut count = 0;
     let mut previous: Option<crate::ClipPoint> = None;
     for (index, segment) in segments.iter().enumerate() {
+        if index & 1023 == 0 && render_cancelled() {
+            return false;
+        }
         match segment {
             PathSegment::MoveTo(point) => {
                 if index != 0 || !mark_corner(point, &corners, &mut seen) {
@@ -495,20 +507,32 @@ pub(crate) fn raster_safe(point: Point) -> bool {
 }
 
 pub(crate) fn build_path(segments: &[PathSegment]) -> Option<tiny_skia::Path> {
-    if !segments.iter().all(|segment| match segment {
-        PathSegment::MoveTo(point) | PathSegment::LineTo(point) => raster_safe(*point),
-        PathSegment::CubicTo {
-            control1,
-            control2,
-            to,
-        } => raster_safe(*control1) && raster_safe(*control2) && raster_safe(*to),
-        PathSegment::Close => true,
-    }) {
+    if render_cancelled() {
         return None;
+    }
+    for (index, segment) in segments.iter().enumerate() {
+        if index & 1023 == 0 && render_cancelled() {
+            return None;
+        }
+        let safe = match segment {
+            PathSegment::MoveTo(point) | PathSegment::LineTo(point) => raster_safe(*point),
+            PathSegment::CubicTo {
+                control1,
+                control2,
+                to,
+            } => raster_safe(*control1) && raster_safe(*control2) && raster_safe(*to),
+            PathSegment::Close => true,
+        };
+        if !safe {
+            return None;
+        }
     }
     let mut builder = PathBuilder::new();
     let mut any = false;
-    for segment in segments {
+    for (index, segment) in segments.iter().enumerate() {
+        if index & 1023 == 0 && render_cancelled() {
+            return None;
+        }
         match segment {
             PathSegment::MoveTo(point) => {
                 builder.move_to(points(*point).0, points(*point).1);
@@ -564,7 +588,10 @@ pub(crate) fn build_clip_path_iter(
     };
     let mut builder = PathBuilder::new();
     let mut any = false;
-    for segment in segments {
+    for (index, segment) in segments.enumerate() {
+        if index & 1023 == 0 && render_cancelled() {
+            return None;
+        }
         match segment {
             PathSegment::MoveTo(point) => {
                 if !safe(point) {

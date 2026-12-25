@@ -228,6 +228,9 @@ pub(crate) fn copy_canvas_region(
     width: u32,
     height: u32,
 ) -> Option<tiny_skia::Pixmap> {
+    if render_cancelled() {
+        return None;
+    }
     let mut out = tiny_skia::Pixmap::new(width, height)?;
     {
         let mut out_canvas = out.as_mut();
@@ -239,6 +242,9 @@ pub(crate) fn copy_canvas_region(
             Transform::identity(),
             None,
         );
+    }
+    if render_cancelled() {
+        return None;
     }
     Some(out)
 }
@@ -258,43 +264,53 @@ pub(crate) fn combine_cmyk(
     intent: u8,
     bpc: Bpc,
     out: &mut Pixmap,
-) {
-    for ((pixel, cmy_pixel), k_pixel) in out
+) -> bool {
+    const PIXELS_PER_CHECK: usize = 4096;
+    let cmy_pixels = cmy.data().as_chunks::<4>().0;
+    let k_pixels = k.data().as_chunks::<4>().0;
+    for (chunk_index, ((out_chunk, cmy_chunk), k_chunk)) in out
         .data_mut()
         .as_chunks_mut::<4>()
         .0
-        .iter_mut()
-        .zip(cmy.data().as_chunks::<4>().0)
-        .zip(k.data().as_chunks::<4>().0)
+        .chunks_mut(PIXELS_PER_CHECK)
+        .zip(cmy_pixels.chunks(PIXELS_PER_CHECK))
+        .zip(k_pixels.chunks(PIXELS_PER_CHECK))
+        .enumerate()
     {
-        let alpha = cmy_pixel[3];
-        if alpha == 0 {
-            *pixel = [0, 0, 0, 0];
-            continue;
+        if chunk_index != 0 && render_cancelled() {
+            return false;
         }
-        // The tint the pass painted: un-premultiply, then complement back.
-        let tint = |value: u8| {
-            let straight = (u32::from(value) * 255 + u32::from(alpha) / 2) / u32::from(alpha);
-            255 - straight.min(255) as u8
-        };
-        let cmyk = [
-            tint(cmy_pixel[0]),
-            tint(cmy_pixel[1]),
-            tint(cmy_pixel[2]),
-            tint(k_pixel[0]),
-        ];
-        let rgb = match icc {
-            Some(IccProfile::Cmyk(profile)) => profile.apply_with_policy(cmyk, intent, bpc),
-            _ => crate::cmyk::to_rgb(cmyk[0], cmyk[1], cmyk[2], cmyk[3]),
-        };
-        let premultiply = |value: u8| ((u32::from(value) * u32::from(alpha) + 127) / 255) as u8;
-        *pixel = [
-            premultiply(rgb[0]),
-            premultiply(rgb[1]),
-            premultiply(rgb[2]),
-            alpha,
-        ];
+        for ((pixel, cmy_pixel), k_pixel) in out_chunk.iter_mut().zip(cmy_chunk).zip(k_chunk) {
+            let alpha = cmy_pixel[3];
+            if alpha == 0 {
+                *pixel = [0, 0, 0, 0];
+                continue;
+            }
+            // The tint the pass painted: un-premultiply, then complement back.
+            let tint = |value: u8| {
+                let straight = (u32::from(value) * 255 + u32::from(alpha) / 2) / u32::from(alpha);
+                255 - straight.min(255) as u8
+            };
+            let cmyk = [
+                tint(cmy_pixel[0]),
+                tint(cmy_pixel[1]),
+                tint(cmy_pixel[2]),
+                tint(k_pixel[0]),
+            ];
+            let rgb = match icc {
+                Some(IccProfile::Cmyk(profile)) => profile.apply_with_policy(cmyk, intent, bpc),
+                _ => crate::cmyk::to_rgb(cmyk[0], cmyk[1], cmyk[2], cmyk[3]),
+            };
+            let premultiply = |value: u8| ((u32::from(value) * u32::from(alpha) + 127) / 255) as u8;
+            *pixel = [
+                premultiply(rgb[0]),
+                premultiply(rgb[1]),
+                premultiply(rgb[2]),
+                alpha,
+            ];
+        }
     }
+    true
 }
 
 /// Converts a premultiplied buffer to grey in place, keeping its alpha.
@@ -305,16 +321,29 @@ pub(crate) fn combine_cmyk(
 /// uses, which is what pdf.js applies to a finished group canvas
 /// (canvas.js:3816-3845).  Luma is linear in the premultiplied channels, so
 /// no un-premultiplication is needed.
-pub(crate) fn gray_premultiplied(pixmap: &mut Pixmap) {
-    for pixel in pixmap.data_mut().as_chunks_mut::<4>().0 {
-        let gray = (0.2126 * f32::from(pixel[0])
-            + 0.7152 * f32::from(pixel[1])
-            + 0.0722 * f32::from(pixel[2])
-            + 0.5) as u8;
-        pixel[0] = gray;
-        pixel[1] = gray;
-        pixel[2] = gray;
+pub(crate) fn gray_premultiplied(pixmap: &mut Pixmap) -> bool {
+    const PIXELS_PER_CHECK: usize = 4096;
+    for (chunk_index, chunk) in pixmap
+        .data_mut()
+        .as_chunks_mut::<4>()
+        .0
+        .chunks_mut(PIXELS_PER_CHECK)
+        .enumerate()
+    {
+        if chunk_index != 0 && render_cancelled() {
+            return false;
+        }
+        for pixel in chunk {
+            let gray = (0.2126 * f32::from(pixel[0])
+                + 0.7152 * f32::from(pixel[1])
+                + 0.0722 * f32::from(pixel[2])
+                + 0.5) as u8;
+            pixel[0] = gray;
+            pixel[1] = gray;
+            pixel[2] = gray;
+        }
     }
+    true
 }
 
 /// Device position of one tile of a tiling pattern.
@@ -438,6 +467,9 @@ pub(crate) fn draw_ops_culled(
             }
             index += 1;
         }
+    }
+    if render_cancelled() {
+        return Err(RenderError::cancelled());
     }
     Ok(())
 }
@@ -683,6 +715,9 @@ pub(crate) fn blit_glyph_mask(
     let source_table = glyph_source_table([red, green, blue, alpha]);
     let width = (end_x - start_x) as usize;
     for y in start_y..end_y {
+        if (y - start_y) & 15 == 0 && render_cancelled() {
+            return;
+        }
         let mask_start =
             (y - origin_y) as usize * mask_width as usize + (start_x - origin_x) as usize;
         let mask_slice = &mask_data[mask_start..mask_start + width];
@@ -818,6 +853,9 @@ fn draw_glyph_cached(
         true
     });
     if hit {
+        if render_cancelled() {
+            return Err(RenderError::cancelled());
+        }
         return Ok(true);
     }
     let (path, relative) = match source {
@@ -870,6 +908,9 @@ fn draw_glyph_cached(
     } else {
         glyph_mask.fill_path(&device, FillRule::Winding, true, local);
     }
+    if render_cancelled() {
+        return Err(RenderError::cancelled());
+    }
     let bytes = glyph_mask.data().len();
     let entry = GLYPH_CACHE.with(|cache| {
         let mut cache = cache.borrow_mut();
@@ -903,6 +944,9 @@ fn draw_glyph_cached(
             mask,
         );
     });
+    if render_cancelled() {
+        return Err(RenderError::cancelled());
+    }
     Ok(true)
 }
 
@@ -930,7 +974,10 @@ pub(crate) fn draw_glyph_run(
     }
     let shifts = glyph_run_shifts(&glyphs, transform, viewport);
     let mut cursor = 0usize;
-    for op in ops {
+    for (op_index, op) in ops.iter().enumerate() {
+        if op_index & 31 == 0 && render_cancelled() {
+            return Err(RenderError::cancelled());
+        }
         let Some(glyph) = op_glyph(op) else {
             draw_op(canvas, op, transform, viewport, mask, clip, root)?;
             continue;
@@ -1076,13 +1123,16 @@ fn clip_mask_key(
     transform: Transform,
     width: u32,
     height: u32,
-) -> ClipMaskKey {
+) -> Option<ClipMaskKey> {
     let mut lo = 0xcbf2_9ce4_8422_2325u64;
     let mut hi = 0x9e37_79b9_7f4a_7c15u64;
     mix_clip_hash(&mut lo, &mut hi, u64::from(width));
     mix_clip_hash(&mut lo, &mut hi, u64::from(height));
     mix_clip_hash(&mut lo, &mut hi, u64::from(even_odd));
-    for segment in segments.iter() {
+    for (index, segment) in segments.iter().enumerate() {
+        if index & 1023 == 0 && render_cancelled() {
+            return None;
+        }
         match segment {
             torcular_display::PathSegment::MoveTo(point) => {
                 mix_clip_hash(&mut lo, &mut hi, 0);
@@ -1130,12 +1180,12 @@ fn clip_mask_key(
     for (x, y) in corners {
         hash_clip_point(&mut lo, &mut hi, transform, x, y);
     }
-    ClipMaskKey {
+    Some(ClipMaskKey {
         width,
         height,
         lo,
         hi,
-    }
+    })
 }
 
 fn clip_mask_cache_get(key: &ClipMaskKey) -> Option<Arc<Mask>> {
@@ -1197,6 +1247,9 @@ fn blit_opaque_pixmap(canvas: &mut tiny_skia::PixmapMut<'_>, source: PixmapRef, 
     let dst_stride = canvas_w as usize * 4;
     let dst = canvas.data_mut();
     for row in 0..height {
+        if row & 15 == 0 && render_cancelled() {
+            return;
+        }
         let s_off = (start_y + row) * src_stride + start_x * 4;
         let d_off = (top as usize + row) * dst_stride + left as usize * 4;
         dst[d_off..d_off + width * 4].copy_from_slice(&src[s_off..s_off + width * 4]);
@@ -1248,38 +1301,48 @@ fn blit_opaque_pixmap_masked(
     let dst_stride = canvas_w as usize * 4;
     let mask_data = mask.data();
     let dst = canvas.data_mut();
+    const COLUMN_CHUNK: usize = 4096;
     for row in 0..height {
+        if row & 15 == 0 && render_cancelled() {
+            return false;
+        }
         let sy = start_y + row;
         let cy = top as usize + row;
         let s_row = sy * src_stride + start_x * 4;
         let d_row = cy * dst_stride + left as usize * 4;
         let m_row = cy * canvas_w as usize + left as usize;
-        for column in 0..width {
-            let coverage = mask_data[m_row + column];
-            if coverage == 0 {
-                continue;
+        for column_start in (0..width).step_by(COLUMN_CHUNK) {
+            if column_start != 0 && render_cancelled() {
+                return false;
             }
-            let source_pixel = &src[s_row + column * 4..s_row + column * 4 + 4];
-            if coverage == 255 {
-                let d_off = d_row + column * 4;
-                dst[d_off..d_off + 4].copy_from_slice(source_pixel);
-                continue;
+            let column_end = (column_start + COLUMN_CHUNK).min(width);
+            for column in column_start..column_end {
+                let coverage = mask_data[m_row + column];
+                if coverage == 0 {
+                    continue;
+                }
+                let source_pixel = &src[s_row + column * 4..s_row + column * 4 + 4];
+                if coverage == 255 {
+                    let d_off = d_row + column * 4;
+                    dst[d_off..d_off + 4].copy_from_slice(source_pixel);
+                    continue;
+                }
+                let c = COVERAGE[coverage as usize];
+                let s_r = (source_pixel[0] as f32 * FACTOR) * c;
+                let s_g = (source_pixel[1] as f32 * FACTOR) * c;
+                let s_b = (source_pixel[2] as f32 * FACTOR) * c;
+                let s_a = (source_pixel[3] as f32 * FACTOR) * c;
+                let dest = &mut dst[d_row + column * 4..d_row + column * 4 + 4];
+                let inv = 1.0 - s_a;
+                let d_r = dest[0] as f32 * FACTOR;
+                let d_g = dest[1] as f32 * FACTOR;
+                let d_b = dest[2] as f32 * FACTOR;
+                let d_a = dest[3] as f32 * FACTOR;
+                dest[0] = round_u8(d_r * inv + s_r);
+                dest[1] = round_u8(d_g * inv + s_g);
+                dest[2] = round_u8(d_b * inv + s_b);
+                dest[3] = round_u8(d_a * inv + s_a);
             }
-            let c = COVERAGE[coverage as usize];
-            let s_r = (source_pixel[0] as f32 * FACTOR) * c;
-            let s_g = (source_pixel[1] as f32 * FACTOR) * c;
-            let s_b = (source_pixel[2] as f32 * FACTOR) * c;
-            let s_a = (source_pixel[3] as f32 * FACTOR) * c;
-            let dest = &mut dst[d_row + column * 4..d_row + column * 4 + 4];
-            let inv = 1.0 - s_a;
-            let d_r = dest[0] as f32 * FACTOR;
-            let d_g = dest[1] as f32 * FACTOR;
-            let d_b = dest[2] as f32 * FACTOR;
-            let d_a = dest[3] as f32 * FACTOR;
-            dest[0] = round_u8(d_r * inv + s_r);
-            dest[1] = round_u8(d_g * inv + s_g);
-            dest[2] = round_u8(d_b * inv + s_b);
-            dest[3] = round_u8(d_a * inv + s_a);
         }
     }
     true
@@ -1294,7 +1357,7 @@ fn blit_pixmap_source_over(
     source: PixmapRef,
     x: i32,
     y: i32,
-) {
+) -> bool {
     let canvas_w = canvas.width() as i32;
     let canvas_h = canvas.height() as i32;
     let source_w = source.width() as i32;
@@ -1304,7 +1367,7 @@ fn blit_pixmap_source_over(
     let right = (x + source_w).min(canvas_w);
     let bottom = (y + source_h).min(canvas_h);
     if left >= right || top >= bottom {
-        return;
+        return true;
     }
     const FACTOR: f32 = 1.0 / 255.0;
     let round_u8 = |value: f32| -> u8 { (value.max(0.0).min(1.0) * 255.0).round_ties_even() as u8 };
@@ -1316,40 +1379,67 @@ fn blit_pixmap_source_over(
     let src_stride = source_w as usize * 4;
     let dst_stride = canvas_w as usize * 4;
     let dst = canvas.data_mut();
+    const COLUMN_CHUNK: usize = 4096;
     for row in 0..height {
+        if row & 15 == 0 && render_cancelled() {
+            return false;
+        }
         let sy = start_y + row;
         let cy = top as usize + row;
         let s_row = sy * src_stride + start_x * 4;
         let d_row = cy * dst_stride + left as usize * 4;
-        for column in 0..width {
-            let source_pixel = &src[s_row + column * 4..s_row + column * 4 + 4];
-            if source_pixel[3] == 0 {
-                continue;
+        for column_start in (0..width).step_by(COLUMN_CHUNK) {
+            if column_start != 0 && render_cancelled() {
+                return false;
             }
-            if source_pixel[3] == 255 {
-                let d_off = d_row + column * 4;
-                dst[d_off..d_off + 4].copy_from_slice(source_pixel);
-                continue;
+            let column_end = (column_start + COLUMN_CHUNK).min(width);
+            for column in column_start..column_end {
+                let source_pixel = &src[s_row + column * 4..s_row + column * 4 + 4];
+                if source_pixel[3] == 0 {
+                    continue;
+                }
+                if source_pixel[3] == 255 {
+                    let d_off = d_row + column * 4;
+                    dst[d_off..d_off + 4].copy_from_slice(source_pixel);
+                    continue;
+                }
+                let s_r = source_pixel[0] as f32 * FACTOR;
+                let s_g = source_pixel[1] as f32 * FACTOR;
+                let s_b = source_pixel[2] as f32 * FACTOR;
+                let s_a = source_pixel[3] as f32 * FACTOR;
+                let dest = &mut dst[d_row + column * 4..d_row + column * 4 + 4];
+                let inv = 1.0 - s_a;
+                let d_r = dest[0] as f32 * FACTOR;
+                let d_g = dest[1] as f32 * FACTOR;
+                let d_b = dest[2] as f32 * FACTOR;
+                let d_a = dest[3] as f32 * FACTOR;
+                dest[0] = round_u8(d_r * inv + s_r);
+                dest[1] = round_u8(d_g * inv + s_g);
+                dest[2] = round_u8(d_b * inv + s_b);
+                dest[3] = round_u8(d_a * inv + s_a);
             }
-            let s_r = source_pixel[0] as f32 * FACTOR;
-            let s_g = source_pixel[1] as f32 * FACTOR;
-            let s_b = source_pixel[2] as f32 * FACTOR;
-            let s_a = source_pixel[3] as f32 * FACTOR;
-            let dest = &mut dst[d_row + column * 4..d_row + column * 4 + 4];
-            let inv = 1.0 - s_a;
-            let d_r = dest[0] as f32 * FACTOR;
-            let d_g = dest[1] as f32 * FACTOR;
-            let d_b = dest[2] as f32 * FACTOR;
-            let d_a = dest[3] as f32 * FACTOR;
-            dest[0] = round_u8(d_r * inv + s_r);
-            dest[1] = round_u8(d_g * inv + s_g);
-            dest[2] = round_u8(d_b * inv + s_b);
-            dest[3] = round_u8(d_a * inv + s_a);
         }
     }
+    true
 }
 
 pub(crate) fn draw_op(
+    canvas: &mut tiny_skia::PixmapMut<'_>,
+    op: &DrawOp,
+    transform: Transform,
+    viewport: &Viewport,
+    mask: Option<&Mask>,
+    clip: Option<DeviceClip>,
+    root: bool,
+) -> Result<(), RenderError> {
+    draw_op_inner(canvas, op, transform, viewport, mask, clip, root)?;
+    if render_cancelled() {
+        return Err(RenderError::cancelled());
+    }
+    Ok(())
+}
+
+fn draw_op_inner(
     canvas: &mut tiny_skia::PixmapMut<'_>,
     op: &DrawOp,
     transform: Transform,
@@ -1425,6 +1515,9 @@ pub(crate) fn draw_op(
                             let mut data = vec![0u8; w as usize * h as usize * 4];
                             let fill_alpha = (fill[3].clamp(0.0, 1.0) * 255.0).round() as u16;
                             for row in 0..h as usize {
+                                if row & 15 == 0 && render_cancelled() {
+                                    return Err(RenderError::cancelled());
+                                }
                                 let row_base = row * bitmap.pitch as usize;
                                 // Columns left of `start_col` are clipped; the
                                 // compositor only walks the visible span.
@@ -1642,26 +1735,51 @@ pub(crate) fn draw_op(
             // and MuPDF.  Emulating the hint darkened every CMYK image that
             // had content beneath it, and cost the 125944523 cover band
             // 0.0013 MAE against pdfium.
-            if let Some(base) = decode_image_cached(image, *ink, *intent, Bpc::from(*bpc)) {
-                let tinted = tint.as_ref().map(|tint| {
-                    let mut pixmap = (*base).clone();
-                    let red = (tint[0].clamp(0.0, 1.0) * 255.0).round() as u8;
-                    let green = (tint[1].clamp(0.0, 1.0) * 255.0).round() as u8;
-                    let blue = (tint[2].clamp(0.0, 1.0) * 255.0).round() as u8;
-                    let tint_alpha = tint[3].clamp(0.0, 1.0);
-                    for pixel in pixmap.data_mut().as_chunks_mut::<4>().0 {
-                        // The pixmap is premultiplied, so the tint scales by
-                        // the pixel's coverage; writing the straight colour
-                        // makes partial coverage add instead of blend.
-                        let alpha = (f32::from(pixel[3]) * tint_alpha).round() as u8;
-                        let scale = u32::from(alpha);
-                        pixel[0] = ((u32::from(red) * scale + 127) / 255) as u8;
-                        pixel[1] = ((u32::from(green) * scale + 127) / 255) as u8;
-                        pixel[2] = ((u32::from(blue) * scale + 127) / 255) as u8;
-                        pixel[3] = alpha;
+            let Some(base) = decode_image_cached(image, *ink, *intent, Bpc::from(*bpc)) else {
+                if render_cancelled() {
+                    return Err(RenderError::cancelled());
+                }
+                return Ok(());
+            };
+            {
+                let tinted = match tint.as_ref() {
+                    Some(tint) => {
+                        let mut pixmap = (*base).clone();
+                        let red = (tint[0].clamp(0.0, 1.0) * 255.0).round() as u8;
+                        let green = (tint[1].clamp(0.0, 1.0) * 255.0).round() as u8;
+                        let blue = (tint[2].clamp(0.0, 1.0) * 255.0).round() as u8;
+                        let tint_alpha = tint[3].clamp(0.0, 1.0);
+                        let mut cancelled = false;
+                        for (chunk_index, chunk) in pixmap
+                            .data_mut()
+                            .as_chunks_mut::<4>()
+                            .0
+                            .chunks_mut(4096)
+                            .enumerate()
+                        {
+                            if chunk_index != 0 && render_cancelled() {
+                                cancelled = true;
+                                break;
+                            }
+                            for pixel in chunk {
+                                // The pixmap is premultiplied, so the tint scales by
+                                // the pixel's coverage; writing the straight colour
+                                // makes partial coverage add instead of blend.
+                                let alpha = (f32::from(pixel[3]) * tint_alpha).round() as u8;
+                                let scale = u32::from(alpha);
+                                pixel[0] = ((u32::from(red) * scale + 127) / 255) as u8;
+                                pixel[1] = ((u32::from(green) * scale + 127) / 255) as u8;
+                                pixel[2] = ((u32::from(blue) * scale + 127) / 255) as u8;
+                                pixel[3] = alpha;
+                            }
+                        }
+                        if cancelled {
+                            return Err(RenderError::cancelled());
+                        }
+                        Some(pixmap)
                     }
-                    pixmap
-                });
+                    None => None,
+                };
                 let pixmap: &Pixmap = tinted.as_ref().unwrap_or_else(|| base.as_ref());
                 let opacity = if tint.is_some() {
                     1.0
@@ -1851,6 +1969,9 @@ pub(crate) fn draw_op(
                     ) {
                         return Ok(());
                     }
+                    if render_cancelled() {
+                        return Err(RenderError::cancelled());
+                    }
                 }
                 let flip_x = a < 0.0;
                 let flip_y = d < 0.0;
@@ -1872,6 +1993,9 @@ pub(crate) fn draw_op(
                     }
                     None => pixmap.as_ref(),
                 };
+                if render_cancelled() {
+                    return Err(RenderError::cancelled());
+                }
                 let stretched;
                 let (pixmap, image_transform) =
                     match pdfium_stretch(pixmap, dest_w, dest_h, interpolate) {
@@ -1894,6 +2018,9 @@ pub(crate) fn draw_op(
                             ),
                         ),
                     };
+                if render_cancelled() {
+                    return Err(RenderError::cancelled());
+                }
                 let integer_origin = (image_transform.sx == 1.0
                     && image_transform.sy == 1.0
                     && image_transform.kx == 0.0
@@ -2052,13 +2179,24 @@ pub(crate) fn draw_op(
                 let green = (tint[1].clamp(0.0, 1.0) * 255.0).round() as u32;
                 let blue = (tint[2].clamp(0.0, 1.0) * 255.0).round() as u32;
                 let tint_alpha = (tint[3].clamp(0.0, 1.0) * 255.0).round() as u32;
-                for pixel in cell.data_mut().as_chunks_mut::<4>().0 {
-                    let coverage = u32::from(pixel[3]);
-                    let out_alpha = coverage * tint_alpha / 255;
-                    pixel[0] = (red * out_alpha / 255) as u8;
-                    pixel[1] = (green * out_alpha / 255) as u8;
-                    pixel[2] = (blue * out_alpha / 255) as u8;
-                    pixel[3] = out_alpha as u8;
+                for (chunk_index, chunk) in cell
+                    .data_mut()
+                    .as_chunks_mut::<4>()
+                    .0
+                    .chunks_mut(4096)
+                    .enumerate()
+                {
+                    if chunk_index != 0 && render_cancelled() {
+                        return Err(RenderError::cancelled());
+                    }
+                    for pixel in chunk {
+                        let coverage = u32::from(pixel[3]);
+                        let out_alpha = coverage * tint_alpha / 255;
+                        pixel[0] = (red * out_alpha / 255) as u8;
+                        pixel[1] = (green * out_alpha / 255) as u8;
+                        pixel[2] = (blue * out_alpha / 255) as u8;
+                        pixel[3] = out_alpha as u8;
+                    }
                 }
             }
             let Some(page_to_pattern) = pattern_to_page.invert() else {
@@ -2103,14 +2241,63 @@ pub(crate) fn draw_op(
             pattern_to_device.map_point(&mut origin);
             let left_offset = min_x - origin.x;
             let top_offset = min_y - origin.y;
-            let mut screen =
-                Pixmap::new(canvas.width(), canvas.height()).ok_or_else(|| RenderError {
-                    message: "cannot allocate a tiling pattern".to_string(),
-                })?;
+            let mut screen_min_x = f32::INFINITY;
+            let mut screen_min_y = f32::INFINITY;
+            let mut screen_max_x = f32::NEG_INFINITY;
+            let mut screen_max_y = f32::NEG_INFINITY;
+            for (x, y) in [
+                (bbox.left, bbox.bottom),
+                (bbox.left, bbox.top),
+                (bbox.right, bbox.bottom),
+                (bbox.right, bbox.top),
+            ] {
+                let mut point =
+                    tiny_skia::Point::from_xy(x as f32 / 1_000_000.0, y as f32 / 1_000_000.0);
+                transform.map_point(&mut point);
+                screen_min_x = screen_min_x.min(point.x);
+                screen_min_y = screen_min_y.min(point.y);
+                screen_max_x = screen_max_x.max(point.x);
+                screen_max_y = screen_max_y.max(point.y);
+            }
+            let canvas_w = canvas.width() as f32;
+            let canvas_h = canvas.height() as f32;
+            let (screen_left, screen_top, screen_w, screen_h) = if screen_min_x.is_finite()
+                && screen_min_y.is_finite()
+                && screen_max_x.is_finite()
+                && screen_max_y.is_finite()
+            {
+                let left = screen_min_x.floor().max(0.0).min(canvas_w);
+                let top = screen_min_y.floor().max(0.0).min(canvas_h);
+                let right = screen_max_x.ceil().max(0.0).min(canvas_w);
+                let bottom = screen_max_y.ceil().max(0.0).min(canvas_h);
+                let left = left as u32;
+                let top = top as u32;
+                let right = right as u32;
+                let bottom = bottom as u32;
+                (
+                    left,
+                    top,
+                    right.saturating_sub(left),
+                    bottom.saturating_sub(top),
+                )
+            } else {
+                (0, 0, canvas.width(), canvas.height())
+            };
+            if screen_w == 0 || screen_h == 0 {
+                return Ok(());
+            }
+            let mut screen = Pixmap::new(screen_w, screen_h).ok_or_else(|| RenderError {
+                message: "cannot allocate a tiling pattern".to_string(),
+            })?;
             {
                 let mut screen_canvas = screen.as_mut();
+                let mut tile_count = 0i64;
                 for tile_y in first_y..=last_y {
                     for tile_x in first_x..=last_x {
+                        if tile_count & 31 == 0 && render_cancelled() {
+                            return Err(RenderError::cancelled());
+                        }
+                        tile_count += 1;
                         let (start_x, start_y) = tile_origin(
                             pattern_to_device,
                             left_offset,
@@ -2121,8 +2308,8 @@ pub(crate) fn draw_op(
                             pattern.y_step,
                         );
                         screen_canvas.draw_pixmap(
-                            start_x,
-                            start_y,
+                            start_x - screen_left as i32,
+                            start_y - screen_top as i32,
                             cell.as_ref(),
                             &PixmapPaint {
                                 quality: tiny_skia::FilterQuality::Nearest,
@@ -2134,9 +2321,12 @@ pub(crate) fn draw_op(
                     }
                 }
             }
+            if render_cancelled() {
+                return Err(RenderError::cancelled());
+            }
             canvas.draw_pixmap(
-                0,
-                0,
+                screen_left as i32,
+                screen_top as i32,
                 screen.as_ref(),
                 &PixmapPaint {
                     opacity,
@@ -2373,99 +2563,108 @@ pub(crate) fn draw_op(
             let stride = width as usize;
             let decreasing = dr < 0.0 && dx.hypot(dy) < -dr;
             for row in 0..height {
+                if row & 15 == 0 && render_cancelled() {
+                    return Err(RenderError::cancelled());
+                }
                 let py = min_y + row as i32;
                 // pixels_mut() is the WHOLE pixmap slice; address the row.
                 let row_pixels =
                     &mut row_pixels[row as usize * stride..(row as usize + 1) * stride];
-                for col in 0..width {
-                    let px = min_x + col as i32;
-                    // Rasterisation samples the pixel centre; the shading
-                    // function is continuous, so the corner convention only
-                    // shifts the gradient by half a device pixel.
-                    let mut point = tiny_skia::Point::from_xy(px as f32 + 0.5, py as f32 + 0.5);
-                    inverse.map_point(&mut point);
-                    let ux = f64::from(point.x);
-                    let uy = f64::from(point.y);
-                    let fx = ux - axis_x0;
-                    let fy = uy - axis_y0;
-                    // s out of range without extend leaves the pixel
-                    // untouched (transparent over the prior content).
-                    let write = |row_pixels: &mut [PremultipliedColorU8], t: f64| {
-                        let Some((r, g, b, a)) = stop_at(t.clamp(0.0, 1.0)) else {
-                            return;
-                        };
-                        let a = a * alpha.clamp(0.0, 1.0);
-                        row_pixels[col as usize] = PremultipliedColorU8::from_rgba(
-                            ((r * a) * 255.0).round() as u8,
-                            ((g * a) * 255.0).round() as u8,
-                            ((b * a) * 255.0).round() as u8,
-                            (a * 255.0).round() as u8,
-                        )
-                        .unwrap_or(PremultipliedColorU8::TRANSPARENT);
-                    };
-                    if radial {
-                        let b = -2.0 * (fx * dx + fy * dy + radius0 * dr);
-                        let c = fx * fx + fy * fy - radius0 * radius0;
-                        let a = axis_len_sq - dr * dr;
-                        let s = if b.abs() < 1e-12 {
-                            if a.abs() < 1e-12 {
-                                continue;
-                            }
-                            (-c / a).sqrt()
-                        } else if a.abs() < 1e-12 {
-                            -c / b
-                        } else {
-                            let b2_4ac = b * b - 4.0 * a * c;
-                            if b2_4ac < 0.0 {
-                                continue;
-                            }
-                            let root = b2_4ac.sqrt();
-                            let s1 = (-b - root) / (2.0 * a);
-                            let s2 = (-b + root) / (2.0 * a);
-                            let (s1, s2) = if a <= 0.0 { (s2, s1) } else { (s1, s2) };
-                            if decreasing {
-                                if s1 >= 0.0 || shading.extend[0] {
-                                    s1
-                                } else {
-                                    s2
-                                }
-                            } else if s2 <= 1.0 || shading.extend[1] {
-                                s2
-                            } else {
-                                s1
-                            }
-                        };
-                        if radius0 + s * dr < 0.0 {
-                            continue;
-                        }
-                        if s < 0.0 && !shading.extend[0] {
-                            continue;
-                        }
-                        if s > 1.0 && !shading.extend[1] {
-                            continue;
-                        }
-                        write(row_pixels, s);
-                    } else {
-                        let scale = if axis_len_sq > 0.0 {
-                            (fx * dx + fy * dy) / axis_len_sq
-                        } else {
-                            0.0
-                        };
-                        if scale < 0.0 {
-                            if !shading.extend[0] {
-                                continue;
-                            }
-                            write(row_pixels, 0.0);
-                        } else if scale > 1.0 {
-                            if !shading.extend[1] {
-                                continue;
-                            }
-                            write(row_pixels, 1.0);
-                        } else {
-                            write(row_pixels, scale);
-                        }
+                for col_start in (0..width).step_by(4096) {
+                    if col_start != 0 && render_cancelled() {
+                        return Err(RenderError::cancelled());
                     }
-                    let _ = stride;
+                    let col_end = (col_start + 4096).min(width);
+                    for col in col_start..col_end {
+                        let px = min_x + col as i32;
+                        // Rasterisation samples the pixel centre; the shading
+                        // function is continuous, so the corner convention only
+                        // shifts the gradient by half a device pixel.
+                        let mut point = tiny_skia::Point::from_xy(px as f32 + 0.5, py as f32 + 0.5);
+                        inverse.map_point(&mut point);
+                        let ux = f64::from(point.x);
+                        let uy = f64::from(point.y);
+                        let fx = ux - axis_x0;
+                        let fy = uy - axis_y0;
+                        // s out of range without extend leaves the pixel
+                        // untouched (transparent over the prior content).
+                        let write = |row_pixels: &mut [PremultipliedColorU8], t: f64| {
+                            let Some((r, g, b, a)) = stop_at(t.clamp(0.0, 1.0)) else {
+                                return;
+                            };
+                            let a = a * alpha.clamp(0.0, 1.0);
+                            row_pixels[col as usize] = PremultipliedColorU8::from_rgba(
+                                ((r * a) * 255.0).round() as u8,
+                                ((g * a) * 255.0).round() as u8,
+                                ((b * a) * 255.0).round() as u8,
+                                (a * 255.0).round() as u8,
+                            )
+                            .unwrap_or(PremultipliedColorU8::TRANSPARENT);
+                        };
+                        if radial {
+                            let b = -2.0 * (fx * dx + fy * dy + radius0 * dr);
+                            let c = fx * fx + fy * fy - radius0 * radius0;
+                            let a = axis_len_sq - dr * dr;
+                            let s = if b.abs() < 1e-12 {
+                                if a.abs() < 1e-12 {
+                                    continue;
+                                }
+                                (-c / a).sqrt()
+                            } else if a.abs() < 1e-12 {
+                                -c / b
+                            } else {
+                                let b2_4ac = b * b - 4.0 * a * c;
+                                if b2_4ac < 0.0 {
+                                    continue;
+                                }
+                                let root = b2_4ac.sqrt();
+                                let s1 = (-b - root) / (2.0 * a);
+                                let s2 = (-b + root) / (2.0 * a);
+                                let (s1, s2) = if a <= 0.0 { (s2, s1) } else { (s1, s2) };
+                                if decreasing {
+                                    if s1 >= 0.0 || shading.extend[0] {
+                                        s1
+                                    } else {
+                                        s2
+                                    }
+                                } else if s2 <= 1.0 || shading.extend[1] {
+                                    s2
+                                } else {
+                                    s1
+                                }
+                            };
+                            if radius0 + s * dr < 0.0 {
+                                continue;
+                            }
+                            if s < 0.0 && !shading.extend[0] {
+                                continue;
+                            }
+                            if s > 1.0 && !shading.extend[1] {
+                                continue;
+                            }
+                            write(row_pixels, s);
+                        } else {
+                            let scale = if axis_len_sq > 0.0 {
+                                (fx * dx + fy * dy) / axis_len_sq
+                            } else {
+                                0.0
+                            };
+                            if scale < 0.0 {
+                                if !shading.extend[0] {
+                                    continue;
+                                }
+                                write(row_pixels, 0.0);
+                            } else if scale > 1.0 {
+                                if !shading.extend[1] {
+                                    continue;
+                                }
+                                write(row_pixels, 1.0);
+                            } else {
+                                write(row_pixels, scale);
+                            }
+                        }
+                        let _ = stride;
+                    }
                 }
             }
 
@@ -2531,20 +2730,41 @@ pub(crate) fn draw_op(
             let mut local = if *luminance {
                 // Rec.601 luminance (pdfium FXRGB2GRAY, fx_dib.h:210), not
                 // the Rec.709 weights tiny-skia's luminance mask uses.
-                luminance_mask(mask_pixmap.as_ref()).ok_or_else(|| RenderError {
-                    message: "cannot build a soft mask".to_string(),
+                luminance_mask(mask_pixmap.as_ref()).ok_or_else(|| {
+                    if render_cancelled() {
+                        RenderError::cancelled()
+                    } else {
+                        RenderError {
+                            message: "cannot build a soft mask".to_string(),
+                        }
+                    }
                 })?
             } else {
                 Mask::from_pixmap(mask_pixmap.as_ref(), tiny_skia::MaskType::Alpha)
             };
             if let Some(transfer) = transfer {
-                for value in local.data_mut() {
-                    *value = transfer[*value as usize];
+                for (chunk_index, chunk) in local.data_mut().chunks_mut(65536).enumerate() {
+                    if chunk_index != 0 && render_cancelled() {
+                        return Err(RenderError::cancelled());
+                    }
+                    for value in chunk {
+                        *value = transfer[*value as usize];
+                    }
                 }
             }
             if let Some(parent) = mask {
-                for (dst, value) in local.data_mut().iter_mut().zip(parent.data()) {
-                    *dst = (*dst).min(*value);
+                for (chunk_index, (local_chunk, parent_chunk)) in local
+                    .data_mut()
+                    .chunks_mut(65536)
+                    .zip(parent.data().chunks(65536))
+                    .enumerate()
+                {
+                    if chunk_index != 0 && render_cancelled() {
+                        return Err(RenderError::cancelled());
+                    }
+                    for (dst, value) in local_chunk.iter_mut().zip(parent_chunk) {
+                        *dst = (*dst).min(*value);
+                    }
                 }
             }
             // An image carrying its own /SMask discards the ExtGState soft
@@ -2564,6 +2784,9 @@ pub(crate) fn draw_op(
             };
             if contains_exempt_image(ops) {
                 for piece in split_soft_masked_ops(ops) {
+                    if render_cancelled() {
+                        return Err(RenderError::cancelled());
+                    }
                     match piece {
                         SoftMaskPiece::Masked(run) => {
                             let mut temp = allocate_temp()?;
@@ -2656,8 +2879,14 @@ pub(crate) fn draw_op(
                 } else {
                     Some(
                         copy_canvas_region(canvas, offset_x, offset_y, group_width, group_height)
-                            .ok_or_else(|| RenderError {
-                            message: "cannot copy the group backdrop".to_string(),
+                            .ok_or_else(|| {
+                            if render_cancelled() {
+                                RenderError::cancelled()
+                            } else {
+                                RenderError {
+                                    message: "cannot copy the group backdrop".to_string(),
+                                }
+                            }
                         })?,
                     )
                 }
@@ -2672,6 +2901,9 @@ pub(crate) fn draw_op(
                 // 540-600; pdf.js #compositeKnockoutSurface).
                 let backdrop = backdrop.as_ref().expect("allocated for knockout");
                 for child in ops {
+                    if render_cancelled() {
+                        return Err(RenderError::cancelled());
+                    }
                     let mut marks = allocate("knockout element")?;
                     {
                         let mut marks_canvas = marks.as_mut();
@@ -2724,8 +2956,8 @@ pub(crate) fn draw_op(
                     None,
                 )?;
             }
-            if *gray {
-                gray_premultiplied(&mut content);
+            if *gray && !gray_premultiplied(&mut content) {
+                return Err(RenderError::cancelled());
             }
             canvas.draw_pixmap(
                 offset_x,
@@ -2783,14 +3015,16 @@ pub(crate) fn draw_op(
                 draw_ops_sub_canvas(&mut target, k, group_transform, viewport, None, None)?;
             }
             let mut content = allocate("CMYK group")?;
-            combine_cmyk(
+            if !combine_cmyk(
                 &cmy_pixmap,
                 &k_pixmap,
                 icc.as_deref(),
                 *intent,
                 Bpc::from(*bpc),
                 &mut content,
-            );
+            ) {
+                return Err(RenderError::cancelled());
+            }
             canvas.draw_pixmap(
                 offset_x,
                 offset_y,
@@ -2927,6 +3161,9 @@ pub(crate) fn draw_op(
                         let Some((mut cropped, mut cropped_mask)) =
                             take_clip_buffers(rect_w, rect_h)
                         else {
+                            if render_cancelled() {
+                                return Err(RenderError::cancelled());
+                            }
                             return Err(RenderError {
                                 message: "cannot allocate a cropped clip".to_string(),
                             });
@@ -2957,12 +3194,18 @@ pub(crate) fn draw_op(
                             ),
                             None => {
                                 let area = u64::from(rect_w) * u64::from(rect_h);
-                                let mask_key =
-                                    (area <= CLIP_MASK_CACHE_MAX_MASK as u64).then(|| {
-                                        clip_mask_key(
+                                let mask_key = if area <= CLIP_MASK_CACHE_MAX_MASK as u64 {
+                                    Some(
+                                        match clip_mask_key(
                                             segments, *bbox, *even_odd, offset, rect_w, rect_h,
-                                        )
-                                    });
+                                        ) {
+                                            Some(key) => key,
+                                            None => return Err(RenderError::cancelled()),
+                                        },
+                                    )
+                                } else {
+                                    None
+                                };
                                 let shared = mask_key.and_then(|key| {
                                     clip_mask_cache_get(&key).map(|mask| (key, mask))
                                 });
@@ -2998,7 +3241,11 @@ pub(crate) fn draw_op(
                             if rect_clip.is_some() && pixmap_is_opaque(cropped.as_ref()) {
                                 blit_opaque_pixmap(canvas, cropped.as_ref(), left, top);
                             } else if u64::from(rect_w) * u64::from(rect_h) <= 256 {
-                                blit_pixmap_source_over(canvas, cropped.as_ref(), left, top);
+                                if !blit_pixmap_source_over(canvas, cropped.as_ref(), left, top)
+                                    && render_cancelled()
+                                {
+                                    return Err(RenderError::cancelled());
+                                }
                             } else {
                                 canvas.draw_pixmap(
                                     left,
@@ -3040,14 +3287,19 @@ pub(crate) fn draw_op(
                 && u64::from(canvas.width()) * u64::from(canvas.height())
                     <= CLIP_MASK_CACHE_MAX_MASK as u64
             {
-                Some(clip_mask_key(
-                    segments,
-                    *bbox,
-                    *even_odd,
-                    transform,
-                    canvas.width(),
-                    canvas.height(),
-                ))
+                Some(
+                    match clip_mask_key(
+                        segments,
+                        *bbox,
+                        *even_odd,
+                        transform,
+                        canvas.width(),
+                        canvas.height(),
+                    ) {
+                        Some(key) => key,
+                        None => return Err(RenderError::cancelled()),
+                    },
+                )
             } else {
                 None
             };
@@ -3055,8 +3307,12 @@ pub(crate) fn draw_op(
             let mut local = if cached.is_none() {
                 Some(
                     take_mask_scratch(canvas.width(), canvas.height()).ok_or_else(|| {
-                        RenderError {
-                            message: "cannot allocate a clip mask".to_string(),
+                        if render_cancelled() {
+                            RenderError::cancelled()
+                        } else {
+                            RenderError {
+                                message: "cannot allocate a clip mask".to_string(),
+                            }
                         }
                     })?,
                 )
@@ -3108,32 +3364,53 @@ pub(crate) fn draw_op(
                 }
             }
             if let (Some(parent), Some(local)) = (mask, local.as_mut()) {
-                for (dst, source) in local.data_mut().iter_mut().zip(parent.data()) {
-                    *dst = (*dst).min(*source);
+                for (chunk_index, (local_chunk, parent_chunk)) in local
+                    .data_mut()
+                    .chunks_mut(65536)
+                    .zip(parent.data().chunks(65536))
+                    .enumerate()
+                {
+                    if chunk_index != 0 && render_cancelled() {
+                        return Err(RenderError::cancelled());
+                    }
+                    for (dst, source) in local_chunk.iter_mut().zip(parent_chunk) {
+                        *dst = (*dst).min(*source);
+                    }
                 }
             }
-            let mut combined =
-                if mask.is_some() && local.is_none() {
-                    let parent = mask.expect("checked");
-                    let source = cached
-                        .as_deref()
-                        .expect("clip mask is either cached or allocated");
-                    let mut combined = take_mask_scratch(canvas.width(), canvas.height())
-                        .ok_or_else(|| RenderError {
-                            message: "cannot allocate a clip mask".to_string(),
-                        })?;
-                    for ((dst, a), b) in combined
-                        .data_mut()
-                        .iter_mut()
-                        .zip(parent.data())
-                        .zip(source.data())
-                    {
+            let mut combined = if mask.is_some() && local.is_none() {
+                let parent = mask.expect("checked");
+                let source = cached
+                    .as_deref()
+                    .expect("clip mask is either cached or allocated");
+                let mut combined =
+                    take_mask_scratch(canvas.width(), canvas.height()).ok_or_else(|| {
+                        if render_cancelled() {
+                            RenderError::cancelled()
+                        } else {
+                            RenderError {
+                                message: "cannot allocate a clip mask".to_string(),
+                            }
+                        }
+                    })?;
+                for (chunk_index, ((dst_chunk, a_chunk), b_chunk)) in combined
+                    .data_mut()
+                    .chunks_mut(65536)
+                    .zip(parent.data().chunks(65536))
+                    .zip(source.data().chunks(65536))
+                    .enumerate()
+                {
+                    if chunk_index != 0 && render_cancelled() {
+                        return Err(RenderError::cancelled());
+                    }
+                    for ((dst, a), b) in dst_chunk.iter_mut().zip(a_chunk).zip(b_chunk) {
                         *dst = (*a).min(*b);
                     }
-                    Some(combined)
-                } else {
-                    None
-                };
+                }
+                Some(combined)
+            } else {
+                None
+            };
             let mask_for_draw: &Mask = if let Some(local) = local.as_ref() {
                 local
             } else if let Some(combined) = combined.as_ref() {

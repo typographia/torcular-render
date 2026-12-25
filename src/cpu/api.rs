@@ -84,6 +84,9 @@ thread_local! {
     /// through every recursive `draw_ops` entry point (transparency
     /// groups, soft masks, patterns) without changing their signatures.
     static ACTIVE_CANCEL: RefCell<Option<CancelHandle>> = const { RefCell::new(None) };
+    /// Sibling cancellation installed on `render_parallel` workers so one
+    /// cancelled or failed band stops the others promptly.
+    static EXTRA_CANCEL: RefCell<Option<CancelHandle>> = const { RefCell::new(None) };
     /// Wall-clock deadline for the active render.  Unlike the flag this
     /// works on a single thread: a browser worker can bound a pathological
     /// page without any cross-thread signalling.
@@ -112,8 +115,32 @@ pub fn with_cancel_handle<T>(handle: CancelHandle, f: impl FnOnce() -> T) -> T {
     })
 }
 
+pub(crate) fn with_extra_cancel_handle<T>(handle: CancelHandle, f: impl FnOnce() -> T) -> T {
+    EXTRA_CANCEL.with(|slot| {
+        let previous = slot.borrow_mut().replace(handle);
+        let result = f();
+        *slot.borrow_mut() = previous;
+        result
+    })
+}
+
+pub(crate) fn current_cancel_handle() -> Option<CancelHandle> {
+    ACTIVE_CANCEL.with(|slot| slot.borrow().clone())
+}
+
+pub(crate) fn current_render_deadline() -> Option<web_time::Instant> {
+    RENDER_DEADLINE.with(Cell::get)
+}
+
 pub(crate) fn render_cancelled() -> bool {
     if ACTIVE_CANCEL.with(|slot| {
+        slot.borrow()
+            .as_ref()
+            .is_some_and(CancelHandle::is_cancelled)
+    }) {
+        return true;
+    }
+    if EXTRA_CANCEL.with(|slot| {
         slot.borrow()
             .as_ref()
             .is_some_and(CancelHandle::is_cancelled)
@@ -126,6 +153,9 @@ pub(crate) fn render_cancelled() -> bool {
 }
 
 pub fn render(list: &DisplayList, viewport: &Viewport) -> Result<Pixmap, RenderError> {
+    if render_cancelled() {
+        return Err(RenderError::cancelled());
+    }
     let width = viewport.pixel_width();
     let height = viewport.pixel_height();
     let mut pixmap = Pixmap::new(width, height).ok_or_else(|| RenderError {
@@ -342,30 +372,44 @@ pub(crate) fn device_extents(bbox: Rect, transform: Transform) -> Option<(f32, f
 /// the page's real backdrop, so this is a plain source-over of the whole
 /// page: the paper is only materialised at the end.
 pub(crate) fn flatten_over_white(mut pixmap: Pixmap) -> Result<Pixmap, RenderError> {
+    if render_cancelled() {
+        return Err(RenderError::cancelled());
+    }
     // Equivalent to drawing the premultiplied pixmap over an opaque white
     // bitmap with SourceOver, matching tiny-skia's high-precision stages
     // (`load_8888` normalization, `mad(dst, 1 - src_a, src)`, round ties-even)
     // but in place and without a second full-page allocation or pattern
     // pipeline pass.
     const FACTOR: f32 = 1.0 / 255.0;
+    const PIXELS_PER_CHECK: usize = 4096;
     let white = 255.0f32 * FACTOR;
     let round_u8 = |value: f32| -> u8 { (value.max(0.0).min(1.0) * 255.0).round_ties_even() as u8 };
     let data = pixmap.data_mut();
-    for pixel in data.as_chunks_mut::<4>().0 {
-        let source_alpha = pixel[3];
-        if source_alpha == 255 {
-            continue;
+    for (chunk_index, chunk) in data
+        .as_chunks_mut::<4>()
+        .0
+        .chunks_mut(PIXELS_PER_CHECK)
+        .enumerate()
+    {
+        if chunk_index != 0 && render_cancelled() {
+            return Err(RenderError::cancelled());
         }
-        let sa = f32::from(source_alpha) * FACTOR;
-        let white_term = white * (1.0 - sa);
-        let out_r = white_term + f32::from(pixel[0]) * FACTOR;
-        let out_g = white_term + f32::from(pixel[1]) * FACTOR;
-        let out_b = white_term + f32::from(pixel[2]) * FACTOR;
-        let out_a = white_term + sa;
-        pixel[0] = round_u8(out_r);
-        pixel[1] = round_u8(out_g);
-        pixel[2] = round_u8(out_b);
-        pixel[3] = round_u8(out_a);
+        for pixel in chunk {
+            let source_alpha = pixel[3];
+            if source_alpha == 255 {
+                continue;
+            }
+            let sa = f32::from(source_alpha) * FACTOR;
+            let white_term = white * (1.0 - sa);
+            let out_r = white_term + f32::from(pixel[0]) * FACTOR;
+            let out_g = white_term + f32::from(pixel[1]) * FACTOR;
+            let out_b = white_term + f32::from(pixel[2]) * FACTOR;
+            let out_a = white_term + sa;
+            pixel[0] = round_u8(out_r);
+            pixel[1] = round_u8(out_g);
+            pixel[2] = round_u8(out_b);
+            pixel[3] = round_u8(out_a);
+        }
     }
     Ok(pixmap)
 }
@@ -390,6 +434,9 @@ pub fn render_tile(
     width: u32,
     height: u32,
 ) -> Result<Pixmap, RenderError> {
+    if render_cancelled() {
+        return Err(RenderError::cancelled());
+    }
     // One pixel of bleed on each side keeps analytic antialiasing identical
     // to the full-page render: a path that is clipped exactly at the tile
     // boundary can otherwise shift edge coverage by a few steps.
@@ -436,6 +483,9 @@ pub fn render_tile(
     let src_stride = padded_width as usize * 4;
     let mut rgba = padded.take();
     for row in 0..rows {
+        if row & 15 == 0 && render_cancelled() {
+            return Err(RenderError::cancelled());
+        }
         let src = (row + BLEED as usize) * src_stride + BLEED as usize * 4;
         rgba.copy_within(src..src + dst_stride, row * dst_stride);
     }
@@ -475,6 +525,9 @@ pub(crate) fn render_band_into(
     if width == 0 || rows == 0 || y >= output.height() {
         return Ok(());
     }
+    if render_cancelled() {
+        return Err(RenderError::cancelled());
+    }
     scratch.fill(Color::TRANSPARENT);
     let transform = skia_transform(viewport.transform());
     let clip = DeviceClip {
@@ -495,6 +548,9 @@ pub(crate) fn render_band_into(
     let row_bytes = width as usize * 4;
     let rows = rows.min(output.height() - y);
     for row in 0..rows as usize {
+        if row & 31 == 0 && render_cancelled() {
+            return Err(RenderError::cancelled());
+        }
         let offset = (y as usize + row) * row_bytes;
         output.data_mut()[offset..offset + row_bytes]
             .copy_from_slice(&scratch.data()[offset..offset + row_bytes]);
@@ -575,15 +631,19 @@ impl BandSchedule {
 /// Rasterises one page in horizontal bands on native threads.  Each band is
 /// produced by render_tile, so the display list and per-op work are unchanged;
 /// only scheduling is parallel.  threads is clamped to the page height and to
-/// one, which keeps the serial renderer as the fallback.  The render deadline
-/// and cancel handle are thread-local and therefore do not cross these
-/// workers; callers that need deadline cancellation must use serial render.
+/// one, which keeps the serial renderer as the fallback.  The active render
+/// deadline and cancel handle are propagated to every worker, and one worker
+/// failing or observing cancellation stops the others through a shared band
+/// handle.
 #[cfg(not(target_arch = "wasm32"))]
 pub fn render_parallel(
     list: &DisplayList,
     viewport: &Viewport,
     threads: usize,
 ) -> Result<Pixmap, RenderError> {
+    if render_cancelled() {
+        return Err(RenderError::cancelled());
+    }
     let width = viewport.pixel_width();
     let height = viewport.pixel_height();
     let threads = threads.max(1).min(height.max(1) as usize);
@@ -597,34 +657,83 @@ pub fn render_parallel(
     // Image caches are thread-local; split the budget so N bands cannot
     // multiply the configured image memory by N.
     let image_budget = image_cache_budget().max(1) / threads;
+    let parent_cancel = current_cancel_handle();
+    let parent_deadline = current_render_deadline();
+    let band_cancel = CancelHandle::new();
     std::thread::scope(|scope| {
         let mut handles = Vec::new();
         for index in 0..schedule.count() {
             let Some((y, rows)) = schedule.band(index) else {
                 break;
             };
+            let parent = parent_cancel.clone();
+            let deadline = parent_deadline;
+            let worker_cancel = band_cancel.clone();
+            let signal = band_cancel.clone();
             handles.push((
                 y,
                 scope.spawn(move || {
-                    set_image_cache_budget(image_budget);
-                    render_tile(list, viewport, 0, y, width, rows)
+                    let result = with_render_deadline(deadline, || {
+                        with_extra_cancel_handle(worker_cancel, || {
+                            set_image_cache_budget(image_budget);
+                            match parent {
+                                Some(handle) => with_cancel_handle(handle, || {
+                                    render_tile(list, viewport, 0, y, width, rows)
+                                }),
+                                None => render_tile(list, viewport, 0, y, width, rows),
+                            }
+                        })
+                    });
+                    if result.is_err() {
+                        signal.cancel();
+                    }
+                    result
                 }),
             ));
         }
+        let mut failure: Option<RenderError> = None;
         for (y, handle) in handles {
-            let tile = handle.join().map_err(|_| RenderError {
-                message: "parallel render worker panicked".to_string(),
-            })??;
-            let row_bytes = width.max(1) as usize * 4;
-            let rows = tile.height().min(height - y) as usize;
-            for row in 0..rows {
-                let src = row * row_bytes;
-                let dst = (y as usize + row) * row_bytes;
-                output.data_mut()[dst..dst + row_bytes]
-                    .copy_from_slice(&tile.data()[src..src + row_bytes]);
+            match handle.join() {
+                Ok(Ok(tile)) => {
+                    if failure.is_some() {
+                        continue;
+                    }
+                    let row_bytes = width.max(1) as usize * 4;
+                    let rows = tile.height().min(height - y) as usize;
+                    for row in 0..rows {
+                        if row & 63 == 0 && render_cancelled() {
+                            band_cancel.cancel();
+                            if failure.is_none() {
+                                failure = Some(RenderError::cancelled());
+                            }
+                            break;
+                        }
+                        let src = row * row_bytes;
+                        let dst = (y as usize + row) * row_bytes;
+                        output.data_mut()[dst..dst + row_bytes]
+                            .copy_from_slice(&tile.data()[src..src + row_bytes]);
+                    }
+                }
+                Ok(Err(error)) => {
+                    band_cancel.cancel();
+                    if failure.is_none() {
+                        failure = Some(error);
+                    }
+                }
+                Err(_) => {
+                    band_cancel.cancel();
+                    if failure.is_none() {
+                        failure = Some(RenderError {
+                            message: "parallel render worker panicked".to_string(),
+                        });
+                    }
+                }
             }
         }
-        Ok::<(), RenderError>(())
+        match failure {
+            Some(error) => Err(error),
+            None => Ok(()),
+        }
     })?;
     Ok(output)
 }

@@ -980,7 +980,7 @@ fn cancellation_interrupts_a_large_raw_image_decode() {
         icc: None,
         interpolate: false,
     };
-    let deadline = std::time::Instant::now() + std::time::Duration::from_millis(1);
+    let deadline = web_time::Instant::now() + std::time::Duration::from_millis(1);
     let decoded = with_render_deadline(Some(deadline), || decode_image(&image, 0, Bpc::Off));
     assert!(decoded.is_none(), "decode should stop at the deadline");
 }
@@ -1028,6 +1028,426 @@ fn cancel_aborts_render_and_leaves_normal_path_intact() {
     let handle = CancelHandle::new();
     handle.cancel();
     let aborted = with_cancel_handle(handle, || render(&list, &viewport));
+    assert!(matches!(aborted, Err(err) if err.is_cancelled()));
+}
+
+#[test]
+fn cancellation_interrupts_a_single_large_image_draw() {
+    let (width, height) = (2048u32, 1536u32);
+    let image = ImageData {
+        lab: false,
+        width,
+        height,
+        bits_per_component: 8,
+        color_space: ImageColorSpace::Gray,
+        filter: ImageFilter::Raw,
+        data: Arc::new(vec![128u8; width as usize * height as usize]),
+        palette: None,
+        cmyk_palette: None,
+        cmyk_palette_icc: None,
+        palette_icc: None,
+        palette_src: None,
+        mask_ranges: None,
+        decode: None,
+        image_mask: false,
+        smask: None,
+        mask_image: None,
+        matte: None,
+        icc: None,
+        interpolate: false,
+    };
+    let list = DisplayList {
+        ops: vec![DrawOp::Image {
+            bbox: Rect::new(0, 0, 2048_000_000, 1536_000_000),
+            image: Arc::new(image),
+            matrix: [2048.0, 0.0, 0.0, 1536.0, 0.0, 0.0],
+            tint: None,
+            ink: None,
+            intent: 0,
+            bpc: None,
+            alpha: 1.0,
+            blend: crate::BlendMode::Normal,
+        }],
+    };
+    let viewport = Viewport {
+        x: 0.0,
+        y: 0.0,
+        width: 2048.0,
+        height: 1536.0,
+        scale: 1.0,
+        rotate: 0,
+    };
+    clear_image_cache();
+    let full_start = web_time::Instant::now();
+    let full = with_image_cache_disabled(|| render(&list, &viewport)).expect("full render");
+    let full_duration = full_start.elapsed();
+    assert_eq!((full.width(), full.height()), (width, height));
+    let centre = ((height as usize / 2) * width as usize + width as usize / 2) * 4;
+    assert_eq!(full.data()[centre], 128);
+
+    clear_image_cache();
+    let deadline = web_time::Instant::now() + std::time::Duration::from_millis(1);
+    let started = web_time::Instant::now();
+    let aborted = with_render_deadline(Some(deadline), || render(&list, &viewport));
+    let cancelled_duration = started.elapsed();
+    assert!(
+        aborted
+            .as_ref()
+            .err()
+            .is_some_and(crate::RenderError::is_cancelled),
+        "a cancelled image draw must report cancellation"
+    );
+    assert_eq!(
+        image_cache_bytes(),
+        0,
+        "cancelled decode must not cache pixels"
+    );
+    assert!(
+        cancelled_duration * 3 < full_duration * 2,
+        "cancelled draw took {cancelled_duration:?}, full render {full_duration:?}"
+    );
+
+    clear_image_cache();
+    let small = ImageData {
+        lab: false,
+        width: 1,
+        height: 1,
+        bits_per_component: 8,
+        color_space: ImageColorSpace::Gray,
+        filter: ImageFilter::Raw,
+        data: Arc::new(vec![96]),
+        palette: None,
+        cmyk_palette: None,
+        cmyk_palette_icc: None,
+        palette_icc: None,
+        palette_src: None,
+        mask_ranges: None,
+        decode: None,
+        image_mask: false,
+        smask: None,
+        mask_image: None,
+        matte: None,
+        icc: None,
+        interpolate: false,
+    };
+    let normal = DisplayList {
+        ops: vec![DrawOp::Image {
+            bbox: Rect::new(0, 0, 100_000_000, 100_000_000),
+            image: Arc::new(small),
+            matrix: [100.0, 0.0, 0.0, 100.0, 0.0, 0.0],
+            tint: None,
+            ink: None,
+            intent: 0,
+            bpc: None,
+            alpha: 1.0,
+            blend: crate::BlendMode::Normal,
+        }],
+    };
+    let viewport = Viewport {
+        x: 0.0,
+        y: 0.0,
+        width: 100.0,
+        height: 100.0,
+        scale: 1.0,
+        rotate: 0,
+    };
+    let recovered = render(&normal, &viewport).expect("normal render after cancellation");
+    let offset = (50 * recovered.width() as usize + 50) * 4;
+    assert_eq!(&recovered.data()[offset..offset + 4], &[96, 96, 96, 255]);
+}
+
+#[test]
+fn cancellation_interrupts_a_large_shading_draw() {
+    let list = DisplayList {
+        ops: vec![DrawOp::Shading {
+            bbox: Rect::new(0, 0, 1000_000_000, 1000_000_000),
+            shading: Arc::new(crate::ShadingData {
+                matrix: [1.0, 0.0, 0.0, 1.0, 0.0, 0.0],
+                kind: crate::ShadingKind::Axial {
+                    start: [0.0, 500_000_000.0],
+                    end: [1000_000_000.0, 500_000_000.0],
+                },
+                stops: vec![(0.0, [1.0, 0.0, 0.0, 1.0]), (1.0, [0.0, 0.0, 1.0, 1.0])],
+                extend: [true, true],
+                background: None,
+                bbox: None,
+                cmyk_stops: None,
+                cmyk_background: None,
+                cmyk_pixels: None,
+                source: None,
+                icc: None,
+            }),
+            flip_y: false,
+            alpha: 1.0,
+            blend: crate::BlendMode::Normal,
+        }],
+    };
+    let viewport = Viewport {
+        x: 0.0,
+        y: 0.0,
+        width: 1000.0,
+        height: 1000.0,
+        scale: 1.0,
+        rotate: 0,
+    };
+    let full_start = web_time::Instant::now();
+    let full = render(&list, &viewport).expect("full shading render");
+    let full_duration = full_start.elapsed();
+    assert_eq!((full.width(), full.height()), (1000, 1000));
+
+    let deadline = web_time::Instant::now() + std::time::Duration::from_millis(1);
+    let started = web_time::Instant::now();
+    let aborted = with_render_deadline(Some(deadline), || render(&list, &viewport));
+    let cancelled_duration = started.elapsed();
+    assert!(
+        aborted
+            .as_ref()
+            .err()
+            .is_some_and(crate::RenderError::is_cancelled),
+        "a cancelled shading draw must report cancellation"
+    );
+    assert!(
+        cancelled_duration * 3 < full_duration * 2,
+        "cancelled shading took {cancelled_duration:?}, full render {full_duration:?}"
+    );
+}
+
+#[test]
+fn cancellation_interrupts_a_dense_tiling_pattern() {
+    let cell = DisplayList {
+        ops: vec![DrawOp::Path {
+            segments: vec![
+                PathSegment::MoveTo(Point::new(0, 0)),
+                PathSegment::LineTo(Point::new(4_000_000, 0)),
+                PathSegment::LineTo(Point::new(4_000_000, 4_000_000)),
+                PathSegment::LineTo(Point::new(0, 4_000_000)),
+                PathSegment::Close,
+            ],
+            bbox: Rect::new(0, 0, 4_000_000, 4_000_000),
+            fill: Some([1.0, 0.0, 0.0, 1.0]),
+            stroke: None,
+            width: 1.0,
+            stroke_style: None,
+            even_odd: false,
+            glyph: None,
+            rect_aa: false,
+            blend: crate::BlendMode::Normal,
+        }],
+    };
+    let pattern = crate::TilingPatternData {
+        cell: Arc::new(cell),
+        matrix: [1.0, 0.0, 0.0, 1.0, 0.0, 0.0],
+        bbox: [0.0, 0.0, 4.0, 4.0],
+        x_step: 4.0,
+        y_step: 4.0,
+        colored: true,
+    };
+    let list = DisplayList {
+        ops: vec![DrawOp::TilingPattern {
+            bbox: Rect::new(0, 0, 360_000_000, 360_000_000),
+            pattern: Arc::new(pattern),
+            tint: None,
+            alpha: 1.0,
+            blend: crate::BlendMode::Normal,
+        }],
+    };
+    let viewport = Viewport {
+        x: 0.0,
+        y: 0.0,
+        width: 360.0,
+        height: 360.0,
+        scale: 1.0,
+        rotate: 0,
+    };
+    let full_start = web_time::Instant::now();
+    let full = render(&list, &viewport).expect("full tiling render");
+    let full_duration = full_start.elapsed();
+    let offset = (2 * full.width() as usize + 2) * 4;
+    assert_eq!(&full.data()[offset..offset + 4], &[255, 0, 0, 255]);
+
+    let deadline = web_time::Instant::now() + std::time::Duration::from_millis(1);
+    let started = web_time::Instant::now();
+    let aborted = with_render_deadline(Some(deadline), || render(&list, &viewport));
+    let cancelled_duration = started.elapsed();
+    assert!(
+        aborted
+            .as_ref()
+            .err()
+            .is_some_and(crate::RenderError::is_cancelled),
+        "a cancelled tiling draw must report cancellation"
+    );
+    assert!(
+        cancelled_duration * 3 < full_duration * 2,
+        "cancelled tiling took {cancelled_duration:?}, full render {full_duration:?}"
+    );
+}
+
+#[test]
+fn a_clipped_tiling_pattern_keeps_its_placement_and_mask() {
+    let pattern = crate::TilingPatternData {
+        cell: Arc::new(tiling_cell_list([1.0, 0.0, 0.0, 1.0])),
+        matrix: [1.0, 0.0, 0.0, 1.0, 0.0, 0.0],
+        bbox: [0.0, 0.0, 10.0, 10.0],
+        x_step: 10.0,
+        y_step: 10.0,
+        colored: true,
+    };
+    let clipped = DrawOp::Clip {
+        bbox: Rect::new(10_000_000, 20_000_000, 60_000_000, 80_000_000),
+        segments: Vec::new().into(),
+        even_odd: false,
+        stroke: None,
+        ops: vec![
+            DrawOp::TilingPattern {
+                bbox: Rect::new(10_000_000, 20_000_000, 60_000_000, 80_000_000),
+                pattern: Arc::new(pattern.clone()),
+                tint: None,
+                alpha: 1.0,
+                blend: crate::BlendMode::Normal,
+            },
+            DrawOp::TilingPattern {
+                bbox: Rect::new(10_000_000, 20_000_000, 60_000_000, 80_000_000),
+                pattern: Arc::new(pattern),
+                tint: None,
+                alpha: 1.0,
+                blend: crate::BlendMode::Normal,
+            },
+        ],
+    };
+    let list = DisplayList { ops: vec![clipped] };
+    let viewport = Viewport {
+        x: 0.0,
+        y: 0.0,
+        width: 100.0,
+        height: 100.0,
+        scale: 1.0,
+        rotate: 0,
+    };
+    let pixmap = render(&list, &viewport).expect("clipped tiling render");
+    let pixel = |x: usize, y: usize| {
+        let offset = (y * pixmap.width() as usize + x) * 4;
+        pixmap.data()[offset..offset + 4].to_vec()
+    };
+    // Page (12, 25) maps to device (12, 75): inside the clip and the
+    // red left half of the tile.  The transparent right half and the
+    // area outside the clip stay white paper.
+    assert_eq!(pixel(12, 75), vec![255, 0, 0, 255]);
+    assert_eq!(pixel(17, 75), vec![255, 255, 255, 255]);
+    assert_eq!(pixel(5, 75), vec![255, 255, 255, 255]);
+}
+#[test]
+fn cancellation_interrupts_a_huge_path_build() {
+    let mut segments = Vec::with_capacity(600_000);
+    for index in 0..600_000i64 {
+        segments.push(PathSegment::MoveTo(Point::new(
+            (index % 100) * 1_000_000,
+            (index % 97) * 1_000_000,
+        )));
+    }
+    let list = DisplayList {
+        ops: vec![DrawOp::Path {
+            segments,
+            bbox: Rect::new(0, 0, 100_000_000, 100_000_000),
+            fill: Some([1.0, 0.0, 0.0, 1.0]),
+            stroke: None,
+            width: 1.0,
+            stroke_style: None,
+            even_odd: false,
+            glyph: None,
+            rect_aa: false,
+            blend: crate::BlendMode::Normal,
+        }],
+    };
+    let viewport = Viewport {
+        x: 0.0,
+        y: 0.0,
+        width: 100.0,
+        height: 100.0,
+        scale: 1.0,
+        rotate: 0,
+    };
+    let full_start = web_time::Instant::now();
+    render(&list, &viewport).expect("full path render");
+    let full_duration = full_start.elapsed();
+
+    let deadline = web_time::Instant::now() + std::time::Duration::from_millis(1);
+    let started = web_time::Instant::now();
+    let aborted = with_render_deadline(Some(deadline), || render(&list, &viewport));
+    let cancelled_duration = started.elapsed();
+    assert!(
+        aborted
+            .as_ref()
+            .err()
+            .is_some_and(crate::RenderError::is_cancelled),
+        "a cancelled path build must report cancellation"
+    );
+    assert!(
+        cancelled_duration * 3 < full_duration * 2,
+        "cancelled path took {cancelled_duration:?}, full render {full_duration:?}"
+    );
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn parallel_render_propagates_cancel_and_deadline() {
+    use crate::{render_parallel, with_cancel_handle, CancelHandle};
+    let list = DisplayList {
+        ops: vec![page_rect([0.2, 0.4, 0.6, 1.0], crate::BlendMode::Normal)],
+    };
+    let viewport = Viewport {
+        x: 0.0,
+        y: 0.0,
+        width: 200.0,
+        height: 200.0,
+        scale: 1.0,
+        rotate: 0,
+    };
+    let ok = render_parallel(&list, &viewport, 4).expect("parallel render");
+    assert_eq!((ok.width(), ok.height()), (200, 200));
+
+    let handle = CancelHandle::new();
+    handle.cancel();
+    let aborted = with_cancel_handle(handle, || render_parallel(&list, &viewport, 4));
+    assert!(matches!(aborted, Err(err) if err.is_cancelled()));
+
+    let deadline = web_time::Instant::now() - std::time::Duration::from_millis(1);
+    let aborted = with_render_deadline(Some(deadline), || render_parallel(&list, &viewport, 4));
+    assert!(matches!(aborted, Err(err) if err.is_cancelled()));
+
+    let large = DisplayList {
+        ops: vec![DrawOp::Shading {
+            bbox: Rect::new(0, 0, 1600_000_000, 1600_000_000),
+            shading: Arc::new(crate::ShadingData {
+                matrix: [1.0, 0.0, 0.0, 1.0, 0.0, 0.0],
+                kind: crate::ShadingKind::Axial {
+                    start: [0.0, 800_000_000.0],
+                    end: [1600_000_000.0, 800_000_000.0],
+                },
+                stops: vec![(0.0, [1.0, 0.0, 0.0, 1.0]), (1.0, [0.0, 0.0, 1.0, 1.0])],
+                extend: [true, true],
+                background: None,
+                bbox: None,
+                cmyk_stops: None,
+                cmyk_background: None,
+                cmyk_pixels: None,
+                source: None,
+                icc: None,
+            }),
+            flip_y: false,
+            alpha: 1.0,
+            blend: crate::BlendMode::Normal,
+        }],
+    };
+    let viewport = Viewport {
+        x: 0.0,
+        y: 0.0,
+        width: 1600.0,
+        height: 1600.0,
+        scale: 1.0,
+        rotate: 0,
+    };
+    let deadline = web_time::Instant::now() + std::time::Duration::from_millis(1);
+    let aborted = with_render_deadline(Some(deadline), || render_parallel(&large, &viewport, 4));
     assert!(matches!(aborted, Err(err) if err.is_cancelled()));
 }
 #[test]

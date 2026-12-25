@@ -84,6 +84,28 @@ pub(crate) fn pdfium_forces_bilinear(dest_w: u32, dest_h: u32, src_w: u32, src_h
 /// One 16.16 fixed-point source weight: `(source index, weight)`.
 pub(crate) type StretchWeight = (usize, u32);
 
+const CANCEL_PIXELS_PER_CHECK: usize = 4096;
+
+/// Visits RGBA pixels in chunks, checking cancellation between chunks.  Tiny
+/// buffers make one iteration and skip the check entirely; the caller's
+/// outer loop already checked before entering the decoder.
+fn each_rgba_cancellable(rgba: &mut [u8], mut visit: impl FnMut(&mut [u8; 4])) -> bool {
+    for (chunk_index, chunk) in rgba
+        .as_chunks_mut::<4>()
+        .0
+        .chunks_mut(CANCEL_PIXELS_PER_CHECK)
+        .enumerate()
+    {
+        if chunk_index != 0 && render_cancelled() {
+            return false;
+        }
+        for pixel in chunk {
+            visit(pixel);
+        }
+    }
+    true
+}
+
 /// pdfium's `CStretchEngine::WeightTable` weights for one axis: an
 /// area-average (box) filter over the destination pixel's source footprint
 /// when minifying, nearest sampling at the destination pixel centre when
@@ -104,6 +126,9 @@ pub(crate) fn stretch_weights_with(
     let scale = src_len as f64 / dest_len as f64;
     let mut table = Vec::with_capacity(dest_len);
     for dp in 0..dest_len {
+        if dp & 1023 == 0 && render_cancelled() {
+            return table;
+        }
         if scale < 1.0 {
             let pos = dp as f64 * scale + scale / 2.0;
             if interpolate {
@@ -179,17 +204,24 @@ struct StretchTable {
     indices: Vec<u32>,
 }
 
-fn stretch_weights_cached(dest_len: usize, src_len: usize, interpolate: bool) -> Arc<StretchTable> {
+fn stretch_weights_cached(
+    dest_len: usize,
+    src_len: usize,
+    interpolate: bool,
+) -> Option<Arc<StretchTable>> {
     let key = (dest_len, src_len, interpolate);
     STRETCH_WEIGHTS.with(|cache| {
         let mut cache = cache.borrow_mut();
         if let Some(weights) = cache.get(&key) {
-            return Arc::clone(weights);
+            return Some(Arc::clone(weights));
         }
         if cache.len() >= STRETCH_WEIGHT_CACHE {
             cache.clear();
         }
         let taps = stretch_weights_with(dest_len, src_len, interpolate);
+        if render_cancelled() {
+            return None;
+        }
         let nearest = taps
             .iter()
             .all(|weights| weights.len() == 1 && weights[0].1 == 1 << 16);
@@ -204,7 +236,7 @@ fn stretch_weights_cached(dest_len: usize, src_len: usize, interpolate: bool) ->
             indices,
         });
         cache.insert(key, Arc::clone(&weights));
-        weights
+        Some(weights)
     })
 }
 
@@ -247,10 +279,13 @@ pub(crate) fn pdfium_stretch(
     if u64::from(dest_w) * u64::from(dest_h) > PDFIUM_STRETCH_MAX_PIXELS {
         return None;
     }
+    if render_cancelled() {
+        return None;
+    }
     let src = pixmap.data();
     let src_stride = pixmap.width() as usize * 4;
-    let weights_y = stretch_weights_cached(dest_h as usize, src_h, interpolate);
-    let weights_x = stretch_weights_cached(dest_w as usize, src_w, interpolate);
+    let weights_y = stretch_weights_cached(dest_h as usize, src_h, interpolate)?;
+    let weights_x = stretch_weights_cached(dest_w as usize, src_w, interpolate)?;
     // Nearest-neighbour magnification has one exact tap per axis; copy the
     // source pixels directly instead of running two weighted passes.
     if weights_y.nearest && weights_x.nearest {
@@ -259,12 +294,22 @@ pub(crate) fn pdfium_stretch(
         let out_stride = dest_w as usize * 4;
         let x_indices = &weights_x.indices;
         for (dy, &sy) in weights_y.indices.iter().enumerate() {
+            if dy & 15 == 0 && render_cancelled() {
+                return None;
+            }
             let source_row = sy as usize * src_stride;
             let out_row = dy * out_stride;
             let out_row = &mut out_data[out_row..out_row + out_stride];
-            for (dst, &sx) in out_row.chunks_exact_mut(4).zip(x_indices.iter()) {
-                let source = source_row + sx as usize * 4;
-                dst.copy_from_slice(&src[source..source + 4]);
+            for (block_index, block) in x_indices.chunks(CANCEL_PIXELS_PER_CHECK).enumerate() {
+                if block_index != 0 && render_cancelled() {
+                    return None;
+                }
+                let dst_start = block_index * CANCEL_PIXELS_PER_CHECK * 4;
+                let out_block = &mut out_row[dst_start..dst_start + block.len() * 4];
+                for (dst, &sx) in out_block.chunks_exact_mut(4).zip(block.iter()) {
+                    let source = source_row + sx as usize * 4;
+                    dst.copy_from_slice(&src[source..source + 4]);
+                }
             }
         }
         return Some(out);
@@ -273,38 +318,81 @@ pub(crate) fn pdfium_stretch(
     // area-average filters are 1-4 taps; keeping them in registers avoids a
     // read/write of the u32 accumulator row for every destination row and
     // lets the simple tap loops vectorise.
-    let mut intermediate = take_stretch_scratch(dest_h as usize * src_w * 4);
+    const CHUNK_BYTES: usize = CANCEL_PIXELS_PER_CHECK * 4;
+    let row_bytes = src_w * 4;
+    let mut intermediate = take_stretch_scratch(dest_h as usize * row_bytes);
     let mut acc: Vec<u32> = Vec::new();
-    for (dy, weights) in weights_y.taps.iter().enumerate() {
-        let out = &mut intermediate[dy * src_w * 4..(dy + 1) * src_w * 4];
+    let mut cancelled = false;
+    'vertical: for (dy, weights) in weights_y.taps.iter().enumerate() {
+        if dy & 15 == 0 && render_cancelled() {
+            cancelled = true;
+            break;
+        }
+        let out = &mut intermediate[dy * row_bytes..(dy + 1) * row_bytes];
         let row = |sy: usize| &src[sy * src_stride..(sy + 1) * src_stride];
         match weights.as_slice() {
             [(sy0, w0)] => {
                 let row0 = row(*sy0);
-                for (dst, &byte) in out.iter_mut().zip(row0.iter()) {
-                    *dst = ((*w0 * u32::from(byte)) >> 16) as u8;
+                let mut offset = 0usize;
+                while offset < row_bytes {
+                    if offset != 0 && render_cancelled() {
+                        cancelled = true;
+                        break 'vertical;
+                    }
+                    let end = (offset + CHUNK_BYTES).min(row_bytes);
+                    let out_chunk = &mut out[offset..end];
+                    let r0 = &row0[offset..end];
+                    for (dst, &byte) in out_chunk.iter_mut().zip(r0.iter()) {
+                        *dst = ((*w0 * u32::from(byte)) >> 16) as u8;
+                    }
+                    offset = end;
                 }
             }
             [(sy0, w0), (sy1, w1)] => {
                 let row0 = row(*sy0);
                 let row1 = row(*sy1);
-                for ((dst, &b0), &b1) in out.iter_mut().zip(row0.iter()).zip(row1.iter()) {
-                    let cell = *w0 * u32::from(b0) + *w1 * u32::from(b1);
-                    *dst = (cell >> 16) as u8;
+                let mut offset = 0usize;
+                while offset < row_bytes {
+                    if offset != 0 && render_cancelled() {
+                        cancelled = true;
+                        break 'vertical;
+                    }
+                    let end = (offset + CHUNK_BYTES).min(row_bytes);
+                    let out_chunk = &mut out[offset..end];
+                    let r0 = &row0[offset..end];
+                    let r1 = &row1[offset..end];
+                    for ((dst, &b0), &b1) in out_chunk.iter_mut().zip(r0.iter()).zip(r1.iter()) {
+                        let cell = *w0 * u32::from(b0) + *w1 * u32::from(b1);
+                        *dst = (cell >> 16) as u8;
+                    }
+                    offset = end;
                 }
             }
             [(sy0, w0), (sy1, w1), (sy2, w2)] => {
                 let row0 = row(*sy0);
                 let row1 = row(*sy1);
                 let row2 = row(*sy2);
-                for (((dst, &b0), &b1), &b2) in out
-                    .iter_mut()
-                    .zip(row0.iter())
-                    .zip(row1.iter())
-                    .zip(row2.iter())
-                {
-                    let cell = *w0 * u32::from(b0) + *w1 * u32::from(b1) + *w2 * u32::from(b2);
-                    *dst = (cell >> 16) as u8;
+                let mut offset = 0usize;
+                while offset < row_bytes {
+                    if offset != 0 && render_cancelled() {
+                        cancelled = true;
+                        break 'vertical;
+                    }
+                    let end = (offset + CHUNK_BYTES).min(row_bytes);
+                    let out_chunk = &mut out[offset..end];
+                    let r0 = &row0[offset..end];
+                    let r1 = &row1[offset..end];
+                    let r2 = &row2[offset..end];
+                    for (((dst, &b0), &b1), &b2) in out_chunk
+                        .iter_mut()
+                        .zip(r0.iter())
+                        .zip(r1.iter())
+                        .zip(r2.iter())
+                    {
+                        let cell = *w0 * u32::from(b0) + *w1 * u32::from(b1) + *w2 * u32::from(b2);
+                        *dst = (cell >> 16) as u8;
+                    }
+                    offset = end;
                 }
             }
             [(sy0, w0), (sy1, w1), (sy2, w2), (sy3, w3)] => {
@@ -312,27 +400,44 @@ pub(crate) fn pdfium_stretch(
                 let row1 = row(*sy1);
                 let row2 = row(*sy2);
                 let row3 = row(*sy3);
-                for ((((dst, &b0), &b1), &b2), &b3) in out
-                    .iter_mut()
-                    .zip(row0.iter())
-                    .zip(row1.iter())
-                    .zip(row2.iter())
-                    .zip(row3.iter())
-                {
-                    let cell = *w0 * u32::from(b0)
-                        + *w1 * u32::from(b1)
-                        + *w2 * u32::from(b2)
-                        + *w3 * u32::from(b3);
-                    *dst = (cell >> 16) as u8;
+                let mut offset = 0usize;
+                while offset < row_bytes {
+                    if offset != 0 && render_cancelled() {
+                        cancelled = true;
+                        break 'vertical;
+                    }
+                    let end = (offset + CHUNK_BYTES).min(row_bytes);
+                    let out_chunk = &mut out[offset..end];
+                    let r0 = &row0[offset..end];
+                    let r1 = &row1[offset..end];
+                    let r2 = &row2[offset..end];
+                    let r3 = &row3[offset..end];
+                    for ((((dst, &b0), &b1), &b2), &b3) in out_chunk
+                        .iter_mut()
+                        .zip(r0.iter())
+                        .zip(r1.iter())
+                        .zip(r2.iter())
+                        .zip(r3.iter())
+                    {
+                        let cell = *w0 * u32::from(b0)
+                            + *w1 * u32::from(b1)
+                            + *w2 * u32::from(b2)
+                            + *w3 * u32::from(b3);
+                        *dst = (cell >> 16) as u8;
+                    }
+                    offset = end;
                 }
             }
             _ => {
-                let stride4 = src_w * 4;
-                if acc.len() != stride4 {
-                    acc.resize(stride4, 0);
+                if acc.len() != row_bytes {
+                    acc.resize(row_bytes, 0);
                 }
                 acc.fill(0);
                 for &(sy, weight) in weights {
+                    if render_cancelled() {
+                        cancelled = true;
+                        break 'vertical;
+                    }
                     let row = row(sy);
                     for (cell, &byte) in acc.iter_mut().zip(row.iter()) {
                         *cell += weight * u32::from(byte);
@@ -344,6 +449,10 @@ pub(crate) fn pdfium_stretch(
             }
         }
     }
+    if cancelled {
+        release_stretch_scratch(intermediate);
+        return None;
+    }
     // Horizontal pass into the destination pixmap.
     let mut out = match Pixmap::new(dest_w, dest_h) {
         Some(out) => out,
@@ -354,53 +463,70 @@ pub(crate) fn pdfium_stretch(
     };
     let out_data = out.data_mut();
     let out_stride = dest_w as usize * 4;
-    for dy in 0..dest_h as usize {
-        let row = &intermediate[dy * src_w * 4..(dy + 1) * src_w * 4];
+    'horizontal: for dy in 0..dest_h as usize {
+        if dy & 15 == 0 && render_cancelled() {
+            cancelled = true;
+            break;
+        }
+        let row = &intermediate[dy * row_bytes..(dy + 1) * row_bytes];
         let out_row = &mut out_data[dy * out_stride..(dy + 1) * out_stride];
-        for (dx, weights) in weights_x.taps.iter().enumerate() {
-            let dst = &mut out_row[dx * 4..dx * 4 + 4];
-            match weights.as_slice() {
-                [(sx0, w0)] => {
-                    let source = &row[sx0 * 4..sx0 * 4 + 4];
-                    for c in 0..4 {
-                        dst[c] = ((*w0 * u32::from(source[c])) >> 16) as u8;
-                    }
-                }
-                [(sx0, w0), (sx1, w1)] => {
-                    let source0 = &row[sx0 * 4..sx0 * 4 + 4];
-                    let source1 = &row[sx1 * 4..sx1 * 4 + 4];
-                    for c in 0..4 {
-                        let cell = *w0 * u32::from(source0[c]) + *w1 * u32::from(source1[c]);
-                        dst[c] = (cell >> 16) as u8;
-                    }
-                }
-                [(sx0, w0), (sx1, w1), (sx2, w2)] => {
-                    let source0 = &row[sx0 * 4..sx0 * 4 + 4];
-                    let source1 = &row[sx1 * 4..sx1 * 4 + 4];
-                    let source2 = &row[sx2 * 4..sx2 * 4 + 4];
-                    for c in 0..4 {
-                        let cell = *w0 * u32::from(source0[c])
-                            + *w1 * u32::from(source1[c])
-                            + *w2 * u32::from(source2[c]);
-                        dst[c] = (cell >> 16) as u8;
-                    }
-                }
-                _ => {
-                    let mut acc = [0u32; 4];
-                    for &(sx, weight) in weights {
-                        let source = &row[sx * 4..sx * 4 + 4];
-                        for (c, cell) in acc.iter_mut().enumerate() {
-                            *cell += weight * u32::from(source[c]);
+        for (block_index, weights_block) in
+            weights_x.taps.chunks(CANCEL_PIXELS_PER_CHECK).enumerate()
+        {
+            if block_index != 0 && render_cancelled() {
+                cancelled = true;
+                break 'horizontal;
+            }
+            let dx_base = block_index * CANCEL_PIXELS_PER_CHECK;
+            for (offset, weights) in weights_block.iter().enumerate() {
+                let dx = dx_base + offset;
+                let dst = &mut out_row[dx * 4..dx * 4 + 4];
+                match weights.as_slice() {
+                    [(sx0, w0)] => {
+                        let source = &row[sx0 * 4..sx0 * 4 + 4];
+                        for c in 0..4 {
+                            dst[c] = ((*w0 * u32::from(source[c])) >> 16) as u8;
                         }
                     }
-                    for (c, cell) in acc.iter().enumerate() {
-                        dst[c] = (cell >> 16) as u8;
+                    [(sx0, w0), (sx1, w1)] => {
+                        let source0 = &row[sx0 * 4..sx0 * 4 + 4];
+                        let source1 = &row[sx1 * 4..sx1 * 4 + 4];
+                        for c in 0..4 {
+                            let cell = *w0 * u32::from(source0[c]) + *w1 * u32::from(source1[c]);
+                            dst[c] = (cell >> 16) as u8;
+                        }
+                    }
+                    [(sx0, w0), (sx1, w1), (sx2, w2)] => {
+                        let source0 = &row[sx0 * 4..sx0 * 4 + 4];
+                        let source1 = &row[sx1 * 4..sx1 * 4 + 4];
+                        let source2 = &row[sx2 * 4..sx2 * 4 + 4];
+                        for c in 0..4 {
+                            let cell = *w0 * u32::from(source0[c])
+                                + *w1 * u32::from(source1[c])
+                                + *w2 * u32::from(source2[c]);
+                            dst[c] = (cell >> 16) as u8;
+                        }
+                    }
+                    _ => {
+                        let mut acc = [0u32; 4];
+                        for &(sx, weight) in weights {
+                            let source = &row[sx * 4..sx * 4 + 4];
+                            for (c, cell) in acc.iter_mut().enumerate() {
+                                *cell += weight * u32::from(source[c]);
+                            }
+                        }
+                        for (c, cell) in acc.iter().enumerate() {
+                            dst[c] = (cell >> 16) as u8;
+                        }
                     }
                 }
             }
         }
     }
     release_stretch_scratch(intermediate);
+    if cancelled {
+        return None;
+    }
     Some(out)
 }
 
@@ -412,10 +538,20 @@ pub(crate) fn pdfium_stretch(
 pub(crate) fn luminance_mask(pixmap: PixmapRef) -> Option<Mask> {
     let mut mask = Mask::new(pixmap.width(), pixmap.height())?;
     let (pixels, _) = pixmap.data().as_chunks::<4>();
-    for (value, pixel) in mask.data_mut().iter_mut().zip(pixels) {
-        let weighted =
-            30 * u32::from(pixel[0]) + 59 * u32::from(pixel[1]) + 11 * u32::from(pixel[2]);
-        *value = (weighted / 100) as u8;
+    for (chunk_index, (values, pixel_chunk)) in mask
+        .data_mut()
+        .chunks_mut(CANCEL_PIXELS_PER_CHECK)
+        .zip(pixels.chunks(CANCEL_PIXELS_PER_CHECK))
+        .enumerate()
+    {
+        if chunk_index != 0 && render_cancelled() {
+            return None;
+        }
+        for (value, pixel) in values.iter_mut().zip(pixel_chunk) {
+            let weighted =
+                30 * u32::from(pixel[0]) + 59 * u32::from(pixel[1]) + 11 * u32::from(pixel[2]);
+            *value = (weighted / 100) as u8;
+        }
     }
     Some(mask)
 }
@@ -567,6 +703,9 @@ pub(crate) fn image_decode_cap() -> Option<u32> {
 /// the aspect ratio.  The data is premultiplied, so averaging the channels
 /// linearly is the correct blend.
 pub(crate) fn downsample_pixmap(pixmap: &Pixmap, cap: u32) -> Option<Pixmap> {
+    if render_cancelled() {
+        return None;
+    }
     let (width, height) = (pixmap.width(), pixmap.height());
     let scale = width.max(height) as f64 / f64::from(cap);
     let target_w = ((f64::from(width) / scale).round() as u32).clamp(1, width);
@@ -574,28 +713,46 @@ pub(crate) fn downsample_pixmap(pixmap: &Pixmap, cap: u32) -> Option<Pixmap> {
     let source = pixmap.data();
     let source_w = width as usize;
     let mut out = Vec::with_capacity(target_w as usize * target_h as usize * 4);
+    const TX_CHUNK: usize = 256;
     for ty in 0..target_h as usize {
+        if ty & 15 == 0 && render_cancelled() {
+            return None;
+        }
         let y0 = ty as u64 * height as u64 / target_h as u64;
         let y1 = ((ty as u64 + 1) * height as u64 / target_h as u64).max(y0 + 1);
-        for tx in 0..target_w as usize {
-            let x0 = tx as u64 * width as u64 / target_w as u64;
-            let x1 = ((tx as u64 + 1) * width as u64 / target_w as u64).max(x0 + 1);
-            let mut sums = [0u64; 4];
-            for y in y0..y1 {
-                let row = y as usize * source_w * 4;
-                for x in x0..x1 {
-                    let base = row + x as usize * 4;
-                    sums[0] += u64::from(source[base]);
-                    sums[1] += u64::from(source[base + 1]);
-                    sums[2] += u64::from(source[base + 2]);
-                    sums[3] += u64::from(source[base + 3]);
-                }
+        let tall = y1 - y0 > 64;
+        for tx_start in (0..target_w as usize).step_by(TX_CHUNK) {
+            if tx_start != 0 && render_cancelled() {
+                return None;
             }
-            let count = ((y1 - y0) * (x1 - x0)) as u64;
-            out.push((sums[0] / count) as u8);
-            out.push((sums[1] / count) as u8);
-            out.push((sums[2] / count) as u8);
-            out.push((sums[3] / count) as u8);
+            let tx_end = (tx_start + TX_CHUNK).min(target_w as usize);
+            for tx in tx_start..tx_end {
+                let x0 = tx as u64 * width as u64 / target_w as u64;
+                let x1 = ((tx as u64 + 1) * width as u64 / target_w as u64).max(x0 + 1);
+                let wide = x1 - x0 > 64;
+                let mut sums = [0u64; 4];
+                for y in y0..y1 {
+                    if tall && (y - y0) & 31 == 0 && render_cancelled() {
+                        return None;
+                    }
+                    let row = y as usize * source_w * 4;
+                    for x in x0..x1 {
+                        if wide && (x - x0) & 4095 == 0 && render_cancelled() {
+                            return None;
+                        }
+                        let base = row + x as usize * 4;
+                        sums[0] += u64::from(source[base]);
+                        sums[1] += u64::from(source[base + 1]);
+                        sums[2] += u64::from(source[base + 2]);
+                        sums[3] += u64::from(source[base + 3]);
+                    }
+                }
+                let count = ((y1 - y0) * (x1 - x0)) as u64;
+                out.push((sums[0] / count) as u8);
+                out.push((sums[1] / count) as u8);
+                out.push((sums[2] / count) as u8);
+                out.push((sums[3] / count) as u8);
+            }
         }
     }
     Pixmap::from_vec(out, IntSize::from_wh(target_w, target_h)?)
@@ -851,6 +1008,9 @@ pub(crate) fn decode_image_cmyk_ink(
     intent: u8,
     bpc: Bpc,
 ) -> Option<Pixmap> {
+    if render_cancelled() {
+        return None;
+    }
     let matte = image.matte.as_deref().filter(|matte| matte.len() >= 4);
     let mask = if matte.is_some() {
         decode_image_mask_pixels(image)
@@ -870,25 +1030,38 @@ pub(crate) fn decode_image_cmyk_ink(
                 return None;
             }
             rgba.reserve(expected);
-            for (index, sample) in image.data[..expected].chunks_exact(4).enumerate() {
-                let mut components = [0.0f32; 4];
-                for (channel, value) in components.iter_mut().enumerate() {
-                    *value = decoded_fraction(image, channel, u32::from(sample[channel]), 255);
-                }
-                if let Some(matte) = matte {
-                    let alpha =
-                        mask_alpha(mask.as_ref(), index % width, index / width, width, height);
-                    components = unmatt(components, alpha, matte);
-                }
-                let Some(components) = ink_group_sample(image, components, dest, intent, bpc)
-                else {
+            for (chunk_index, chunk) in image.data[..expected]
+                .chunks(4 * CANCEL_PIXELS_PER_CHECK)
+                .enumerate()
+            {
+                if chunk_index != 0 && render_cancelled() {
                     return None;
-                };
-                push_ink_pixel(&mut rgba, pass, components);
+                }
+                let base = chunk_index * CANCEL_PIXELS_PER_CHECK;
+                for (offset, sample) in chunk.chunks_exact(4).enumerate() {
+                    let index = base + offset;
+                    let mut components = [0.0f32; 4];
+                    for (channel, value) in components.iter_mut().enumerate() {
+                        *value = decoded_fraction(image, channel, u32::from(sample[channel]), 255);
+                    }
+                    if let Some(matte) = matte {
+                        let alpha =
+                            mask_alpha(mask.as_ref(), index % width, index / width, width, height);
+                        components = unmatt(components, alpha, matte);
+                    }
+                    let Some(components) = ink_group_sample(image, components, dest, intent, bpc)
+                    else {
+                        return None;
+                    };
+                    push_ink_pixel(&mut rgba, pass, components);
+                }
             }
             (width, height)
         }
         ImageFilter::Dct => {
+            if render_cancelled() {
+                return None;
+            }
             let cap = image_decode_cap();
             let (pixels, width, height, format) =
                 decode_jpeg(image.data.as_slice(), cap, image.lab).or_else(|| {
@@ -897,6 +1070,9 @@ pub(crate) fn decode_image_cmyk_ink(
                     let patched = patch_jpeg_dimensions(image.data.as_slice(), width, height)?;
                     decode_jpeg(&patched, cap, image.lab)
                 })?;
+            if render_cancelled() {
+                return None;
+            }
             if format != jpeg_decoder::PixelFormat::CMYK32 {
                 return None;
             }
@@ -904,86 +1080,28 @@ pub(crate) fn decode_image_cmyk_ink(
             let width = width as usize;
             let height = height as usize;
             rgba.reserve(pixels.len());
-            for (index, pixel) in pixels.chunks_exact(4).enumerate() {
-                let raw = if adobe {
-                    [
-                        255 - pixel[0],
-                        255 - pixel[1],
-                        255 - pixel[2],
-                        255 - pixel[3],
-                    ]
-                } else {
-                    [pixel[0], pixel[1], pixel[2], pixel[3]]
-                };
-                let mut components = [
-                    f32::from(raw[0]) / 255.0,
-                    f32::from(raw[1]) / 255.0,
-                    f32::from(raw[2]) / 255.0,
-                    f32::from(raw[3]) / 255.0,
-                ];
-                if let Some(matte) = matte {
-                    let alpha =
-                        mask_alpha(mask.as_ref(), index % width, index / width, width, height);
-                    components = unmatt(components, alpha, matte);
-                }
-                let Some(components) = ink_group_sample(image, components, dest, intent, bpc)
-                else {
-                    return None;
-                };
-                push_ink_pixel(&mut rgba, pass, components);
-            }
-            (width, height)
-        }
-        ImageFilter::Jpx => {
-            let settings = hayro_jpeg2000::DecodeSettings::default();
-            let jpx = hayro_jpeg2000::Image::new(image.data.as_slice(), &settings).ok()?;
-            if jpx.has_alpha() || jpx.color_space().num_channels() != 4 {
-                return None;
-            }
-            let width = jpx.width() as usize;
-            let height = jpx.height() as usize;
-            let mut context = hayro_jpeg2000::DecoderContext::default();
-            let decoded = jpx.decode(&mut context).ok()?;
-            // A >8-bit codestream feeds the ink group as f32 fractions.  With
-            // no link the tints keep the codestream's precision all the way to
-            // the ink byte, instead of the extra bits an 8-bit view rounds off.
-            let wide = decoded.components().iter().any(|c| c.bit_depth() > 8);
-            if wide {
-                let samples = decoded.data_u16();
-                if width == 0 || height == 0 || samples.len() < width * height * 4 {
+            for (chunk_index, chunk) in pixels.chunks(4 * CANCEL_PIXELS_PER_CHECK).enumerate() {
+                if chunk_index != 0 && render_cancelled() {
                     return None;
                 }
-                for (index, pixel) in samples.chunks_exact(4).enumerate() {
-                    let mut components = [
-                        f32::from(pixel[0]) / 65535.0,
-                        f32::from(pixel[1]) / 65535.0,
-                        f32::from(pixel[2]) / 65535.0,
-                        f32::from(pixel[3]) / 65535.0,
-                    ];
-                    if let Some(matte) = matte {
-                        let alpha =
-                            mask_alpha(mask.as_ref(), index % width, index / width, width, height);
-                        components = unmatt(components, alpha, matte);
-                    }
-                    let Some(components) =
-                        ink_group_sample_f32(image, components, dest, intent, bpc)
-                    else {
-                        return None;
+                let base = chunk_index * CANCEL_PIXELS_PER_CHECK;
+                for (offset, pixel) in chunk.chunks_exact(4).enumerate() {
+                    let index = base + offset;
+                    let raw = if adobe {
+                        [
+                            255 - pixel[0],
+                            255 - pixel[1],
+                            255 - pixel[2],
+                            255 - pixel[3],
+                        ]
+                    } else {
+                        [pixel[0], pixel[1], pixel[2], pixel[3]]
                     };
-                    push_ink_pixel(&mut rgba, pass, components);
-                }
-                (width, height)
-            } else {
-                let samples = decoded.data_u8();
-                if width == 0 || height == 0 || samples.len() < width * height * 4 {
-                    return None;
-                }
-                for (index, pixel) in samples.chunks_exact(4).enumerate() {
                     let mut components = [
-                        f32::from(pixel[0]) / 255.0,
-                        f32::from(pixel[1]) / 255.0,
-                        f32::from(pixel[2]) / 255.0,
-                        f32::from(pixel[3]) / 255.0,
+                        f32::from(raw[0]) / 255.0,
+                        f32::from(raw[1]) / 255.0,
+                        f32::from(raw[2]) / 255.0,
+                        f32::from(raw[3]) / 255.0,
                     ];
                     if let Some(matte) = matte {
                         let alpha =
@@ -995,6 +1113,104 @@ pub(crate) fn decode_image_cmyk_ink(
                         return None;
                     };
                     push_ink_pixel(&mut rgba, pass, components);
+                }
+            }
+            (width, height)
+        }
+        ImageFilter::Jpx => {
+            if render_cancelled() {
+                return None;
+            }
+            let settings = hayro_jpeg2000::DecodeSettings::default();
+            let jpx = hayro_jpeg2000::Image::new(image.data.as_slice(), &settings).ok()?;
+            if jpx.has_alpha() || jpx.color_space().num_channels() != 4 {
+                return None;
+            }
+            let width = jpx.width() as usize;
+            let height = jpx.height() as usize;
+            let mut context = hayro_jpeg2000::DecoderContext::default();
+            let decoded = jpx.decode(&mut context).ok()?;
+            if render_cancelled() {
+                return None;
+            }
+            // A >8-bit codestream feeds the ink group as f32 fractions.  With
+            // no link the tints keep the codestream's precision all the way to
+            // the ink byte, instead of the extra bits an 8-bit view rounds off.
+            let wide = decoded.components().iter().any(|c| c.bit_depth() > 8);
+            if wide {
+                let samples = decoded.data_u16();
+                if width == 0 || height == 0 || samples.len() < width * height * 4 {
+                    return None;
+                }
+                for (chunk_index, chunk) in samples.chunks(4 * CANCEL_PIXELS_PER_CHECK).enumerate()
+                {
+                    if chunk_index != 0 && render_cancelled() {
+                        return None;
+                    }
+                    let base = chunk_index * CANCEL_PIXELS_PER_CHECK;
+                    for (offset, pixel) in chunk.chunks_exact(4).enumerate() {
+                        let index = base + offset;
+                        let mut components = [
+                            f32::from(pixel[0]) / 65535.0,
+                            f32::from(pixel[1]) / 65535.0,
+                            f32::from(pixel[2]) / 65535.0,
+                            f32::from(pixel[3]) / 65535.0,
+                        ];
+                        if let Some(matte) = matte {
+                            let alpha = mask_alpha(
+                                mask.as_ref(),
+                                index % width,
+                                index / width,
+                                width,
+                                height,
+                            );
+                            components = unmatt(components, alpha, matte);
+                        }
+                        let Some(components) =
+                            ink_group_sample_f32(image, components, dest, intent, bpc)
+                        else {
+                            return None;
+                        };
+                        push_ink_pixel(&mut rgba, pass, components);
+                    }
+                }
+                (width, height)
+            } else {
+                let samples = decoded.data_u8();
+                if width == 0 || height == 0 || samples.len() < width * height * 4 {
+                    return None;
+                }
+                for (chunk_index, chunk) in samples.chunks(4 * CANCEL_PIXELS_PER_CHECK).enumerate()
+                {
+                    if chunk_index != 0 && render_cancelled() {
+                        return None;
+                    }
+                    let base = chunk_index * CANCEL_PIXELS_PER_CHECK;
+                    for (offset, pixel) in chunk.chunks_exact(4).enumerate() {
+                        let index = base + offset;
+                        let mut components = [
+                            f32::from(pixel[0]) / 255.0,
+                            f32::from(pixel[1]) / 255.0,
+                            f32::from(pixel[2]) / 255.0,
+                            f32::from(pixel[3]) / 255.0,
+                        ];
+                        if let Some(matte) = matte {
+                            let alpha = mask_alpha(
+                                mask.as_ref(),
+                                index % width,
+                                index / width,
+                                width,
+                                height,
+                            );
+                            components = unmatt(components, alpha, matte);
+                        }
+                        let Some(components) =
+                            ink_group_sample(image, components, dest, intent, bpc)
+                        else {
+                            return None;
+                        };
+                        push_ink_pixel(&mut rgba, pass, components);
+                    }
                 }
                 (width, height)
             }
@@ -1031,21 +1247,32 @@ pub(crate) fn decode_indexed_cmyk_ink(
     if width == 0 || height == 0 || image.data.len() < expected {
         return None;
     }
+    if render_cancelled() {
+        return None;
+    }
     let mut rgba = Vec::with_capacity(expected * 4);
-    for sample in &image.data[..expected] {
-        let tint = *palette.get(usize::from(*sample))?;
-        let components = [
-            f32::from(tint[0]) / 255.0,
-            f32::from(tint[1]) / 255.0,
-            f32::from(tint[2]) / 255.0,
-            f32::from(tint[3]) / 255.0,
-        ];
-        // An Indexed image whose CMYK base is an /ICCBased profile lives in
-        // that profile's space; a group with a different profile links each
-        // palette tint through the PCS (ISO 32000-1 11.6.6).  A destination
-        // with no B2A table rejects the pass so the group falls back whole.
-        let components = ink_link_sample(palette_icc, components, dest, intent, bpc)?;
-        push_ink_pixel(&mut rgba, pass, components);
+    for (chunk_index, chunk) in image.data[..expected]
+        .chunks(CANCEL_PIXELS_PER_CHECK)
+        .enumerate()
+    {
+        if chunk_index != 0 && render_cancelled() {
+            return None;
+        }
+        for sample in chunk {
+            let tint = *palette.get(usize::from(*sample))?;
+            let components = [
+                f32::from(tint[0]) / 255.0,
+                f32::from(tint[1]) / 255.0,
+                f32::from(tint[2]) / 255.0,
+                f32::from(tint[3]) / 255.0,
+            ];
+            // An Indexed image whose CMYK base is an /ICCBased profile lives in
+            // that profile's space; a group with a different profile links each
+            // palette tint through the PCS (ISO 32000-1 11.6.6).  A destination
+            // with no B2A table rejects the pass so the group falls back whole.
+            let components = ink_link_sample(palette_icc, components, dest, intent, bpc)?;
+            push_ink_pixel(&mut rgba, pass, components);
+        }
     }
     let size = IntSize::from_wh(width as u32, height as u32)?;
     let pixmap = Pixmap::from_vec(rgba, size)?;
@@ -1243,6 +1470,9 @@ pub(crate) fn image_component_count(image: &ImageData) -> usize {
 /// DrawMaskedImage, cpdf_imagerenderer.cpp:379-427 renders the image and
 /// the mask as two separate stretch passes over the device rect).
 pub(crate) fn decode_image_base(image: &ImageData, intent: u8, bpc: Bpc) -> Option<Pixmap> {
+    if render_cancelled() {
+        return None;
+    }
     let bytes = u64::from(image.width) * u64::from(image.height) * 4;
     let pixels = u64::from(image.width) * u64::from(image.height);
     if image_decode_over_budget(bytes, pixels) {
@@ -1254,15 +1484,17 @@ pub(crate) fn decode_image_base(image: &ImageData, intent: u8, bpc: Bpc) -> Opti
     // when the colour decoder is known to produce alpha 255.
     let may_have_alpha =
         image.image_mask || image.mask_ranges.is_some() || matches!(image.filter, ImageFilter::Jpx);
-    if may_have_alpha {
-        for pixel in rgba.as_chunks_mut::<4>().0 {
+    if may_have_alpha
+        && !each_rgba_cancellable(&mut rgba, |pixel| {
             let alpha = pixel[3] as u16;
             if alpha != 255 {
                 for channel in &mut pixel[..3] {
                     *channel = (u16::from(*channel) * alpha / 255) as u8;
                 }
             }
-        }
+        })
+    {
+        return None;
     }
     let size = IntSize::from_wh(width, height)?;
     let pixmap = Pixmap::from_vec(rgba, size)?;
@@ -1277,6 +1509,9 @@ pub(crate) fn decode_image_base(image: &ImageData, intent: u8, bpc: Bpc) -> Opti
 /// The /SMask as an opaque gray pixmap (the mask renderer stretches it
 /// like an image and the composite reads its red channel as the alpha).
 pub(crate) fn decode_image_mask_pixels(image: &ImageData) -> Option<Pixmap> {
+    if render_cancelled() {
+        return None;
+    }
     let smask = image.smask.as_ref()?;
     let bytes = u64::from(smask.width) * u64::from(smask.height) * 4;
     let pixels = u64::from(smask.width) * u64::from(smask.height);
@@ -1284,10 +1519,10 @@ pub(crate) fn decode_image_mask_pixels(image: &ImageData) -> Option<Pixmap> {
         return None;
     }
     let (width, height, mut rgba) = decode_image_rgba(smask, 0, Bpc::Off)?;
-    for pixel in rgba.as_chunks_mut::<4>().0 {
-        // Gray decoders fill rgb equally; force full opacity so the mask
-        // byte rides unchanged through the stretch.
-        pixel[3] = 255;
+    // Gray decoders fill rgb equally; force full opacity so the mask byte
+    // rides unchanged through the stretch.
+    if !each_rgba_cancellable(&mut rgba, |pixel| pixel[3] = 255) {
+        return None;
     }
     let size = IntSize::from_wh(width, height)?;
     let pixmap = Pixmap::from_vec(rgba, size)?;
@@ -1310,10 +1545,16 @@ pub(crate) fn masked_layer(
     image: &ImageData,
     image_transform: Transform,
 ) -> Option<(i32, i32, Pixmap)> {
+    if render_cancelled() {
+        return None;
+    }
     if image.smask.is_none() && image.mask_image.is_none() {
         return None;
     }
     let mask = mask_alpha_pixmap(image)?;
+    if render_cancelled() {
+        return None;
+    }
     // image_transform maps the source pixel grid, so the quad is the pixel
     // rectangle - not the unit square, which would be one pixel.
     let width = base.width() as f32;
@@ -1372,6 +1613,9 @@ pub(crate) fn masked_layer(
         shifted,
         None,
     );
+    if render_cancelled() {
+        return None;
+    }
     Some((left as i32, top as i32, layer))
 }
 
@@ -1383,16 +1627,15 @@ pub(crate) fn mask_alpha_pixmap(image: &ImageData) -> Option<Pixmap> {
     } else {
         decode_stencil_pixels(image.mask_image.as_ref()?)?
     };
-    for pixel in pixmap.data_mut().as_chunks_mut::<4>().0 {
-        let alpha = if image.smask.is_some() {
-            pixel[0]
-        } else {
-            pixel[3]
-        };
+    let smask = image.smask.is_some();
+    if !each_rgba_cancellable(pixmap.data_mut(), |pixel| {
+        let alpha = if smask { pixel[0] } else { pixel[3] };
         pixel[0] = 0;
         pixel[1] = 0;
         pixel[2] = 0;
         pixel[3] = alpha;
+    }) {
+        return None;
     }
     Some(pixmap)
 }
@@ -1403,21 +1646,35 @@ pub(crate) fn mask_alpha_pixmap(image: &ImageData) -> Option<Pixmap> {
 /// is no mask or the mask grid differs, where the caller keeps the unmasked
 /// pixels.
 pub(crate) fn apply_source_smask(base: &Pixmap, image: &ImageData) -> Option<Pixmap> {
+    if render_cancelled() {
+        return None;
+    }
     let mask = decode_image_mask_pixels(image)?;
     if mask.width() != base.width() || mask.height() != base.height() {
         return None;
     }
     let mut out = base.clone();
-    for (dst, src) in out
+    for (chunk_index, (dst_chunk, src_chunk)) in out
         .data_mut()
         .as_chunks_mut::<4>()
         .0
-        .iter_mut()
-        .zip(mask.data().as_chunks::<4>().0)
+        .chunks_mut(CANCEL_PIXELS_PER_CHECK)
+        .zip(
+            mask.data()
+                .as_chunks::<4>()
+                .0
+                .chunks(CANCEL_PIXELS_PER_CHECK),
+        )
+        .enumerate()
     {
-        let factor = f32::from(src[0]) / 255.0;
-        for channel in dst.iter_mut() {
-            *channel = (f32::from(*channel) * factor).round() as u8;
+        if chunk_index != 0 && render_cancelled() {
+            return None;
+        }
+        for (dst, src) in dst_chunk.iter_mut().zip(src_chunk) {
+            let factor = f32::from(src[0]) / 255.0;
+            for channel in dst.iter_mut() {
+                *channel = (f32::from(*channel) * factor).round() as u8;
+            }
         }
     }
     Some(out)
@@ -1445,6 +1702,9 @@ pub(crate) fn draw_smask_image_exact(
     blit_transform: Transform,
     mask: Option<&Mask>,
 ) -> bool {
+    if render_cancelled() {
+        return false;
+    }
     // A DeviceCMYK image in a CMYK group decodes straight into that pass;
     // its /SMask is an alpha plane and does not depend on the colour space.
     // With no pass this path still needs the *base* pixels (the mask is
@@ -1483,6 +1743,9 @@ pub(crate) fn draw_smask_image_exact(
         return false;
     };
     let stretch = |pixmap: &Pixmap| -> Option<Pixmap> {
+        if render_cancelled() {
+            return None;
+        }
         match pdfium_stretch(pixmap.as_ref(), dest_w, dest_h, interpolate) {
             Some(resampled) => Some(resampled),
             // The stretch's None is the 1:1 passthrough; the caller's rect
@@ -1522,36 +1785,48 @@ pub(crate) fn draw_smask_image_exact(
     let base_data = out.data_mut().as_chunks_mut::<4>().0;
     let mask_data = stretched_mask.data().as_chunks::<4>().0;
     let alpha255 = (alpha.clamp(0.0, 1.0) * 255.0).round() as u32;
-    for (pixel, mask_pixel) in base_data.iter_mut().zip(mask_data) {
-        // The mask renders as gray; the red channel is the alpha byte.
-        let mask_ref = match mask_source {
-            MaskSource::Luminosity => i32::from(mask_pixel[0]),
-            // pdfium's stencil-mask DIBs decode a 1 bit to the opaque
-            // byte (the alpha rides the decoded gray directly).
-            // The stencil decode carries the polarity in the alpha channel
-            // (a 0 sample paints -> opaque).
-            MaskSource::Stencil => i32::from(mask_pixel[3]),
-        };
-        if mask_ref != 0 {
-            if let Some([matte_r, matte_g, matte_b]) = matte {
-                // pdfium's integer unblend (cpdf_imagerenderer.cpp:306-311):
-                // orig = (stretched - matte) * 255 / mask_ref + matte,
-                // truncated int division, clamped back to a byte.
-                let orig_b = (i32::from(pixel[2]) - matte_b) * 255 / mask_ref + matte_b;
-                let orig_g = (i32::from(pixel[1]) - matte_g) * 255 / mask_ref + matte_g;
-                let orig_r = (i32::from(pixel[0]) - matte_r) * 255 / mask_ref + matte_r;
-                pixel[2] = orig_b.clamp(0, 255) as u8;
-                pixel[1] = orig_g.clamp(0, 255) as u8;
-                pixel[0] = orig_r.clamp(0, 255) as u8;
+    for (chunk_index, (base_chunk, mask_chunk)) in base_data
+        .chunks_mut(CANCEL_PIXELS_PER_CHECK)
+        .zip(mask_data.chunks(CANCEL_PIXELS_PER_CHECK))
+        .enumerate()
+    {
+        if chunk_index != 0 && render_cancelled() {
+            return false;
+        }
+        for (pixel, mask_pixel) in base_chunk.iter_mut().zip(mask_chunk) {
+            // The mask renders as gray; the red channel is the alpha byte.
+            let mask_ref = match mask_source {
+                MaskSource::Luminosity => i32::from(mask_pixel[0]),
+                // pdfium's stencil-mask DIBs decode a 1 bit to the opaque
+                // byte (the alpha rides the decoded gray directly).
+                // The stencil decode carries the polarity in the alpha channel
+                // (a 0 sample paints -> opaque).
+                MaskSource::Stencil => i32::from(mask_pixel[3]),
+            };
+            if mask_ref != 0 {
+                if let Some([matte_r, matte_g, matte_b]) = matte {
+                    // pdfium's integer unblend (cpdf_imagerenderer.cpp:306-311):
+                    // orig = (stretched - matte) * 255 / mask_ref + matte,
+                    // truncated int division, clamped back to a byte.
+                    let orig_b = (i32::from(pixel[2]) - matte_b) * 255 / mask_ref + matte_b;
+                    let orig_g = (i32::from(pixel[1]) - matte_g) * 255 / mask_ref + matte_g;
+                    let orig_r = (i32::from(pixel[0]) - matte_r) * 255 / mask_ref + matte_r;
+                    pixel[2] = orig_b.clamp(0, 255) as u8;
+                    pixel[1] = orig_g.clamp(0, 255) as u8;
+                    pixel[0] = orig_r.clamp(0, 255) as u8;
+                }
+            }
+            // MultiplyAlphaMask then MultiplyAlpha (cpdf_imagerenderer.cpp:424-425).
+            let straight = (mask_ref as u32 * alpha255) / 255;
+            pixel[3] = straight as u8;
+            // The pixmap is premultiplied: fold the straight colour down.
+            for channel in &mut pixel[..3] {
+                *channel = (u32::from(*channel) * straight / 255) as u8;
             }
         }
-        // MultiplyAlphaMask then MultiplyAlpha (cpdf_imagerenderer.cpp:424-425).
-        let straight = (mask_ref as u32 * alpha255) / 255;
-        pixel[3] = straight as u8;
-        // The pixmap is premultiplied: fold the straight colour down.
-        for channel in &mut pixel[..3] {
-            *channel = (u32::from(*channel) * straight / 255) as u8;
-        }
+    }
+    if render_cancelled() {
+        return false;
     }
     canvas.draw_pixmap(
         0,
@@ -1597,6 +1872,9 @@ pub(crate) fn flip_transform(
 /// A /Mask stencil as an opaque gray pixmap; the caller inverts the byte
 /// into the alpha (a 0 sample paints).
 pub(crate) fn decode_stencil_pixels(stencil: &ImageData) -> Option<Pixmap> {
+    if render_cancelled() {
+        return None;
+    }
     let bytes = u64::from(stencil.width) * u64::from(stencil.height) * 4;
     let pixels = u64::from(stencil.width) * u64::from(stencil.height);
     if image_decode_over_budget(bytes, pixels) {
@@ -1620,7 +1898,50 @@ pub(crate) fn decode_stencil_pixels(stencil: &ImageData) -> Option<Pixmap> {
 /// rasteriser runs before it premultiplies for tiny-skia.  This is the single
 /// image-decoding path: callers that need pixels outside a page render (for
 /// example image extraction) use it instead of their own decoder.
+fn apply_mask_samples(
+    rgba: &mut [u8],
+    width: u32,
+    height: u32,
+    mask: &[u8],
+    mask_width: u32,
+    mask_height: u32,
+    use_alpha_channel: bool,
+) -> bool {
+    const X_CHUNK: usize = 4096;
+    let width = width as usize;
+    let mask_width = mask_width as usize;
+    for y in 0..height as usize {
+        if y & 15 == 0 && render_cancelled() {
+            return false;
+        }
+        let my = (y as u64 * u64::from(mask_height) / u64::from(height)) as usize;
+        let mask_row = my * mask_width;
+        let row_base = y * width;
+        for x_start in (0..width).step_by(X_CHUNK) {
+            if x_start != 0 && render_cancelled() {
+                return false;
+            }
+            let x_end = (x_start + X_CHUNK).min(width);
+            for x in x_start..x_end {
+                let mx = (x as u64 * mask_width as u64 / width as u64) as usize;
+                let mask_index = (mask_row + mx) * 4;
+                let alpha = if use_alpha_channel {
+                    u32::from(mask[mask_index + 3])
+                } else {
+                    u32::from(mask[mask_index])
+                };
+                let index = (row_base + x) * 4;
+                rgba[index + 3] = ((u32::from(rgba[index + 3]) * alpha) / 255) as u8;
+            }
+        }
+    }
+    true
+}
+
 pub fn decode_image_pixels(image: &ImageData, intent: u8, bpc: Bpc) -> Option<(u32, u32, Vec<u8>)> {
+    if render_cancelled() {
+        return None;
+    }
     // The budget check runs before any allocation, from the declared
     // dimensions alone: w*h*4 with u64 math (the corrupt-dims corpus has
     // inputs declaring near-u32 sizes that would overflow u32 math).
@@ -1636,29 +1957,31 @@ pub fn decode_image_pixels(image: &ImageData, intent: u8, bpc: Bpc) -> Option<(u
     let (width, height, mut rgba) = decode_image_rgba(image, intent, bpc)?;
     if let Some(smask) = &image.smask {
         let (mask_width, mask_height, mask) = decode_image_rgba(smask, intent, bpc)?;
-        for y in 0..height {
-            let my = (y as u64 * mask_height as u64 / height as u64) as u32;
-            for x in 0..width {
-                let mx = (x as u64 * mask_width as u64 / width as u64) as u32;
-                let mask_index = (my as usize * mask_width as usize + mx as usize) * 4;
-                let alpha = mask[mask_index] as u32;
-                let index = (y as usize * width as usize + x as usize) * 4;
-                rgba[index + 3] = ((rgba[index + 3] as u32 * alpha) / 255) as u8;
-            }
+        if !apply_mask_samples(
+            &mut rgba,
+            width,
+            height,
+            &mask,
+            mask_width,
+            mask_height,
+            false,
+        ) {
+            return None;
         }
     } else if let Some(stencil) = &image.mask_image {
         // A /Mask stencil: the decoded alpha already encodes the stencil
         // polarity (a 0 sample paints).
         let (mask_width, mask_height, mask) = decode_image_rgba(stencil, intent, bpc)?;
-        for y in 0..height {
-            let my = (y as u64 * mask_height as u64 / height as u64) as u32;
-            for x in 0..width {
-                let mx = (x as u64 * mask_width as u64 / width as u64) as u32;
-                let mask_index = (my as usize * mask_width as usize + mx as usize) * 4;
-                let alpha = mask[mask_index + 3] as u32;
-                let index = (y as usize * width as usize + x as usize) * 4;
-                rgba[index + 3] = ((rgba[index + 3] as u32 * alpha) / 255) as u8;
-            }
+        if !apply_mask_samples(
+            &mut rgba,
+            width,
+            height,
+            &mask,
+            mask_width,
+            mask_height,
+            true,
+        ) {
+            return None;
         }
     }
     if let Some(matte) = &image.matte {
@@ -1668,22 +1991,27 @@ pub fn decode_image_pixels(image: &ImageData, intent: u8, bpc: Bpc) -> Option<(u
         // cpdf_imagerenderer.cpp:292-312; pdf.js image.js:737-772 (an
         // alpha of 0 is treated as white paper).
         let matte_rgb = matte_rgb(image, matte, intent, bpc);
-        for pixel in rgba.as_chunks_mut::<4>().0 {
+        if !each_rgba_cancellable(&mut rgba, |pixel| {
             let alpha = u32::from(pixel[3]);
             if alpha == 0 {
                 pixel[..3].copy_from_slice(&[255, 255, 255]);
-                continue;
+                return;
             }
             for (channel, matte) in pixel[..3].iter_mut().zip(matte_rgb) {
                 let value = (f32::from(*channel) - matte) * 255.0 / alpha as f32 + matte;
                 *channel = value.clamp(0.0, 255.0).round() as u8;
             }
+        }) {
+            return None;
         }
     }
     Some((width, height, rgba))
 }
 
 pub(crate) fn decode_image(image: &ImageData, intent: u8, bpc: Bpc) -> Option<Pixmap> {
+    if render_cancelled() {
+        return None;
+    }
     let (width, height, mut rgba) = decode_image_pixels(image, intent, bpc)?;
     // tiny-skia bitmaps are premultiplied.  Decoders emit straight alpha, so
     // fold the colour channels down here; with an /SMask the alpha can be
@@ -1695,15 +2023,17 @@ pub(crate) fn decode_image(image: &ImageData, intent: u8, bpc: Bpc) -> Option<Pi
         || image.image_mask
         || image.mask_ranges.is_some()
         || matches!(image.filter, ImageFilter::Jpx);
-    if may_have_alpha {
-        for pixel in rgba.as_chunks_mut::<4>().0 {
+    if may_have_alpha
+        && !each_rgba_cancellable(&mut rgba, |pixel| {
             let alpha = pixel[3] as u16;
             if alpha != 255 {
                 for channel in &mut pixel[..3] {
                     *channel = (u16::from(*channel) * alpha / 255) as u8;
                 }
             }
-        }
+        })
+    {
+        return None;
     }
     let size = IntSize::from_wh(width, height)?;
     let pixmap = Pixmap::from_vec(rgba, size)?;
@@ -1723,6 +2053,9 @@ pub(crate) fn decode_image_rgba(
     intent: u8,
     bpc: Bpc,
 ) -> Option<(u32, u32, Vec<u8>)> {
+    if render_cancelled() {
+        return None;
+    }
     let (width, height, mut rgba) = decode_image_rgba_inner(image, intent, bpc)?;
     // A >8-bit JPX codestream in a space [decode_jpx_image_rgba] can convert
     // without an 8-bit table arrives here already in sRGB; running the byte
@@ -1746,7 +2079,7 @@ pub(crate) fn decode_image_rgba(
         } else {
             3
         };
-        for pixel in rgba.as_chunks_mut::<4>().0 {
+        if !each_rgba_cancellable(&mut rgba, |pixel| {
             for (component, channel) in pixel[..components].iter_mut().enumerate() {
                 let (minimum, maximum_value) = decode_bounds(image, component, 255);
                 let raw = f32::from(*channel) / 255.0;
@@ -1760,6 +2093,8 @@ pub(crate) fn decode_image_rgba(
                 pixel[1] = pixel[0];
                 pixel[2] = pixel[0];
             }
+        }) {
+            return None;
         }
     }
     if let Some(ranges) = &image.mask_ranges {
@@ -1776,7 +2111,7 @@ pub(crate) fn decode_image_rgba(
             } else {
                 3
             };
-            for pixel in rgba.as_chunks_mut::<4>().0 {
+            if !each_rgba_cancellable(&mut rgba, |pixel| {
                 let masked = pixel[..components]
                     .iter()
                     .enumerate()
@@ -1789,13 +2124,15 @@ pub(crate) fn decode_image_rgba(
                 if masked {
                     pixel[3] = 0;
                 }
+            }) {
+                return None;
             }
         }
     }
     if image.lab && !jpx_wide {
         // 8-bit Lab samples use the default Decode ranges (L 0..100,
         // a*/b* -128..127), ISO 32000-1 Table 89.
-        for pixel in rgba.as_chunks_mut::<4>().0 {
+        if !each_rgba_cancellable(&mut rgba, |pixel| {
             let lightness = f32::from(pixel[0]) / 255.0 * 100.0;
             let astar = f32::from(pixel[1]) / 255.0 * 255.0 - 128.0;
             let bstar = f32::from(pixel[2]) / 255.0 * 255.0 - 128.0;
@@ -1803,6 +2140,8 @@ pub(crate) fn decode_image_rgba(
             pixel[0] = (rgb[0] * 255.0).round().clamp(0.0, 255.0) as u8;
             pixel[1] = (rgb[1] * 255.0).round().clamp(0.0, 255.0) as u8;
             pixel[2] = (rgb[2] * 255.0).round().clamp(0.0, 255.0) as u8;
+        }) {
+            return None;
         }
     }
     // A gray image carries the profile's kTRC here.  The 16-bit raw path
@@ -1812,15 +2151,17 @@ pub(crate) fn decode_image_rgba(
         jpx_wide || (image.filter == ImageFilter::Raw && image.bits_per_component > 8);
     if image.color_space == ImageColorSpace::Gray && !gray_applied_inside {
         if let Some(IccProfile::Gray(profile)) = image.icc.as_deref() {
-            for pixel in rgba.as_chunks_mut::<4>().0 {
+            if !each_rgba_cancellable(&mut rgba, |pixel| {
                 let rgb = profile.apply_with_policy(pixel[0], intent, bpc);
                 pixel[..3].copy_from_slice(&rgb);
+            }) {
+                return None;
             }
         }
     }
     if !jpx_wide {
         if let Some(IccProfile::CalRgb(transform)) = image.icc.as_deref() {
-            for pixel in rgba.as_chunks_mut::<4>().0 {
+            if !each_rgba_cancellable(&mut rgba, |pixel| {
                 let rgb = transform.apply([
                     f32::from(pixel[0]) / 255.0,
                     f32::from(pixel[1]) / 255.0,
@@ -1829,15 +2170,19 @@ pub(crate) fn decode_image_rgba(
                 pixel[0] = (rgb[0] * 255.0).round().clamp(0.0, 255.0) as u8;
                 pixel[1] = (rgb[1] * 255.0).round().clamp(0.0, 255.0) as u8;
                 pixel[2] = (rgb[2] * 255.0).round().clamp(0.0, 255.0) as u8;
+            }) {
+                return None;
             }
         }
     }
     if let Some(IccProfile::Rgb(profile)) = image.icc.as_deref() {
-        if !jpx_wide {
-            for pixel in rgba.as_chunks_mut::<4>().0 {
+        if !jpx_wide
+            && !each_rgba_cancellable(&mut rgba, |pixel| {
                 let rgb = profile.apply_with_policy([pixel[0], pixel[1], pixel[2]], intent, bpc);
                 pixel[..3].copy_from_slice(&rgb);
-            }
+            })
+        {
+            return None;
         }
     }
     Some((width, height, rgba))
@@ -1920,10 +2265,18 @@ pub(crate) fn decode_ccitt_bits(
     }
     // White rows are the rest state: a stream that ends early leaves the
     // remaining rows blank, as pdfium's decoder does.
+    if render_cancelled() {
+        return None;
+    }
     let mut out = vec![0xffu8; row_bytes * height];
     let mut row_index = 0usize;
+    let mut cancelled = false;
     let mut line = |transitions: &[u16]| {
-        if row_index >= height {
+        if cancelled || row_index >= height {
+            return;
+        }
+        if row_index & 15 == 0 && render_cancelled() {
+            cancelled = true;
             return;
         }
         let row = &mut out[row_index * row_bytes..(row_index + 1) * row_bytes];
@@ -1948,9 +2301,17 @@ pub(crate) fn decode_ccitt_bits(
         Some(height as u16),
         &mut line,
     )?;
+    if cancelled || render_cancelled() {
+        return None;
+    }
     if black_is_1 {
-        for byte in &mut out {
-            *byte = !*byte;
+        for chunk in out.chunks_mut(CANCEL_PIXELS_PER_CHECK) {
+            if render_cancelled() {
+                return None;
+            }
+            for byte in chunk {
+                *byte = !*byte;
+            }
         }
     }
     Some(out)
@@ -1970,6 +2331,9 @@ pub(crate) fn decode_jpeg(
     cap: Option<u32>,
     raw_components: bool,
 ) -> Option<(Vec<u8>, u16, u16, jpeg_decoder::PixelFormat)> {
+    if render_cancelled() {
+        return None;
+    }
     let mut decoder = jpeg_decoder::Decoder::new(std::io::Cursor::new(data));
     if raw_components {
         // A Lab image stores L/a/b in the three JPEG components; converting
@@ -1990,6 +2354,9 @@ pub(crate) fn decode_jpeg(
         );
     }
     let pixels = decoder.decode().ok()?;
+    if render_cancelled() {
+        return None;
+    }
     let info = decoder.info()?;
     Some((pixels, info.width, info.height, info.pixel_format))
 }
@@ -2073,6 +2440,9 @@ pub(crate) fn decode_dct_image_rgba(
     intent: u8,
     bpc: Bpc,
 ) -> Option<(u32, u32, Vec<u8>)> {
+    if render_cancelled() {
+        return None;
+    }
     let cap = image_decode_cap();
     let (pixels, width, height, pixel_format) = decode_jpeg(image.data.as_slice(), cap, image.lab)
         .or_else(|| {
@@ -2084,14 +2454,23 @@ pub(crate) fn decode_dct_image_rgba(
     let mut rgba = Vec::with_capacity(width as usize * height as usize * 4);
     match pixel_format {
         jpeg_decoder::PixelFormat::L8 => {
-            for value in pixels {
-                rgba.extend_from_slice(&[value, value, value, 255]);
+            for (chunk_index, chunk) in pixels.chunks(CANCEL_PIXELS_PER_CHECK).enumerate() {
+                if chunk_index != 0 && render_cancelled() {
+                    return None;
+                }
+                for &value in chunk {
+                    rgba.extend_from_slice(&[value, value, value, 255]);
+                }
             }
         }
         jpeg_decoder::PixelFormat::RGB24 => {
-            let (pixels, _) = pixels.as_chunks::<3>();
-            for pixel in pixels {
-                rgba.extend_from_slice(&[pixel[0], pixel[1], pixel[2], 255]);
+            for (chunk_index, chunk) in pixels.chunks(3 * CANCEL_PIXELS_PER_CHECK).enumerate() {
+                if chunk_index != 0 && render_cancelled() {
+                    return None;
+                }
+                for pixel in chunk.chunks_exact(3) {
+                    rgba.extend_from_slice(&[pixel[0], pixel[1], pixel[2], 255]);
+                }
             }
         }
         jpeg_decoder::PixelFormat::CMYK32 => {
@@ -2101,20 +2480,24 @@ pub(crate) fn decode_dct_image_rgba(
             // the raw bytes on the ColorTransform::RGB path we use, so undo
             // the inversion here before the CMYK -> RGB conversion.
             let adobe = jpeg_has_adobe_marker(image.data.as_slice());
-            let (pixels, _) = pixels.as_chunks::<4>();
-            for pixel in pixels {
-                let (c, m, y, k) = if adobe {
-                    (
-                        255 - pixel[0],
-                        255 - pixel[1],
-                        255 - pixel[2],
-                        255 - pixel[3],
-                    )
-                } else {
-                    (pixel[0], pixel[1], pixel[2], pixel[3])
-                };
-                let rgb = cmyk_rgb(image, [c, m, y, k], intent, bpc);
-                rgba.extend_from_slice(&[rgb[0], rgb[1], rgb[2], 255]);
+            for (chunk_index, chunk) in pixels.chunks(4 * CANCEL_PIXELS_PER_CHECK).enumerate() {
+                if chunk_index != 0 && render_cancelled() {
+                    return None;
+                }
+                for pixel in chunk.chunks_exact(4) {
+                    let (c, m, y, k) = if adobe {
+                        (
+                            255 - pixel[0],
+                            255 - pixel[1],
+                            255 - pixel[2],
+                            255 - pixel[3],
+                        )
+                    } else {
+                        (pixel[0], pixel[1], pixel[2], pixel[3])
+                    };
+                    let rgb = cmyk_rgb(image, [c, m, y, k], intent, bpc);
+                    rgba.extend_from_slice(&[rgb[0], rgb[1], rgb[2], 255]);
+                }
             }
         }
         jpeg_decoder::PixelFormat::L16 => return None,
@@ -2126,9 +2509,15 @@ pub(crate) fn decode_jbig2_image_rgba(
     image: &ImageData,
     globals_data: Option<&[u8]>,
 ) -> Option<(u32, u32, Vec<u8>)> {
+    if render_cancelled() {
+        return None;
+    }
+    const JBIG2_CANCEL_STRIDE: usize = 1 << 20;
     struct GrayDecoder {
         data: Vec<u8>,
         position: usize,
+        next_cancel_check: usize,
+        cancelled: bool,
         mask_alpha: Option<[u8; 2]>,
     }
 
@@ -2151,6 +2540,16 @@ pub(crate) fn decode_jbig2_image_rgba(
 
     impl hayro_jbig2::Decoder for GrayDecoder {
         fn push_pixel(&mut self, black: bool) {
+            if self.position >= self.next_cancel_check {
+                if render_cancelled() {
+                    self.cancelled = true;
+                }
+                self.next_cancel_check = self.position.saturating_add(JBIG2_CANCEL_STRIDE);
+            }
+            if self.cancelled {
+                self.position += 1;
+                return;
+            }
             let value = self.byte(black);
             if let Some(slot) = self.data.get_mut(self.position) {
                 *slot = value;
@@ -2160,14 +2559,26 @@ pub(crate) fn decode_jbig2_image_rgba(
 
         fn push_pixel_chunk(&mut self, black: bool, chunk_count: u32) {
             let count = chunk_count as usize * 8;
-            let start = self.position.min(self.data.len());
-            let end = self.position.saturating_add(count).min(self.data.len());
-            let value = self.byte(black);
-            self.data[start..end].fill(value);
+            if self.position >= self.next_cancel_check {
+                if render_cancelled() {
+                    self.cancelled = true;
+                }
+                self.next_cancel_check = self.position.saturating_add(JBIG2_CANCEL_STRIDE);
+            }
+            if !self.cancelled {
+                let start = self.position.min(self.data.len());
+                let end = self.position.saturating_add(count).min(self.data.len());
+                let value = self.byte(black);
+                self.data[start..end].fill(value);
+            }
             self.position += count;
         }
 
-        fn next_line(&mut self) {}
+        fn next_line(&mut self) {
+            if render_cancelled() {
+                self.cancelled = true;
+            }
+        }
     }
 
     // JBIG2 writes black=true for ink; a PDF /ImageMask paints where the
@@ -2205,17 +2616,27 @@ pub(crate) fn decode_jbig2_image_rgba(
     let mut decoder = GrayDecoder {
         data: vec![255; width as usize * height as usize],
         position: 0,
+        next_cancel_check: JBIG2_CANCEL_STRIDE,
+        cancelled: false,
         mask_alpha,
     };
     page.decode(&mut decoder).ok()?;
+    if decoder.cancelled || render_cancelled() {
+        return None;
+    }
     let mut rgba = Vec::with_capacity(decoder.data.len() * 4);
-    if mask_alpha.is_some() {
-        for alpha in decoder.data {
-            rgba.extend_from_slice(&[255, 255, 255, alpha]);
+    for (chunk_index, chunk) in decoder.data.chunks(CANCEL_PIXELS_PER_CHECK).enumerate() {
+        if chunk_index != 0 && render_cancelled() {
+            return None;
         }
-    } else {
-        for value in decoder.data {
-            rgba.extend_from_slice(&[value, value, value, 255]);
+        if mask_alpha.is_some() {
+            for &alpha in chunk {
+                rgba.extend_from_slice(&[255, 255, 255, alpha]);
+            }
+        } else {
+            for &value in chunk {
+                rgba.extend_from_slice(&[value, value, value, 255]);
+            }
         }
     }
     Some((width, height, rgba))
@@ -2259,6 +2680,9 @@ pub(crate) fn decode_jpx_image_rgba(
     intent: u8,
     bpc: Bpc,
 ) -> Option<(u32, u32, Vec<u8>)> {
+    if render_cancelled() {
+        return None;
+    }
     let settings = hayro_jpeg2000::DecodeSettings::default();
     let jpx = hayro_jpeg2000::Image::new(image.data.as_slice(), &settings).ok()?;
     let width = jpx.width();
@@ -2268,6 +2692,9 @@ pub(crate) fn decode_jpx_image_rgba(
     let channels = components + usize::from(has_alpha);
     let mut context = hayro_jpeg2000::DecoderContext::default();
     let decoded = jpx.decode(&mut context).ok()?;
+    if render_cancelled() {
+        return None;
+    }
     // A codestream deeper than 8 bits keeps its extra precision: the colour
     // conversion runs on f32 fractions instead of samples that were already
     // quantised to 8 bits.  This covers a Gray/CMYK/RGB profile, device RGB,
@@ -2285,74 +2712,82 @@ pub(crate) fn decode_jpx_image_rgba(
         let fraction = |value: u16| f32::from(value) / 65535.0;
         let byte = |value: f32| (value * 255.0).round().clamp(0.0, 255.0) as u8;
         let mut rgba = Vec::with_capacity(width as usize * height as usize * 4);
-        for pixel in samples.chunks_exact(channels) {
-            // /Decode maps the codec's normalized sample; keeping it in f32
-            // preserves the extra bits the byte path loses.
-            let component =
-                |index: usize| decoded_fraction(image, index, u32::from(pixel[index]), 65535);
-            let color = if image.lab {
-                // Lab samples read as L 0..100, a*/b* -128..127 (ISO 32000-1
-                // Table 89) at the full codestream precision.
-                let rgb = crate::icc::lab_to_srgb(
-                    component(0) * 100.0,
-                    component(1) * 255.0 - 128.0,
-                    component(2) * 255.0 - 128.0,
-                );
-                [byte(rgb[0]), byte(rgb[1]), byte(rgb[2])]
-            } else {
-                match (image.color_space, image.icc.as_deref()) {
-                    (ImageColorSpace::Gray, None) => {
-                        let value = byte(component(0));
-                        [value, value, value]
+        for (chunk_index, chunk) in samples
+            .chunks(channels * CANCEL_PIXELS_PER_CHECK)
+            .enumerate()
+        {
+            if chunk_index != 0 && render_cancelled() {
+                return None;
+            }
+            for pixel in chunk.chunks_exact(channels) {
+                // /Decode maps the codec's normalized sample; keeping it in f32
+                // preserves the extra bits the byte path loses.
+                let component =
+                    |index: usize| decoded_fraction(image, index, u32::from(pixel[index]), 65535);
+                let color = if image.lab {
+                    // Lab samples read as L 0..100, a*/b* -128..127 (ISO 32000-1
+                    // Table 89) at the full codestream precision.
+                    let rgb = crate::icc::lab_to_srgb(
+                        component(0) * 100.0,
+                        component(1) * 255.0 - 128.0,
+                        component(2) * 255.0 - 128.0,
+                    );
+                    [byte(rgb[0]), byte(rgb[1]), byte(rgb[2])]
+                } else {
+                    match (image.color_space, image.icc.as_deref()) {
+                        (ImageColorSpace::Gray, None) => {
+                            let value = byte(component(0));
+                            [value, value, value]
+                        }
+                        (ImageColorSpace::Gray, Some(IccProfile::Gray(profile))) => {
+                            profile.apply_f32_with_policy(component(0), intent, bpc)
+                        }
+                        (ImageColorSpace::Rgb, None) => {
+                            [byte(component(0)), byte(component(1)), byte(component(2))]
+                        }
+                        (ImageColorSpace::Rgb, Some(IccProfile::Rgb(profile))) => match profile {
+                            crate::RgbProfile::Lut(lut) => lut.apply_f32_with_policy(
+                                &[component(0), component(1), component(2)],
+                                intent,
+                                bpc,
+                            ),
+                            // A matrix/TRC shaper has no float entry point; it
+                            // quantises its input like lcms' 8-bit input stage.
+                            crate::RgbProfile::Matrix(matrix) => matrix.apply_with_policy(
+                                [byte(component(0)), byte(component(1)), byte(component(2))],
+                                intent,
+                                bpc,
+                            ),
+                        },
+                        // A parametric CalRGB shaper already works on f32; keep
+                        // the codestream's extra bits instead of rounding first
+                        // (the byte-level hook below skips this path).
+                        (ImageColorSpace::Rgb, Some(IccProfile::CalRgb(profile))) => {
+                            let rgb = profile.apply([component(0), component(1), component(2)]);
+                            [byte(rgb[0]), byte(rgb[1]), byte(rgb[2])]
+                        }
+                        (ImageColorSpace::Cmyk, Some(IccProfile::Cmyk(profile))) => profile
+                            .apply_f32_with_policy(
+                                &[
+                                    fraction(pixel[0]),
+                                    fraction(pixel[1]),
+                                    fraction(pixel[2]),
+                                    fraction(pixel[3]),
+                                ],
+                                intent,
+                                bpc,
+                            ),
+                        _ => unreachable!(),
                     }
-                    (ImageColorSpace::Gray, Some(IccProfile::Gray(profile))) => {
-                        profile.apply_f32_with_policy(component(0), intent, bpc)
-                    }
-                    (ImageColorSpace::Rgb, None) => {
-                        [byte(component(0)), byte(component(1)), byte(component(2))]
-                    }
-                    (ImageColorSpace::Rgb, Some(IccProfile::Rgb(profile))) => match profile {
-                        crate::RgbProfile::Lut(lut) => lut.apply_f32_with_policy(
-                            &[component(0), component(1), component(2)],
-                            intent,
-                            bpc,
-                        ),
-                        // A matrix/TRC shaper has no float entry point; it
-                        // quantises its input like lcms' 8-bit input stage.
-                        crate::RgbProfile::Matrix(matrix) => matrix.apply_with_policy(
-                            [byte(component(0)), byte(component(1)), byte(component(2))],
-                            intent,
-                            bpc,
-                        ),
-                    },
-                    // A parametric CalRGB shaper already works on f32; keep
-                    // the codestream's extra bits instead of rounding first
-                    // (the byte-level hook below skips this path).
-                    (ImageColorSpace::Rgb, Some(IccProfile::CalRgb(profile))) => {
-                        let rgb = profile.apply([component(0), component(1), component(2)]);
-                        [byte(rgb[0]), byte(rgb[1]), byte(rgb[2])]
-                    }
-                    (ImageColorSpace::Cmyk, Some(IccProfile::Cmyk(profile))) => profile
-                        .apply_f32_with_policy(
-                            &[
-                                fraction(pixel[0]),
-                                fraction(pixel[1]),
-                                fraction(pixel[2]),
-                                fraction(pixel[3]),
-                            ],
-                            intent,
-                            bpc,
-                        ),
-                    _ => unreachable!(),
-                }
-            };
-            let alpha = if has_alpha {
-                // The same sample the 8-bit view would have produced.
-                (f32::from(pixel[components]) * 255.0 / 65535.0).round() as u8
-            } else {
-                255
-            };
-            rgba.extend_from_slice(&[color[0], color[1], color[2], alpha]);
+                };
+                let alpha = if has_alpha {
+                    // The same sample the 8-bit view would have produced.
+                    (f32::from(pixel[components]) * 255.0 / 65535.0).round() as u8
+                } else {
+                    255
+                };
+                rgba.extend_from_slice(&[color[0], color[1], color[2], alpha]);
+            }
         }
         return Some((width, height, rgba));
     }
@@ -2361,14 +2796,22 @@ pub(crate) fn decode_jpx_image_rgba(
         return None;
     }
     let mut rgba = Vec::with_capacity(width as usize * height as usize * 4);
-    for pixel in samples.chunks_exact(channels) {
-        let color = match components {
-            1 => [pixel[0], pixel[0], pixel[0]],
-            4 => cmyk_rgb(image, [pixel[0], pixel[1], pixel[2], pixel[3]], intent, bpc),
-            _ => [pixel[0], pixel[1], pixel[2]],
-        };
-        let alpha = if has_alpha { pixel[components] } else { 255 };
-        rgba.extend_from_slice(&[color[0], color[1], color[2], alpha]);
+    for (chunk_index, chunk) in samples
+        .chunks(channels * CANCEL_PIXELS_PER_CHECK)
+        .enumerate()
+    {
+        if chunk_index != 0 && render_cancelled() {
+            return None;
+        }
+        for pixel in chunk.chunks_exact(channels) {
+            let color = match components {
+                1 => [pixel[0], pixel[0], pixel[0]],
+                4 => cmyk_rgb(image, [pixel[0], pixel[1], pixel[2], pixel[3]], intent, bpc),
+                _ => [pixel[0], pixel[1], pixel[2]],
+            };
+            let alpha = if has_alpha { pixel[components] } else { 255 };
+            rgba.extend_from_slice(&[color[0], color[1], color[2], alpha]);
+        }
     }
     Some((width, height, rgba))
 }
@@ -2515,6 +2958,9 @@ pub(crate) fn decode_raw_image_rgba(
     intent: u8,
     bpc: Bpc,
 ) -> Option<(u32, u32, Vec<u8>)> {
+    if render_cancelled() {
+        return None;
+    }
     let width = image.width as usize;
     let height = image.height as usize;
     let bits = image.bits_per_component as usize;
@@ -2544,124 +2990,130 @@ pub(crate) fn decode_raw_image_rgba(
     });
     let mut rgba = Vec::with_capacity(width * height * 4);
     for y in 0..height {
-        if y & 31 == 0 && render_cancelled() {
+        if y & 15 == 0 && render_cancelled() {
             return None;
         }
         let row_start = y * row_bytes * 8;
-        for x in 0..width {
-            let mut samples = [0u32; 4];
-            for (component, sample) in samples.iter_mut().enumerate().take(components) {
-                let bit = row_start + (x * components + component) * bits;
-                let mut value = 0u32;
-                for offset in 0..bits {
-                    let position = bit + offset;
-                    let byte = image.data[position / 8];
-                    value = (value << 1) | u32::from((byte >> (7 - position % 8)) & 1);
-                }
-                *sample = value;
+        for x_start in (0..width).step_by(CANCEL_PIXELS_PER_CHECK) {
+            if x_start != 0 && render_cancelled() {
+                return None;
             }
-            let alpha_index = rgba.len() + 3;
-            if image.image_mask {
-                // Stencil: sample 0 paints, sample 1 is transparent by
-                // default; /Decode [1 0] inverts that.  The tint is applied
-                // at draw time from the current fill colour.
-                let fraction = decoded_fraction(image, 0, samples[0], maximum);
-                let alpha = ((1.0 - fraction).clamp(0.0, 1.0) * 255.0).round() as u8;
-                rgba.extend_from_slice(&[255, 255, 255, alpha]);
-                continue;
-            }
-            match image.color_space {
-                ImageColorSpace::Indexed => {
-                    let palette_len = image.palette.as_deref().map_or(1, Vec::len);
-                    let index = decoded_index(image, samples[0], maximum, palette_len);
-                    let entry = indexed_lut
-                        .as_ref()
-                        .and_then(|lut| lut.get(index))
-                        .copied()
-                        .unwrap_or([0, 0, 0]);
-                    rgba.extend_from_slice(&[entry[0], entry[1], entry[2], 255]);
-                }
-                ImageColorSpace::Gray => {
-                    let fraction = decoded_fraction(image, 0, samples[0], maximum);
-                    if bits > 8 {
-                        // Keep the extra precision until after the profile
-                        // curve; quantising to 8 bits first is what the
-                        // generic loop used to do before an ICC transform.
-                        if let Some(IccProfile::Gray(profile)) = image.icc.as_deref() {
-                            let rgb = profile.apply_f32_with_policy(fraction, intent, bpc);
-                            rgba.extend_from_slice(&[rgb[0], rgb[1], rgb[2], 255]);
-                            continue;
-                        }
+            let x_end = (x_start + CANCEL_PIXELS_PER_CHECK).min(width);
+            for x in x_start..x_end {
+                let mut samples = [0u32; 4];
+                for (component, sample) in samples.iter_mut().enumerate().take(components) {
+                    let bit = row_start + (x * components + component) * bits;
+                    let mut value = 0u32;
+                    for offset in 0..bits {
+                        let position = bit + offset;
+                        let byte = image.data[position / 8];
+                        value = (value << 1) | u32::from((byte >> (7 - position % 8)) & 1);
                     }
-                    let gray = (fraction * 255.0).round().clamp(0.0, 255.0) as u8;
-                    rgba.extend_from_slice(&[gray, gray, gray, 255]);
+                    *sample = value;
                 }
-                ImageColorSpace::Rgb => {
-                    let red = (decoded_fraction(image, 0, samples[0], maximum) * 255.0)
-                        .round()
-                        .clamp(0.0, 255.0) as u8;
-                    let green = (decoded_fraction(image, 1, samples[1], maximum) * 255.0)
-                        .round()
-                        .clamp(0.0, 255.0) as u8;
-                    let blue = (decoded_fraction(image, 2, samples[2], maximum) * 255.0)
-                        .round()
-                        .clamp(0.0, 255.0) as u8;
-                    rgba.extend_from_slice(&[red, green, blue, 255]);
+                let alpha_index = rgba.len() + 3;
+                if image.image_mask {
+                    // Stencil: sample 0 paints, sample 1 is transparent by
+                    // default; /Decode [1 0] inverts that.  The tint is applied
+                    // at draw time from the current fill colour.
+                    let fraction = decoded_fraction(image, 0, samples[0], maximum);
+                    let alpha = ((1.0 - fraction).clamp(0.0, 1.0) * 255.0).round() as u8;
+                    rgba.extend_from_slice(&[255, 255, 255, alpha]);
+                    continue;
                 }
-                ImageColorSpace::Cmyk => {
-                    let components = [
-                        decoded_fraction(image, 0, samples[0], maximum),
-                        decoded_fraction(image, 1, samples[1], maximum),
-                        decoded_fraction(image, 2, samples[2], maximum),
-                        decoded_fraction(image, 3, samples[3], maximum),
-                    ];
-                    // A 16-bit sample carries eight extra bits per channel;
-                    // feeding those to the profile grid (or through its f32
-                    // path) avoids the banding the 8-bit quantisation
-                    // introduces before the ICC transform.
-                    let rgba_values =
-                        components.map(|value| (value * 255.0).round().clamp(0.0, 255.0) as u8);
-                    let rgb = match image.icc.as_deref() {
-                        Some(IccProfile::Cmyk(profile)) if bits > 8 => {
-                            profile.apply_f32_with_policy(&components, intent, bpc)
+                match image.color_space {
+                    ImageColorSpace::Indexed => {
+                        let palette_len = image.palette.as_deref().map_or(1, Vec::len);
+                        let index = decoded_index(image, samples[0], maximum, palette_len);
+                        let entry = indexed_lut
+                            .as_ref()
+                            .and_then(|lut| lut.get(index))
+                            .copied()
+                            .unwrap_or([0, 0, 0]);
+                        rgba.extend_from_slice(&[entry[0], entry[1], entry[2], 255]);
+                    }
+                    ImageColorSpace::Gray => {
+                        let fraction = decoded_fraction(image, 0, samples[0], maximum);
+                        if bits > 8 {
+                            // Keep the extra precision until after the profile
+                            // curve; quantising to 8 bits first is what the
+                            // generic loop used to do before an ICC transform.
+                            if let Some(IccProfile::Gray(profile)) = image.icc.as_deref() {
+                                let rgb = profile.apply_f32_with_policy(fraction, intent, bpc);
+                                rgba.extend_from_slice(&[rgb[0], rgb[1], rgb[2], 255]);
+                                continue;
+                            }
                         }
-                        Some(IccProfile::Cmyk(profile)) => {
-                            profile.apply_with_policy(rgba_values, intent, bpc)
-                        }
-                        _ => crate::cmyk::to_rgb(
-                            rgba_values[0],
-                            rgba_values[1],
-                            rgba_values[2],
-                            rgba_values[3],
-                        ),
-                    };
-                    rgba.extend_from_slice(&[rgb[0], rgb[1], rgb[2], 255]);
+                        let gray = (fraction * 255.0).round().clamp(0.0, 255.0) as u8;
+                        rgba.extend_from_slice(&[gray, gray, gray, 255]);
+                    }
+                    ImageColorSpace::Rgb => {
+                        let red = (decoded_fraction(image, 0, samples[0], maximum) * 255.0)
+                            .round()
+                            .clamp(0.0, 255.0) as u8;
+                        let green = (decoded_fraction(image, 1, samples[1], maximum) * 255.0)
+                            .round()
+                            .clamp(0.0, 255.0) as u8;
+                        let blue = (decoded_fraction(image, 2, samples[2], maximum) * 255.0)
+                            .round()
+                            .clamp(0.0, 255.0) as u8;
+                        rgba.extend_from_slice(&[red, green, blue, 255]);
+                    }
+                    ImageColorSpace::Cmyk => {
+                        let components = [
+                            decoded_fraction(image, 0, samples[0], maximum),
+                            decoded_fraction(image, 1, samples[1], maximum),
+                            decoded_fraction(image, 2, samples[2], maximum),
+                            decoded_fraction(image, 3, samples[3], maximum),
+                        ];
+                        // A 16-bit sample carries eight extra bits per channel;
+                        // feeding those to the profile grid (or through its f32
+                        // path) avoids the banding the 8-bit quantisation
+                        // introduces before the ICC transform.
+                        let rgba_values =
+                            components.map(|value| (value * 255.0).round().clamp(0.0, 255.0) as u8);
+                        let rgb = match image.icc.as_deref() {
+                            Some(IccProfile::Cmyk(profile)) if bits > 8 => {
+                                profile.apply_f32_with_policy(&components, intent, bpc)
+                            }
+                            Some(IccProfile::Cmyk(profile)) => {
+                                profile.apply_with_policy(rgba_values, intent, bpc)
+                            }
+                            _ => crate::cmyk::to_rgb(
+                                rgba_values[0],
+                                rgba_values[1],
+                                rgba_values[2],
+                                rgba_values[3],
+                            ),
+                        };
+                        rgba.extend_from_slice(&[rgb[0], rgb[1], rgb[2], 255]);
+                    }
                 }
-            }
-            // /Mask compares raw samples (the index for Indexed), clamped to
-            // the bit depth, and is ignored when the image has its own
-            // /SMask (pdfium cpdf_dib.cpp:1244-1252; pdf.js image.js:697-716).
-            if let Some(ranges) = &image.mask_ranges {
-                if image.smask.is_none() {
-                    let values: Vec<i64> = match image.color_space {
-                        ImageColorSpace::Indexed => vec![i64::from(samples[0])],
-                        ImageColorSpace::Gray => vec![i64::from(samples[0])],
-                        ImageColorSpace::Rgb => {
-                            samples[..3].iter().map(|value| i64::from(*value)).collect()
+                // /Mask compares raw samples (the index for Indexed), clamped to
+                // the bit depth, and is ignored when the image has its own
+                // /SMask (pdfium cpdf_dib.cpp:1244-1252; pdf.js image.js:697-716).
+                if let Some(ranges) = &image.mask_ranges {
+                    if image.smask.is_none() {
+                        let values: Vec<i64> = match image.color_space {
+                            ImageColorSpace::Indexed => vec![i64::from(samples[0])],
+                            ImageColorSpace::Gray => vec![i64::from(samples[0])],
+                            ImageColorSpace::Rgb => {
+                                samples[..3].iter().map(|value| i64::from(*value)).collect()
+                            }
+                            ImageColorSpace::Cmyk => {
+                                samples[..4].iter().map(|value| i64::from(*value)).collect()
+                            }
+                        };
+                        let maximum = i64::from(maximum);
+                        let masked = values.len() * 2 <= ranges.len()
+                            && values.iter().enumerate().all(|(index, value)| {
+                                let low = ranges[index * 2].clamp(0, maximum);
+                                let high = ranges[index * 2 + 1].clamp(0, maximum);
+                                low <= *value && *value <= high
+                            });
+                        if masked {
+                            rgba[alpha_index] = 0;
                         }
-                        ImageColorSpace::Cmyk => {
-                            samples[..4].iter().map(|value| i64::from(*value)).collect()
-                        }
-                    };
-                    let maximum = i64::from(maximum);
-                    let masked = values.len() * 2 <= ranges.len()
-                        && values.iter().enumerate().all(|(index, value)| {
-                            let low = ranges[index * 2].clamp(0, maximum);
-                            let high = ranges[index * 2 + 1].clamp(0, maximum);
-                            low <= *value && *value <= high
-                        });
-                    if masked {
-                        rgba[alpha_index] = 0;
                     }
                 }
             }
@@ -2682,6 +3134,9 @@ pub(crate) fn decode_raw_image_rgba_8(
     intent: u8,
     bpc: Bpc,
 ) -> Option<(u32, u32, Vec<u8>)> {
+    if render_cancelled() {
+        return None;
+    }
     let row_bytes = width * components;
     if image.data.len() < row_bytes * height {
         return None;
@@ -2696,24 +3151,51 @@ pub(crate) fn decode_raw_image_rgba_8(
         let pixels = rgba.as_chunks_mut::<4>().0;
         match image.color_space {
             ImageColorSpace::Rgb => {
-                for (pixel, sample) in pixels.iter_mut().zip(samples.chunks_exact(3)) {
-                    *pixel = [sample[0], sample[1], sample[2], 255];
+                for (chunk_index, (out, src)) in pixels
+                    .chunks_mut(CANCEL_PIXELS_PER_CHECK)
+                    .zip(samples.chunks(CANCEL_PIXELS_PER_CHECK * 3))
+                    .enumerate()
+                {
+                    if chunk_index != 0 && render_cancelled() {
+                        return None;
+                    }
+                    for (pixel, sample) in out.iter_mut().zip(src.chunks_exact(3)) {
+                        *pixel = [sample[0], sample[1], sample[2], 255];
+                    }
                 }
             }
             ImageColorSpace::Gray => {
-                for (pixel, &value) in pixels.iter_mut().zip(samples.iter()) {
-                    *pixel = [value, value, value, 255];
+                for (chunk_index, (out, src)) in pixels
+                    .chunks_mut(CANCEL_PIXELS_PER_CHECK)
+                    .zip(samples.chunks(CANCEL_PIXELS_PER_CHECK))
+                    .enumerate()
+                {
+                    if chunk_index != 0 && render_cancelled() {
+                        return None;
+                    }
+                    for (pixel, &value) in out.iter_mut().zip(src.iter()) {
+                        *pixel = [value, value, value, 255];
+                    }
                 }
             }
             ImageColorSpace::Cmyk => {
-                for (pixel, sample) in pixels.iter_mut().zip(samples.chunks_exact(4)) {
-                    let rgb = cmyk_rgb(
-                        image,
-                        [sample[0], sample[1], sample[2], sample[3]],
-                        intent,
-                        bpc,
-                    );
-                    *pixel = [rgb[0], rgb[1], rgb[2], 255];
+                for (chunk_index, (out, src)) in pixels
+                    .chunks_mut(CANCEL_PIXELS_PER_CHECK)
+                    .zip(samples.chunks(CANCEL_PIXELS_PER_CHECK * 4))
+                    .enumerate()
+                {
+                    if chunk_index != 0 && render_cancelled() {
+                        return None;
+                    }
+                    for (pixel, sample) in out.iter_mut().zip(src.chunks_exact(4)) {
+                        let rgb = cmyk_rgb(
+                            image,
+                            [sample[0], sample[1], sample[2], sample[3]],
+                            intent,
+                            bpc,
+                        );
+                        *pixel = [rgb[0], rgb[1], rgb[2], 255];
+                    }
                 }
             }
             ImageColorSpace::Indexed => {
@@ -2723,14 +3205,32 @@ pub(crate) fn decode_raw_image_rgba_8(
                     for (index, entry) in lut.iter_mut().enumerate() {
                         *entry = indexed_rgb(image, index, intent, bpc);
                     }
-                    for (pixel, &sample) in pixels.iter_mut().zip(samples.iter()) {
-                        let entry = lut[usize::from(sample)];
-                        *pixel = [entry[0], entry[1], entry[2], 255];
+                    for (chunk_index, (out, src)) in pixels
+                        .chunks_mut(CANCEL_PIXELS_PER_CHECK)
+                        .zip(samples.chunks(CANCEL_PIXELS_PER_CHECK))
+                        .enumerate()
+                    {
+                        if chunk_index != 0 && render_cancelled() {
+                            return None;
+                        }
+                        for (pixel, &sample) in out.iter_mut().zip(src.iter()) {
+                            let entry = lut[usize::from(sample)];
+                            *pixel = [entry[0], entry[1], entry[2], 255];
+                        }
                     }
                 } else {
-                    for (pixel, &sample) in pixels.iter_mut().zip(samples.iter()) {
-                        let entry = indexed_rgb(image, usize::from(sample), intent, bpc);
-                        *pixel = [entry[0], entry[1], entry[2], 255];
+                    for (chunk_index, (out, src)) in pixels
+                        .chunks_mut(CANCEL_PIXELS_PER_CHECK)
+                        .zip(samples.chunks(CANCEL_PIXELS_PER_CHECK))
+                        .enumerate()
+                    {
+                        if chunk_index != 0 && render_cancelled() {
+                            return None;
+                        }
+                        for (pixel, &sample) in out.iter_mut().zip(src.iter()) {
+                            let entry = indexed_rgb(image, usize::from(sample), intent, bpc);
+                            *pixel = [entry[0], entry[1], entry[2], 255];
+                        }
                     }
                 }
             }
@@ -2771,75 +3271,81 @@ pub(crate) fn decode_raw_image_rgba_8(
     };
     let mut rgba = Vec::with_capacity(width * height * 4);
     for y in 0..height {
-        if y & 31 == 0 && render_cancelled() {
+        if y & 15 == 0 && render_cancelled() {
             return None;
         }
         let row_start = y * row_bytes;
         let row = &image.data[row_start..row_start + row_bytes];
-        for x in 0..width {
-            let start = x * components;
-            let sample = &row[start..start + components];
-            if let Some(alpha) = &stencil_alpha {
-                rgba.extend_from_slice(&[255, 255, 255, alpha[usize::from(sample[0])]]);
-                continue;
+        for x_start in (0..width).step_by(CANCEL_PIXELS_PER_CHECK) {
+            if x_start != 0 && render_cancelled() {
+                return None;
             }
-            match image.color_space {
-                ImageColorSpace::Indexed => {
-                    let entry = palette
-                        .as_ref()
-                        .and_then(|palette| palette.get(usize::from(sample[0])))
-                        .copied()
-                        .unwrap_or([0, 0, 0]);
-                    rgba.extend_from_slice(&[entry[0], entry[1], entry[2], 255]);
+            let x_end = (x_start + CANCEL_PIXELS_PER_CHECK).min(width);
+            for x in x_start..x_end {
+                let start = x * components;
+                let sample = &row[start..start + components];
+                if let Some(alpha) = &stencil_alpha {
+                    rgba.extend_from_slice(&[255, 255, 255, alpha[usize::from(sample[0])]]);
+                    continue;
                 }
-                ImageColorSpace::Gray => {
-                    let value = if has_decode {
-                        decoded[0][usize::from(sample[0])]
-                    } else {
-                        sample[0]
-                    };
-                    rgba.extend_from_slice(&[value, value, value, 255]);
-                }
-                ImageColorSpace::Rgb => {
-                    let value = |component: usize| {
-                        if has_decode {
-                            decoded[component][usize::from(sample[component])]
+                match image.color_space {
+                    ImageColorSpace::Indexed => {
+                        let entry = palette
+                            .as_ref()
+                            .and_then(|palette| palette.get(usize::from(sample[0])))
+                            .copied()
+                            .unwrap_or([0, 0, 0]);
+                        rgba.extend_from_slice(&[entry[0], entry[1], entry[2], 255]);
+                    }
+                    ImageColorSpace::Gray => {
+                        let value = if has_decode {
+                            decoded[0][usize::from(sample[0])]
                         } else {
-                            sample[component]
-                        }
-                    };
-                    rgba.extend_from_slice(&[value(0), value(1), value(2), 255]);
+                            sample[0]
+                        };
+                        rgba.extend_from_slice(&[value, value, value, 255]);
+                    }
+                    ImageColorSpace::Rgb => {
+                        let value = |component: usize| {
+                            if has_decode {
+                                decoded[component][usize::from(sample[component])]
+                            } else {
+                                sample[component]
+                            }
+                        };
+                        rgba.extend_from_slice(&[value(0), value(1), value(2), 255]);
+                    }
+                    ImageColorSpace::Cmyk => {
+                        let value = |component: usize| {
+                            if has_decode {
+                                decoded[component][usize::from(sample[component])]
+                            } else {
+                                sample[component]
+                            }
+                        };
+                        let rgb =
+                            cmyk_rgb(image, [value(0), value(1), value(2), value(3)], intent, bpc);
+                        rgba.extend_from_slice(&[rgb[0], rgb[1], rgb[2], 255]);
+                    }
                 }
-                ImageColorSpace::Cmyk => {
-                    let value = |component: usize| {
-                        if has_decode {
-                            decoded[component][usize::from(sample[component])]
-                        } else {
-                            sample[component]
+                if let Some(ranges) = &image.mask_ranges {
+                    if image.smask.is_none() {
+                        let components = match image.color_space {
+                            ImageColorSpace::Indexed | ImageColorSpace::Gray => 1,
+                            ImageColorSpace::Rgb => 3,
+                            ImageColorSpace::Cmyk => 4,
+                        };
+                        let masked = components * 2 <= ranges.len()
+                            && (0..components).all(|component| {
+                                let value = i64::from(sample[component]);
+                                let low = ranges[component * 2].clamp(0, 255);
+                                let high = ranges[component * 2 + 1].clamp(0, 255);
+                                low <= value && value <= high
+                            });
+                        if masked {
+                            let alpha = rgba.len() - 1;
+                            rgba[alpha] = 0;
                         }
-                    };
-                    let rgb =
-                        cmyk_rgb(image, [value(0), value(1), value(2), value(3)], intent, bpc);
-                    rgba.extend_from_slice(&[rgb[0], rgb[1], rgb[2], 255]);
-                }
-            }
-            if let Some(ranges) = &image.mask_ranges {
-                if image.smask.is_none() {
-                    let components = match image.color_space {
-                        ImageColorSpace::Indexed | ImageColorSpace::Gray => 1,
-                        ImageColorSpace::Rgb => 3,
-                        ImageColorSpace::Cmyk => 4,
-                    };
-                    let masked = components * 2 <= ranges.len()
-                        && (0..components).all(|component| {
-                            let value = i64::from(sample[component]);
-                            let low = ranges[component * 2].clamp(0, 255);
-                            let high = ranges[component * 2 + 1].clamp(0, 255);
-                            low <= value && value <= high
-                        });
-                    if masked {
-                        let alpha = rgba.len() - 1;
-                        rgba[alpha] = 0;
                     }
                 }
             }
@@ -2854,9 +3360,14 @@ pub(crate) fn decode_raw_image_rgba_8(
 /// into: the mask applies to the group as one object, so an image inside a
 /// form cannot suppress it.
 pub(crate) fn contains_exempt_image(ops: &[DrawOp]) -> bool {
-    ops.iter().any(|op| match op {
-        DrawOp::Image { image, .. } => image.smask.is_some(),
-        DrawOp::Clip { ops, .. } => contains_exempt_image(ops),
-        _ => false,
+    ops.iter().enumerate().any(|(index, op)| {
+        if index & 1023 == 0 && render_cancelled() {
+            return false;
+        }
+        match op {
+            DrawOp::Image { image, .. } => image.smask.is_some(),
+            DrawOp::Clip { ops, .. } => contains_exempt_image(ops),
+            _ => false,
+        }
     })
 }
