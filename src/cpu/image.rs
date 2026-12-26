@@ -2341,7 +2341,7 @@ pub(crate) fn decode_ccitt_bits(
     columns: u16,
     black_is_1: bool,
 ) -> Option<Vec<u8>> {
-    if k >= 0 {
+    if k > 0 {
         return None;
     }
     let width = if columns != 0 {
@@ -2363,6 +2363,23 @@ pub(crate) fn decode_ccitt_bits(
         return None;
     }
     let mut out = vec![0xffu8; row_bytes * height];
+    if k == 0 {
+        decode_ccitt_group3_bits(image, width, height, row_bytes, &mut out)?;
+        if render_cancelled() {
+            return None;
+        }
+        if black_is_1 {
+            for chunk in out.chunks_mut(CANCEL_PIXELS_PER_CHECK) {
+                if render_cancelled() {
+                    return None;
+                }
+                for byte in chunk {
+                    *byte = !*byte;
+                }
+            }
+        }
+        return Some(out);
+    }
     let mut row_index = 0usize;
     let mut cancelled = false;
     let mut line = |transitions: &[u16]| {
@@ -2373,20 +2390,7 @@ pub(crate) fn decode_ccitt_bits(
             cancelled = true;
             return;
         }
-        let row = &mut out[row_index * row_bytes..(row_index + 1) * row_bytes];
-        let mut black = false;
-        let mut start = 0usize;
-        for &position in transitions {
-            let position = usize::from(position).min(width);
-            if black {
-                clear_row_bits(row, start, position);
-            }
-            black = !black;
-            start = position;
-        }
-        if black {
-            clear_row_bits(row, start, width);
-        }
+        paint_ccitt_row(&mut out, row_index, row_bytes, width, transitions);
         row_index += 1;
     };
     let mut source = image.data.iter().copied();
@@ -2416,6 +2420,104 @@ pub(crate) fn decode_ccitt_bits(
         }
     }
     Some(out)
+}
+
+fn paint_ccitt_row(
+    out: &mut [u8],
+    row_index: usize,
+    row_bytes: usize,
+    width: usize,
+    transitions: &[u16],
+) {
+    let row = &mut out[row_index * row_bytes..(row_index + 1) * row_bytes];
+    let mut black = false;
+    let mut start = 0usize;
+    for &position in transitions {
+        let position = usize::from(position).min(width);
+        if black {
+            clear_row_bits(row, start, position);
+        }
+        black = !black;
+        start = position;
+    }
+    if black {
+        clear_row_bits(row, start, width);
+    }
+}
+
+/// Decodes one-dimensional Group 3 rows (T.4 1D, `/K 0`).  A stream may be
+/// framed by EOL codes before each row or carry bare width-delimited rows
+/// when `/EndOfLine` is false; the first EOL decides which layout is in use.
+fn decode_ccitt_group3_bits(
+    image: &ImageData,
+    width: usize,
+    height: usize,
+    row_bytes: usize,
+    out: &mut [u8],
+) -> Option<()> {
+    use fax::BitReader as _;
+    if render_cancelled() || image.data.is_empty() {
+        return None;
+    }
+    let input = image
+        .data
+        .iter()
+        .copied()
+        .chain(std::iter::repeat(0u8).take(2))
+        .map(Ok::<u8, std::convert::Infallible>);
+    let mut reader = fax::ByteReader::new(input).ok()?;
+    let eol_framed = reader.peek(12) == Some(1);
+    if eol_framed {
+        reader.consume(12).ok()?;
+    }
+    let mut transitions: Vec<u16> = Vec::new();
+    for row_index in 0..height {
+        if render_cancelled() {
+            return None;
+        }
+        if reader.peek(1).is_none() {
+            return Some(());
+        }
+        transitions.clear();
+        let mut x = 0usize;
+        let mut black = false;
+        let mut codes = 0usize;
+        while x < width {
+            let mut run = 0u32;
+            loop {
+                let part = if black {
+                    fax::maps::black::decode(&mut reader)?
+                } else {
+                    fax::maps::white::decode(&mut reader)?
+                };
+                run = run.saturating_add(u32::from(part));
+                if part < 64 {
+                    break;
+                }
+            }
+            x = x.saturating_add(run as usize);
+            transitions.push(x.min(width) as u16);
+            black = !black;
+            codes += 1;
+            if codes > width + 16 {
+                return None;
+            }
+        }
+        paint_ccitt_row(out, row_index, row_bytes, width, &transitions);
+        if row_index + 1 < height && eol_framed {
+            let mut fill = 0usize;
+            while reader.peek(12) != Some(1) {
+                if reader.peek(1) == Some(0) && fill < 16 {
+                    reader.consume(1).ok()?;
+                    fill += 1;
+                } else {
+                    return None;
+                }
+            }
+            reader.consume(12).ok()?;
+        }
+    }
+    Some(())
 }
 
 /// Clears (paints) the bits in `start..end` of one 1-bit row.

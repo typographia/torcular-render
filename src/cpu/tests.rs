@@ -2043,8 +2043,82 @@ fn a_gray_ccitt_image_applies_decode_once_and_stays_gray() {
     );
 }
 
-/// Group 3 (`/K` >= 0) has no decoder here: an image must draw nothing
-/// rather than paint a bitmap decoded from its still-compressed bytes.
+/// One-dimensional Group 3 (`/K 0`) rows decode from the T.4 run codes,
+/// both with EOL-framed rows (PDF `/EndOfLine true`) and with bare
+/// width-delimited rows (`/EndOfLine false`).  The rows paint through the
+/// image-mask rule like Group 4.
+#[test]
+fn ccitt_group3_rows_decode_with_and_without_eol() {
+    let image = |k: i16, black_is_1: bool, data: Vec<u8>| ImageData {
+        lab: false,
+        width: 8,
+        height: 3,
+        bits_per_component: 1,
+        color_space: ImageColorSpace::Gray,
+        filter: ImageFilter::Ccitt {
+            k,
+            columns: 8,
+            black_is_1,
+        },
+        data: Arc::new(data),
+        palette: None,
+        cmyk_palette: None,
+        cmyk_palette_icc: None,
+        palette_icc: None,
+        palette_src: None,
+        mask_ranges: None,
+        decode: None,
+        image_mask: true,
+        smask: None,
+        mask_image: None,
+        matte: None,
+        icc: None,
+        interpolate: false,
+    };
+    let painted = |image: &ImageData| -> Vec<String> {
+        let (width, height, rgba) = decode_image_rgba(image, 0, OFF).expect("decodes");
+        assert_eq!((width, height), (8, 3));
+        rgba.as_chunks::<4>()
+            .0
+            .chunks(width as usize)
+            .map(|row| {
+                row.iter()
+                    .map(|pixel| if pixel[3] == 255 { '#' } else { '.' })
+                    .collect()
+            })
+            .collect()
+    };
+    let framed = image(
+        0,
+        false,
+        vec![
+            0x00, 0x19, 0x80, 0x09, 0xaa, 0x1d, 0x0e, 0x87, 0x43, 0x80, 0x09, 0xaf, 0x18, 0xe0,
+        ],
+    );
+    assert_eq!(
+        painted(&framed),
+        vec!["........", "#.#.#.#.", "##...##."]
+    );
+    let bare = image(
+        0,
+        false,
+        vec![0x99, 0xaa, 0x1d, 0x0e, 0x87, 0x43, 0x9a, 0xf1, 0x8e],
+    );
+    assert_eq!(painted(&bare), vec!["........", "#.#.#.#.", "##...##."]);
+    let inverted = image(
+        0,
+        true,
+        vec![
+            0x00, 0x19, 0x80, 0x09, 0xaa, 0x1d, 0x0e, 0x87, 0x43, 0x80, 0x09, 0xaf, 0x18, 0xe0,
+        ],
+    );
+    let flipped = painted(&inverted);
+    assert_eq!(flipped[0], "########");
+    assert_eq!(flipped[1], ".#.#.#.#");
+}
+
+/// Malformed Group 3 bytes draw nothing rather than painting the compressed
+/// payload as samples.
 #[test]
 fn an_undecoded_fax_group_draws_nothing() {
     let image = ImageData {
@@ -2058,7 +2132,7 @@ fn an_undecoded_fax_group_draws_nothing() {
             columns: 8,
             black_is_1: false,
         },
-        data: Arc::new(vec![38, 174, 221, 132, 8, 42, 77, 82]),
+        data: Arc::new(vec![0xff, 0xff, 0xff, 0xff]),
         palette: None,
         cmyk_palette: None,
         cmyk_palette_icc: None,
