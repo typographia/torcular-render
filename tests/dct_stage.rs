@@ -374,6 +374,56 @@ fn assert_bands_cover(bands: &[(u32, u32)], height: u16) {
     assert_eq!(next_y, u32::from(height));
 }
 
+fn dct_image(data: Vec<u8>, width: u32, height: u32, color_space: ImageColorSpace) -> ImageData {
+    ImageData {
+        lab: false,
+        width,
+        height,
+        bits_per_component: 8,
+        color_space,
+        filter: ImageFilter::Dct,
+        data: Arc::new(data),
+        palette: None,
+        cmyk_palette: None,
+        cmyk_palette_icc: None,
+        palette_icc: None,
+        palette_src: None,
+        mask_ranges: None,
+        decode: None,
+        image_mask: false,
+        smask: None,
+        mask_image: None,
+        matte: None,
+        icc: None,
+        interpolate: false,
+    }
+}
+
+fn reference_rgba(data: &[u8], scale: Option<jpeg_decoder::DecodeScale>) -> (u32, u32, Vec<u8>) {
+    let mut decoder = jpeg_decoder::Decoder::new(std::io::Cursor::new(data));
+    if let Some(scale) = scale {
+        decoder.set_scale(scale).expect("reference scale");
+    }
+    let pixels = decoder.decode().expect("reference decode");
+    let info = decoder.info().expect("reference info");
+    let mut rgba = Vec::with_capacity(pixels.len() / info.pixel_format.pixel_bytes() * 4);
+    match info.pixel_format {
+        jpeg_decoder::PixelFormat::L8 => {
+            for value in pixels {
+                rgba.extend_from_slice(&[value, value, value, 255]);
+            }
+        }
+        jpeg_decoder::PixelFormat::RGB24 => {
+            for pixel in pixels.chunks_exact(3) {
+                rgba.extend_from_slice(&[pixel[0], pixel[1], pixel[2], 255]);
+            }
+        }
+        jpeg_decoder::PixelFormat::CMYK32 => panic!("unexpected CMYK reference conversion"),
+        jpeg_decoder::PixelFormat::L16 => panic!("unexpected 16-bit JPEG"),
+    }
+    (u32::from(info.width), u32::from(info.height), rgba)
+}
+
 #[test]
 fn staged_bands_match_full_for_all_sampling_layouts() {
     let layouts: [[ComponentSpec; 3]; 3] = [
@@ -758,4 +808,163 @@ fn thumbnail_scale_cap_path_is_unchanged_for_staged_images() {
         (u32::from(info.width), u32::from(info.height))
     );
     assert_eq!(rgba, expected_rgba);
+}
+
+#[test]
+fn render_deadline_aborts_capped_dct_decode() {
+    let rgb420 = [
+        ComponentSpec { id: 1, h: 2, v: 2 },
+        ComponentSpec { id: 2, h: 1, v: 1 },
+        ComponentSpec { id: 3, h: 1, v: 1 },
+    ];
+    let data = baseline_jpeg(1600, 1200, &rgb420);
+    let image = dct_image(data, 1600, 1200, ImageColorSpace::Rgb);
+    let deadline = web_time::Instant::now() - Duration::from_millis(1);
+    let cancelled = with_render_deadline(Some(deadline), || {
+        with_image_decode_cap(Some(512), || decode_image_pixels(&image, 0, Bpc::Off))
+    });
+    assert!(cancelled.is_none());
+}
+
+#[test]
+fn decode_cap_selects_bounded_idct_scale_on_small_images() {
+    let rgb444 = [
+        ComponentSpec { id: 1, h: 1, v: 1 },
+        ComponentSpec { id: 2, h: 1, v: 1 },
+        ComponentSpec { id: 3, h: 1, v: 1 },
+    ];
+    let data = baseline_jpeg(101, 77, &rgb444);
+    let image = dct_image(data.clone(), 101, 77, ImageColorSpace::Rgb);
+    let cases = [
+        (
+            Some(64u32),
+            51u32,
+            39u32,
+            Some(jpeg_decoder::DecodeScale::Half),
+        ),
+        (Some(51), 51, 39, Some(jpeg_decoder::DecodeScale::Half)),
+        (Some(50), 26, 20, Some(jpeg_decoder::DecodeScale::Quarter)),
+        (Some(33), 26, 20, Some(jpeg_decoder::DecodeScale::Quarter)),
+        (Some(13), 13, 10, Some(jpeg_decoder::DecodeScale::Eighth)),
+        // Coarsest 1/8 still exceeds 12; the decoder returns 1/8 and the
+        // public raw-pixel path exposes it for the caller to resample.
+        (Some(12), 13, 10, Some(jpeg_decoder::DecodeScale::Eighth)),
+        (Some(101), 101, 77, None),
+        (Some(200), 101, 77, None),
+        (None, 101, 77, None),
+    ];
+    for (cap, expected_w, expected_h, scale) in cases {
+        let (width, height, rgba) =
+            with_image_decode_cap(cap, || decode_image_pixels(&image, 0, Bpc::Off))
+                .expect("capped decode");
+        assert_eq!((width, height), (expected_w, expected_h), "cap={cap:?}");
+        assert_eq!(rgba.len(), expected_w as usize * expected_h as usize * 4);
+        let (ref_w, ref_h, expected_rgba) = reference_rgba(&data, scale);
+        assert_eq!((ref_w, ref_h), (expected_w, expected_h));
+        assert_eq!(rgba, expected_rgba, "cap={cap:?}");
+    }
+}
+
+#[test]
+fn decode_cap_selects_bounded_idct_scale_on_staged_images() {
+    let rgb420 = [
+        ComponentSpec { id: 1, h: 2, v: 2 },
+        ComponentSpec { id: 2, h: 1, v: 1 },
+        ComponentSpec { id: 3, h: 1, v: 1 },
+    ];
+    let data = baseline_jpeg(1600, 1200, &rgb420);
+    let image = dct_image(data.clone(), 1600, 1200, ImageColorSpace::Rgb);
+    for (cap, expected_w, expected_h, scale) in [
+        (
+            Some(1024u32),
+            800u32,
+            600u32,
+            Some(jpeg_decoder::DecodeScale::Half),
+        ),
+        (
+            Some(512),
+            400,
+            300,
+            Some(jpeg_decoder::DecodeScale::Quarter),
+        ),
+        (Some(200), 200, 150, Some(jpeg_decoder::DecodeScale::Eighth)),
+        (
+            // Even 1/8 (200x150) exceeds a 150 cap; decode_image_pixels
+            // returns that bounded decoder result and decode_image's cap
+            // post-pass box-downsamples it to the final destination cap.
+            Some(150),
+            200,
+            150,
+            Some(jpeg_decoder::DecodeScale::Eighth),
+        ),
+    ] {
+        let (width, height, rgba) =
+            with_image_decode_cap(cap, || decode_image_pixels(&image, 0, Bpc::Off))
+                .expect("capped staged decode");
+        assert_eq!((width, height), (expected_w, expected_h), "cap={cap:?}");
+        assert!(
+            cap == Some(150) || width.max(height) <= cap.unwrap(),
+            "cap={cap:?}"
+        );
+        assert_eq!(rgba.len(), expected_w as usize * expected_h as usize * 4);
+        let (ref_w, ref_h, expected_rgba) = reference_rgba(&data, scale);
+        assert_eq!((ref_w, ref_h), (expected_w, expected_h));
+        assert_eq!(rgba, expected_rgba, "cap={cap:?}");
+        assert!(
+            rgba.len() < 1600 * 1200 * 4,
+            "capped RGBA buffer must be smaller than full resolution"
+        );
+    }
+}
+
+#[test]
+fn decode_cap_handles_gray_and_cmyk_scaled_paths() {
+    let gray = [ComponentSpec { id: 1, h: 1, v: 1 }];
+    let data = baseline_jpeg(101, 77, &gray);
+    let image = dct_image(data.clone(), 101, 77, ImageColorSpace::Gray);
+    let (width, height, rgba) =
+        with_image_decode_cap(Some(33), || decode_image_pixels(&image, 0, Bpc::Off))
+            .expect("capped gray decode");
+    assert_eq!((width, height), (26, 20));
+    let (_, _, expected) = reference_rgba(&data, Some(jpeg_decoder::DecodeScale::Quarter));
+    assert_eq!(rgba, expected);
+    assert!(rgba.chunks_exact(4).all(|p| p[3] == 255));
+
+    let cmyk = [
+        ComponentSpec { id: 1, h: 1, v: 1 },
+        ComponentSpec { id: 2, h: 1, v: 1 },
+        ComponentSpec { id: 3, h: 1, v: 1 },
+        ComponentSpec { id: 4, h: 1, v: 1 },
+    ];
+    let data = baseline_jpeg(101, 77, &cmyk);
+    let image = dct_image(data.clone(), 101, 77, ImageColorSpace::Cmyk);
+    let (width, height, rgba) =
+        with_image_decode_cap(Some(33), || decode_image_pixels(&image, 0, Bpc::Off))
+            .expect("capped cmyk decode");
+    assert_eq!((width, height), (26, 20));
+    assert_eq!(rgba.len(), 26 * 20 * 4);
+    assert!(rgba.chunks_exact(4).all(|p| p[3] == 255));
+    let mut full_image = image.clone();
+    full_image.data = Arc::new(data);
+    let (full_w, full_h, full_rgba) =
+        decode_image_pixels(&full_image, 0, Bpc::Off).expect("full cmyk decode");
+    assert_eq!((full_w, full_h), (101, 77));
+    assert_ne!(rgba.len(), full_rgba.len());
+}
+
+#[test]
+fn uncapped_dct_decode_remains_byte_identical_for_staged_images() {
+    let rgb420 = [
+        ComponentSpec { id: 1, h: 2, v: 2 },
+        ComponentSpec { id: 2, h: 1, v: 1 },
+        ComponentSpec { id: 3, h: 1, v: 1 },
+    ];
+    let data = baseline_jpeg(1200, 1000, &rgb420);
+    let image = dct_image(data.clone(), 1200, 1000, ImageColorSpace::Rgb);
+    let (width, height, rgba) =
+        decode_image_pixels(&image, 0, Bpc::Off).expect("uncapped staged decode");
+    assert_eq!((width, height), (1200, 1000));
+    let (ref_w, ref_h, expected) = reference_rgba(&data, None);
+    assert_eq!((ref_w, ref_h), (1200, 1000));
+    assert_eq!(rgba, expected);
 }

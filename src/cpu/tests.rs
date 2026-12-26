@@ -4406,6 +4406,60 @@ fn decode_cap_downsamples_large_images_only() {
 }
 
 #[test]
+fn dct_decode_cap_bounds_pixmap_and_downsamples_coarse_fallback() {
+    use super::{decode_image, decode_image_pixels, ImageData};
+    let data = include_bytes!("../../tests/fixtures/scaled_photo_420.jpg").to_vec();
+    let image = ImageData {
+        lab: false,
+        data: Arc::new(data),
+        width: 101,
+        height: 77,
+        filter: crate::ImageFilter::Dct,
+        bits_per_component: 8,
+        color_space: crate::ImageColorSpace::Rgb,
+        palette: None,
+        cmyk_palette: None,
+        cmyk_palette_icc: None,
+        palette_icc: None,
+        palette_src: None,
+        mask_ranges: None,
+        decode: None,
+        smask: None,
+        mask_image: None,
+        image_mask: false,
+        matte: None,
+        icc: None,
+        interpolate: false,
+    };
+    let uncapped =
+        with_image_decode_cap(None, || decode_image(&image, 0, OFF)).expect("uncapped decode");
+    assert_eq!((uncapped.width(), uncapped.height()), (101, 77));
+    // Cap at or above the full image takes no scale and keeps pixels exact.
+    let full_cap =
+        with_image_decode_cap(Some(101), || decode_image(&image, 0, OFF)).expect("full cap decode");
+    assert_eq!((full_cap.width(), full_cap.height()), (101, 77));
+    assert_eq!(full_cap.data(), uncapped.data());
+
+    // Cap 64 fits the 1/2 IDCT (ceil(101/2) x ceil(77/2) = 51x39).
+    let half =
+        with_image_decode_cap(Some(64), || decode_image(&image, 0, OFF)).expect("half cap decode");
+    assert_eq!((half.width(), half.height()), (51, 39));
+    assert!(half.width().max(half.height()) <= 64);
+    let (half_w, half_h, half_rgba) =
+        with_image_decode_cap(Some(64), || decode_image_pixels(&image, 0, OFF))
+            .expect("half raw decode");
+    assert_eq!((half.width(), half.height()), (half_w, half_h));
+    assert_eq!(half.data(), half_rgba.as_slice());
+
+    // Cap 12 is below the 1/8 output (13x10), so the cap post-pass
+    // box-downsamples the scaled decode to 12x9.
+    let fallback = with_image_decode_cap(Some(12), || decode_image(&image, 0, OFF))
+        .expect("fallback cap decode");
+    assert_eq!((fallback.width(), fallback.height()), (12, 9));
+    assert!(fallback.width().max(fallback.height()) <= 12);
+}
+
+#[test]
 fn decode_budget_rejects_huge_declared_images_before_allocation() {
     use super::{decode_image, ImageData};
     // Declared 20000x20000 (1.6 GB RGBA) with a tiny data buffer: the

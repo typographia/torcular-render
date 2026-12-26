@@ -675,9 +675,10 @@ thread_local! {
     /// page-render working set with full-resolution pixmaps nobody needs.
     static IMAGE_CACHE_SKIP: Cell<bool> = const { Cell::new(false) };
     /// When set, decoded images whose largest dimension exceeds the cap are
-    /// box-downsampled to it right after decoding.  Thumbnail rendering
-    /// sets this: a 4000x3000 photograph decodes to 48 MB only to be drawn
-    /// into a 100-pixel sidebar tile otherwise.
+    /// reduced to it while decoding (DCT uses `jpeg-decoder`'s bounded scaled
+    /// IDCT) and any remainder is box-downsampled to the cap.  Thumbnail
+    /// rendering sets this: a 4000x3000 photograph decodes to 48 MB only to be
+    /// drawn into a 100-pixel sidebar tile otherwise.
     static IMAGE_DECODE_CAP: Cell<Option<u32>> = const { Cell::new(None) };
 }
 
@@ -696,6 +697,16 @@ const STRETCH_WEIGHT_CACHE: usize = 512;
 /// Runs `f` with a decoded-image dimension cap (largest dimension, in
 /// pixels).  Applies only to decodes inside `f`; the page-render paths
 /// never set it, so their pixels are unchanged.
+///
+/// DCT images request the finest scaled IDCT whose output axes are both no
+/// larger than the cap (`jpeg-decoder`'s `scale_to_fit`), so the codec
+/// output buffer and conversion transient stay bounded by the cap.  When
+/// even the 1/8 scale exceeds the cap, that small result is box-downsampled
+/// to the cap by [`downsample_pixmap`].  Capped pixels therefore use scaled
+/// IDCT rather than a box filter of the full image: smooth content stays
+/// within a couple of levels of the uncapped render, and hard edges can
+/// differ by scaled-IDCT anti-aliasing steps.  Uncapped and full-resolution
+/// rendering never enters this path and remains byte-identical.
 pub fn with_image_decode_cap<T>(max_dimension: Option<u32>, f: impl FnOnce() -> T) -> T {
     IMAGE_DECODE_CAP.with(|slot| {
         let previous = slot.replace(max_dimension);
@@ -2434,12 +2445,12 @@ pub(crate) fn decode_jpeg(
         // three-component JPEG in jpeg-decoder 0.3.
         decoder.set_color_transform(jpeg_decoder::ColorTransform::RGB);
     }
-    // Thumbnail paths set a decode cap; request it as the target size so
-    // the decoder picks the coarsest IDCT scale (1/1..1/8, libjpeg-style)
-    // whose output still covers the cap 鈥?the 48 MB transient of a
-    // 4000x3000 photograph collapses to the 1/4 or 1/8 coefficient set.
+    // Thumbnail paths set a decode cap; request it as the target bound so
+    // the decoder picks the finest IDCT scale (1/2..1/8) whose dimensions
+    // stay within the cap.  When even 1/8 is larger than the cap the decoder
+    // returns that small image and the cap post-pass downsamples it further.
     if let Some(cap) = cap {
-        let _ = decoder.scale(
+        let _ = decoder.scale_to_fit(
             u16::try_from(cap).unwrap_or(u16::MAX),
             u16::try_from(cap).unwrap_or(u16::MAX),
         );
@@ -2473,7 +2484,7 @@ fn decode_jpeg_with_bands(
         decoder.set_color_transform(jpeg_decoder::ColorTransform::RGB);
     }
     if let Some(cap) = cap {
-        decoder.scale(
+        decoder.scale_to_fit(
             u16::try_from(cap).unwrap_or(u16::MAX),
             u16::try_from(cap).unwrap_or(u16::MAX),
         )?;
