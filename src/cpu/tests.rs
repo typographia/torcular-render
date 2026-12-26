@@ -6550,3 +6550,154 @@ fn large_knockout_groups_match_full_canvas() {
         assert_eq!(first.data(), full.data(), "large knockout A/B");
     }
 }
+
+#[test]
+fn raw_rgb_lut_image_uses_cached_colour_conversions() {
+    let lut = crate::cmyk_icc::RgbLutTransform::parse(&rgb_lut_profile()).expect("parse rgb lut");
+    let colours = [
+        [255u8, 0, 0],
+        [128, 0, 0],
+        [255, 0, 0],
+        [64, 128, 192],
+        [128, 0, 0],
+        [255, 255, 255],
+        [0, 0, 0],
+        [64, 128, 192],
+    ];
+    let mut data = Vec::new();
+    for colour in colours {
+        data.extend_from_slice(&colour);
+    }
+    let image = ImageData {
+        lab: false,
+        width: colours.len() as u32,
+        height: 1,
+        bits_per_component: 8,
+        color_space: ImageColorSpace::Rgb,
+        filter: ImageFilter::Raw,
+        data: Arc::new(data),
+        palette: None,
+        cmyk_palette: None,
+        cmyk_palette_icc: None,
+        palette_icc: None,
+        palette_src: None,
+        mask_ranges: None,
+        decode: None,
+        image_mask: false,
+        smask: None,
+        mask_image: None,
+        matte: None,
+        icc: Some(Arc::new(crate::IccProfile::Rgb(crate::RgbProfile::Lut(
+            lut.clone(),
+        )))),
+        interpolate: false,
+    };
+    let (width, height, rgba) = decode_image_rgba(&image, 1, OFF).expect("decode rgb lut image");
+    assert_eq!((width, height), (colours.len() as u32, 1));
+    for (index, colour) in colours.iter().enumerate() {
+        let want = lut.apply_with_policy(*colour, 1, OFF);
+        assert_eq!(&rgba[index * 4..index * 4 + 3], &want, "pixel {index}");
+        assert_eq!(rgba[index * 4 + 3], 255);
+    }
+    let (_, _, again) = decode_image_rgba(&image, 1, OFF).expect("repeat cached decode");
+    assert_eq!(rgba, again);
+    assert_eq!(lut.apply([128, 0, 0]), [119, 119, 119]);
+}
+
+#[test]
+fn raw_cmyk_icc_image_uses_cached_colour_conversions() {
+    let Ok(data) = std::fs::read("/usr/share/ghostscript/10.06.0/iccprofiles/default_cmyk.icc")
+    else {
+        return;
+    };
+    let profile = crate::cmyk_icc::CmykIccTransform::parse(&data).expect("parse default_cmyk");
+    let fresh = crate::cmyk_icc::CmykIccTransform::parse(&data).expect("parse fresh profile");
+    let colours = [
+        [0u8, 0, 0, 0],
+        [0, 255, 0, 0],
+        [128, 64, 32, 16],
+        [0, 255, 0, 0],
+        [0, 0, 0, 255],
+        [128, 64, 32, 16],
+        [255, 0, 0, 0],
+        [0, 0, 255, 0],
+    ];
+    let mut samples = Vec::new();
+    for colour in colours {
+        samples.extend_from_slice(&colour);
+    }
+    let image = ImageData {
+        lab: false,
+        width: colours.len() as u32,
+        height: 1,
+        bits_per_component: 8,
+        color_space: ImageColorSpace::Cmyk,
+        filter: ImageFilter::Raw,
+        data: Arc::new(samples),
+        palette: None,
+        cmyk_palette: None,
+        cmyk_palette_icc: None,
+        palette_icc: None,
+        palette_src: None,
+        mask_ranges: None,
+        decode: None,
+        image_mask: false,
+        smask: None,
+        mask_image: None,
+        matte: None,
+        icc: Some(Arc::new(crate::IccProfile::Cmyk(profile.clone()))),
+        interpolate: false,
+    };
+    let (_, _, rgba) = decode_image_rgba(&image, 1, OFF).expect("decode cmyk icc image");
+    for (index, colour) in colours.iter().enumerate() {
+        let want = profile.apply_with_policy(*colour, 1, OFF);
+        assert_eq!(&rgba[index * 4..index * 4 + 3], &want, "pixel {index}");
+        assert_eq!(
+            want,
+            fresh.apply_with_policy(*colour, 1, OFF),
+            "fresh profile parity {index}"
+        );
+        assert_eq!(rgba[index * 4 + 3], 255);
+    }
+    let (_, _, again) = decode_image_rgba(&image, 1, OFF).expect("repeat cached decode");
+    assert_eq!(rgba, again);
+}
+
+#[test]
+fn raw_gray_icc_image_uses_cached_table_for_all_byte_values() {
+    let Ok(data) = std::fs::read("/usr/share/ghostscript/10.06.0/iccprofiles/default_gray.icc")
+    else {
+        return;
+    };
+    let profile = crate::icc::GrayTransform::parse(&data).expect("parse default_gray");
+    let samples: Vec<u8> = (0..=255).map(|value| value as u8).collect();
+    let image = ImageData {
+        lab: false,
+        width: 256,
+        height: 1,
+        bits_per_component: 8,
+        color_space: ImageColorSpace::Gray,
+        filter: ImageFilter::Raw,
+        data: Arc::new(samples),
+        palette: None,
+        cmyk_palette: None,
+        cmyk_palette_icc: None,
+        palette_icc: None,
+        palette_src: None,
+        mask_ranges: None,
+        decode: None,
+        image_mask: false,
+        smask: None,
+        mask_image: None,
+        matte: None,
+        icc: Some(Arc::new(crate::IccProfile::Gray(profile.clone()))),
+        interpolate: false,
+    };
+    let (_, _, rgba) = decode_image_rgba(&image, 0, OFF).expect("decode gray icc image");
+    for value in 0..=255u8 {
+        let want = profile.apply_with_policy(value, 0, OFF);
+        let pixel = &rgba[usize::from(value) * 4..usize::from(value) * 4 + 3];
+        assert_eq!(pixel, &want, "gray {value}");
+        assert_eq!(want, profile.apply(value), "apply parity {value}");
+    }
+}
