@@ -5871,3 +5871,272 @@ fn cropped_soft_mask_with_exempt_image_matches_full_canvas() {
         assert_eq!(cropped.data(), full.data());
     }
 }
+
+#[test]
+fn axial_and_radial_shadings_reuse_scratch_without_stale_pixels() {
+    let viewport = Viewport {
+        x: 0.0,
+        y: 0.0,
+        width: 80.0,
+        height: 80.0,
+        scale: 1.0,
+        rotate: 0,
+    };
+    let shading = |kind: crate::ShadingKind, bbox: Rect, extend: [bool; 2]| DrawOp::Shading {
+        bbox,
+        shading: Arc::new(crate::ShadingData {
+            matrix: [1.0, 0.0, 0.0, 1.0, 0.0, 0.0],
+            kind,
+            stops: vec![(0.0, [1.0, 0.0, 0.0, 1.0]), (1.0, [0.0, 0.0, 1.0, 1.0])],
+            extend,
+            background: None,
+            bbox: None,
+            cmyk_stops: None,
+            cmyk_background: None,
+            cmyk_pixels: None,
+            source: None,
+            icc: None,
+        }),
+        flip_y: false,
+        alpha: 1.0,
+        blend: crate::BlendMode::Normal,
+    };
+    let full = DisplayList {
+        ops: vec![shading(
+            crate::ShadingKind::Axial {
+                start: [0.0, 40_000_000.0],
+                end: [80_000_000.0, 40_000_000.0],
+            },
+            Rect::new(0, 0, 80_000_000, 80_000_000),
+            [true, true],
+        )],
+    };
+    let filled = render(&full, &viewport).expect("full axial shading");
+    let filled_left = (40 * filled.width() as usize + 10) * 4;
+    assert!(filled.data()[filled_left] > filled.data()[filled_left + 2]);
+
+    let partial = DisplayList {
+        ops: vec![shading(
+            crate::ShadingKind::Radial {
+                start: [40_000_000.0, 40_000_000.0],
+                start_radius: 0.0,
+                end: [40_000_000.0, 40_000_000.0],
+                end_radius: 15_000_000.0,
+            },
+            Rect::new(20_000_000, 20_000_000, 60_000_000, 60_000_000),
+            [false, false],
+        )],
+    };
+    let first = render(&partial, &viewport).expect("radial shading");
+    let second = render(&partial, &viewport).expect("reused radial shading");
+    assert_eq!(first.data(), second.data());
+    let pixel = |x: usize, y: usize| {
+        let offset = (y * first.width() as usize + x) * 4;
+        first.data()[offset..offset + 4].to_vec()
+    };
+    assert_eq!(pixel(5, 40), vec![255, 255, 255, 255]);
+    assert_eq!(pixel(25, 25), vec![255, 255, 255, 255]);
+    let centre = pixel(40, 40);
+    assert!(centre[0] > 200 && centre[2] < 40, "{centre:?}");
+    let edge = pixel(52, 40);
+    assert!(edge[2] > edge[0], "{edge:?}");
+}
+
+#[test]
+fn tinted_images_reuse_scratch_without_stale_pixels() {
+    let image = |width: u32, height: u32| ImageData {
+        lab: false,
+        width,
+        height,
+        bits_per_component: 8,
+        color_space: ImageColorSpace::Rgb,
+        filter: ImageFilter::Raw,
+        data: Arc::new(vec![200u8; width as usize * height as usize * 3]),
+        palette: None,
+        cmyk_palette: None,
+        cmyk_palette_icc: None,
+        palette_icc: None,
+        palette_src: None,
+        mask_ranges: None,
+        decode: None,
+        image_mask: false,
+        smask: None,
+        mask_image: None,
+        matte: None,
+        icc: None,
+        interpolate: false,
+    };
+    let viewport = Viewport {
+        x: 0.0,
+        y: 0.0,
+        width: 60.0,
+        height: 60.0,
+        scale: 1.0,
+        rotate: 0,
+    };
+    let large = DisplayList {
+        ops: vec![DrawOp::Image {
+            bbox: Rect::new(0, 0, 40_000_000, 40_000_000),
+            image: Arc::new(image(8, 8)),
+            matrix: [40.0, 0.0, 0.0, 40.0, 0.0, 0.0],
+            tint: Some([1.0, 0.0, 0.0, 1.0]),
+            ink: None,
+            intent: 0,
+            bpc: None,
+            alpha: 1.0,
+            blend: crate::BlendMode::Normal,
+        }],
+    };
+    render(&large, &viewport).expect("large tinted image");
+    let small = DisplayList {
+        ops: vec![DrawOp::Image {
+            bbox: Rect::new(25_000_000, 25_000_000, 35_000_000, 35_000_000),
+            image: Arc::new(image(4, 4)),
+            matrix: [10.0, 0.0, 0.0, 10.0, 25.0, 25.0],
+            tint: Some([0.0, 0.0, 1.0, 1.0]),
+            ink: None,
+            intent: 0,
+            bpc: None,
+            alpha: 1.0,
+            blend: crate::BlendMode::Normal,
+        }],
+    };
+    let first = render(&small, &viewport).expect("small tinted image");
+    let second = render(&small, &viewport).expect("reused tinted image");
+    assert_eq!(first.data(), second.data());
+    let pixel = |x: usize, y: usize| {
+        let offset = (y * first.width() as usize + x) * 4;
+        first.data()[offset..offset + 4].to_vec()
+    };
+    assert_eq!(pixel(5, 5), vec![255, 255, 255, 255]);
+    assert_eq!(pixel(30, 30), vec![0, 0, 255, 255]);
+}
+
+fn full_tiling_cell(fill: [f32; 4], cell: f32) -> DisplayList {
+    let extent = (cell * 1_000_000.0).round() as i64;
+    DisplayList {
+        ops: vec![DrawOp::Path {
+            segments: vec![
+                PathSegment::MoveTo(Point::new(0, 0)),
+                PathSegment::LineTo(Point::new(extent, 0)),
+                PathSegment::LineTo(Point::new(extent, extent)),
+                PathSegment::LineTo(Point::new(0, extent)),
+                PathSegment::Close,
+            ],
+            bbox: Rect::new(0, 0, extent, extent),
+            fill: Some(fill),
+            stroke: None,
+            width: 1.0,
+            stroke_style: None,
+            even_odd: false,
+            glyph: None,
+            rect_aa: false,
+            blend: crate::BlendMode::Normal,
+        }],
+    }
+}
+
+#[test]
+fn tiling_patterns_reuse_scratch_without_stale_pixels() {
+    let pattern = |fill: [f32; 4], cell: u32| {
+        let extent = cell as f32;
+        crate::TilingPatternData {
+            cell: Arc::new(full_tiling_cell(fill, extent)),
+            matrix: [1.0, 0.0, 0.0, 1.0, 0.0, 0.0],
+            bbox: [0.0, 0.0, extent, extent],
+            x_step: extent,
+            y_step: extent,
+            colored: true,
+        }
+    };
+    let viewport = Viewport {
+        x: 0.0,
+        y: 0.0,
+        width: 60.0,
+        height: 60.0,
+        scale: 1.0,
+        rotate: 0,
+    };
+    let large = DisplayList {
+        ops: vec![DrawOp::TilingPattern {
+            bbox: Rect::new(0, 0, 60_000_000, 60_000_000),
+            pattern: Arc::new(pattern([1.0, 0.0, 0.0, 1.0], 10)),
+            tint: None,
+            alpha: 1.0,
+            blend: crate::BlendMode::Normal,
+        }],
+    };
+    render(&large, &viewport).expect("large tiling");
+    let small = DisplayList {
+        ops: vec![DrawOp::TilingPattern {
+            bbox: Rect::new(20_000_000, 20_000_000, 40_000_000, 40_000_000),
+            pattern: Arc::new(pattern([0.0, 0.0, 1.0, 1.0], 4)),
+            tint: None,
+            alpha: 1.0,
+            blend: crate::BlendMode::Normal,
+        }],
+    };
+    let first = render(&small, &viewport).expect("small tiling");
+    let second = render(&small, &viewport).expect("reused small tiling");
+    assert_eq!(first.data(), second.data());
+    let pixel = |x: usize, y: usize| {
+        let offset = (y * first.width() as usize + x) * 4;
+        first.data()[offset..offset + 4].to_vec()
+    };
+    assert_eq!(pixel(5, 5), vec![255, 255, 255, 255]);
+    assert_eq!(pixel(35, 35), vec![0, 0, 255, 255]);
+}
+
+#[cfg(feature = "freetype-text")]
+#[test]
+fn freetype_glyph_reuses_scratch_across_draws() {
+    let font = std::fs::read(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../torcular-content/data/fonts/LiberationSans-Regular.ttf"
+    ))
+    .expect("bundled Liberation Sans");
+    let face = Arc::new(font);
+    let gid = torcular_freetype::glyph_index(face.as_slice(), 0, 'A').expect("glyph index");
+    let glyph = |fill: [f32; 4]| {
+        let face = Arc::clone(&face);
+        DrawOp::Glyph {
+            face,
+            face_index: 0,
+            gid,
+            hinted: true,
+            mm_weight: 0,
+            mm_width: 0.0,
+            linear: [16.0, 0.0, 0.0, 16.0],
+            origin: Point::new(10_000_000, 50_000_000),
+            fill,
+            bbox: Rect::new(10_000_000, 20_000_000, 40_000_000, 55_000_000),
+            blend: crate::BlendMode::Normal,
+        }
+    };
+    let viewport = Viewport {
+        x: 0.0,
+        y: 0.0,
+        width: 64.0,
+        height: 64.0,
+        scale: 1.0,
+        rotate: 0,
+    };
+    let red = DisplayList {
+        ops: vec![glyph([1.0, 0.0, 0.0, 1.0])],
+    };
+    let blue = DisplayList {
+        ops: vec![glyph([0.0, 0.0, 1.0, 1.0])],
+    };
+    let red_first = render(&red, &viewport).expect("red glyph");
+    let _blue = render(&blue, &viewport).expect("blue glyph");
+    let red_second = render(&red, &viewport).expect("reused red glyph");
+    assert_eq!(red_first.data(), red_second.data());
+    assert!(red_first
+        .data()
+        .chunks_exact(4)
+        .any(|pixel| pixel[0] > pixel[2]));
+    assert!(_blue
+        .data()
+        .chunks_exact(4)
+        .any(|pixel| pixel[2] > pixel[0]));
+}

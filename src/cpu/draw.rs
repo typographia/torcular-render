@@ -463,6 +463,11 @@ const GLYPH_CACHE_BYTES: usize = 8 * 1024 * 1024;
 type GlyphSourceTable = [[u8; 4]; 256];
 
 thread_local! {
+    /// Reusable FreeType glyph bitmap bytes for the LCD text path.
+    static GLYPH_BITMAP_SCRATCH: RefCell<Vec<u8>> = const { RefCell::new(Vec::new()) };
+}
+
+thread_local! {
     /// Precomputed source bytes by 8-bit coverage for a fill colour.  Text
     /// runs reuse a handful of colours, so this avoids repeating the four
     /// f32 source computations for every glyph pixel.
@@ -1328,89 +1333,102 @@ fn draw_op_inner(
                 // `static_cast<int>(glyph.device_origin_.x * 3) % 3`.
                 let phase = ((device_origin.x * 3.0) as i32) % 3;
                 let mm = (*mm_weight > 0).then_some((*mm_weight, *mm_width));
-                let bitmap = torcular_freetype::glyph_bitmap_mm(
-                    face.as_slice(),
-                    *face_index,
-                    *gid,
-                    glyph_bitmap_matrix(device, viewport.rotate % 180 == 90),
-                    *hinted,
-                    true,
-                    mm,
-                );
-                if let Some(bitmap) = bitmap {
-                    // pdfium renders the glyph as an LCD bitmap and, when
-                    // `normalize` is set (its display default), averages the
-                    // three subpixel channels before the gamma blend.
-                    let w = bitmap.width / 3;
-                    let h = bitmap.rows;
-                    if w > 0 && h > 0 {
-                        if let Some(size) = tiny_skia::IntSize::from_wh(w, h) {
-                            let dx = floor_x as i32 + bitmap.left;
-                            // Column where bitmap column 0 lands in device
-                            // space.  pdfium's `start_col = max(point.x, 0)`
-                            // makes the first visible column special when the
-                            // glyph is clipped against the left edge.
-                            let clipped = dx < 0;
-                            let first = if clipped { (-dx) as u32 } else { 0 };
-                            let average = |offset: usize| -> u8 {
-                                let sum = u16::from(bitmap.data[offset])
-                                    + u16::from(bitmap.data[offset + 1])
-                                    + u16::from(bitmap.data[offset + 2]);
-                                (sum / 3) as u8
-                            };
-                            let mut data = vec![0u8; w as usize * h as usize * 4];
-                            let fill_alpha = (fill[3].clamp(0.0, 1.0) * 255.0).round() as u16;
-                            for row in 0..h as usize {
-                                if row & 15 == 0 && render_cancelled() {
-                                    return Err(RenderError::cancelled());
-                                }
-                                let row_base = row * bitmap.pitch as usize;
-                                // Columns left of `start_col` are clipped; the
-                                // compositor only walks the visible span.
-                                for col in first..w {
-                                    let offset = row_base + col as usize * 3;
-                                    // CFX_RenderDevice::DrawNormalTextHelper:
-                                    // the phase decides which neighbouring
-                                    // subpixels feed the first pixel column and
-                                    // the rest of the run.
-                                    let coverage = if phase == 0 {
-                                        average(offset)
-                                    } else if phase == 1 {
-                                        if col == first {
-                                            if clipped {
-                                                average(offset - 1)
+                GLYPH_BITMAP_SCRATCH.with(|cell| -> Result<(), RenderError> {
+                    let mut glyph_data = cell.borrow_mut();
+                    let bitmap = torcular_freetype::glyph_bitmap_mm_into(
+                        face.as_slice(),
+                        *face_index,
+                        *gid,
+                        glyph_bitmap_matrix(device, viewport.rotate % 180 == 90),
+                        *hinted,
+                        true,
+                        mm,
+                        &mut glyph_data,
+                    );
+                    if let Some(bitmap) = bitmap {
+                        // pdfium renders the glyph as an LCD bitmap and, when
+                        // `normalize` is set (its display default), averages the
+                        // three subpixel channels before the gamma blend.
+                        let w = bitmap.width / 3;
+                        let h = bitmap.rows;
+                        if w > 0 && h > 0 {
+                            if let Some(mut pixmap) = ScratchPixmap::take_uncleared(w, h) {
+                                let dx = floor_x as i32 + bitmap.left;
+                                // Column where bitmap column 0 lands in device
+                                // space.  pdfium's `start_col = max(point.x, 0)`
+                                // makes the first visible column special when the
+                                // glyph is clipped against the left edge.
+                                let clipped = dx < 0;
+                                let first = if clipped { (-dx) as u32 } else { 0 };
+                                let average = |offset: usize| -> u8 {
+                                    let sum = u16::from(bitmap.data[offset])
+                                        + u16::from(bitmap.data[offset + 1])
+                                        + u16::from(bitmap.data[offset + 2]);
+                                    (sum / 3) as u8
+                                };
+                                let fill_alpha = (fill[3].clamp(0.0, 1.0) * 255.0).round() as u16;
+                                {
+                                    let data = pixmap.data_mut();
+                                    let hidden = first.min(w) as usize * 4;
+                                    if hidden > 0 {
+                                        for row in data.chunks_exact_mut(w as usize * 4) {
+                                            row[..hidden].fill(0);
+                                        }
+                                    }
+                                    for row in 0..h as usize {
+                                        if row & 15 == 0 && render_cancelled() {
+                                            return Err(RenderError::cancelled());
+                                        }
+                                        let row_base = row * bitmap.pitch as usize;
+                                        // Columns left of `start_col` are clipped; the
+                                        // compositor only walks the visible span.
+                                        for col in first..w {
+                                            let offset = row_base + col as usize * 3;
+                                            // CFX_RenderDevice::DrawNormalTextHelper:
+                                            // the phase decides which neighbouring
+                                            // subpixels feed the first pixel column and
+                                            // the rest of the run.
+                                            let coverage = if phase == 0 {
+                                                average(offset)
+                                            } else if phase == 1 {
+                                                if col == first {
+                                                    if clipped {
+                                                        average(offset - 1)
+                                                    } else {
+                                                        ((u16::from(bitmap.data[offset])
+                                                            + u16::from(bitmap.data[offset + 1]))
+                                                            / 3)
+                                                            as u8
+                                                    }
+                                                } else {
+                                                    average(offset - 1)
+                                                }
+                                            } else if col == first {
+                                                if clipped {
+                                                    average(offset - 2)
+                                                } else {
+                                                    bitmap.data[offset] / 3
+                                                }
                                             } else {
-                                                ((u16::from(bitmap.data[offset])
-                                                    + u16::from(bitmap.data[offset + 1]))
-                                                    / 3)
-                                                    as u8
-                                            }
-                                        } else {
-                                            average(offset - 1)
+                                                average(offset - 2)
+                                            };
+                                            // CalcAlpha(TextGammaAdjust(coverage),
+                                            // fill_alpha) truncates like pdfium.
+                                            let alpha = (u16::from(TEXT_GAMMA[coverage as usize])
+                                                * fill_alpha
+                                                / 255)
+                                                as f32;
+                                            let alpha = alpha / 255.0;
+                                            let index = (row * w as usize + col as usize) * 4;
+                                            data[index] = (fill[0] * alpha * 255.0).round() as u8;
+                                            data[index + 1] =
+                                                (fill[1] * alpha * 255.0).round() as u8;
+                                            data[index + 2] =
+                                                (fill[2] * alpha * 255.0).round() as u8;
+                                            data[index + 3] = (alpha * 255.0).round() as u8;
                                         }
-                                    } else if col == first {
-                                        if clipped {
-                                            average(offset - 2)
-                                        } else {
-                                            bitmap.data[offset] / 3
-                                        }
-                                    } else {
-                                        average(offset - 2)
-                                    };
-                                    // CalcAlpha(TextGammaAdjust(coverage),
-                                    // fill_alpha) truncates like pdfium.
-                                    let alpha =
-                                        (u16::from(TEXT_GAMMA[coverage as usize]) * fill_alpha
-                                            / 255) as f32;
-                                    let alpha = alpha / 255.0;
-                                    let index = (row * w as usize + col as usize) * 4;
-                                    data[index] = (fill[0] * alpha * 255.0).round() as u8;
-                                    data[index + 1] = (fill[1] * alpha * 255.0).round() as u8;
-                                    data[index + 2] = (fill[2] * alpha * 255.0).round() as u8;
-                                    data[index + 3] = (alpha * 255.0).round() as u8;
+                                    }
                                 }
-                            }
-                            if let Some(pixmap) = tiny_skia::Pixmap::from_vec(data, size) {
                                 let dy = device_origin.y.round() as i32 - bitmap.top;
                                 canvas.draw_pixmap(
                                     dx,
@@ -1427,7 +1445,8 @@ fn draw_op_inner(
                             }
                         }
                     }
-                }
+                    Ok(())
+                })?;
             }
         }
         DrawOp::GlyphPath {
@@ -1590,7 +1609,14 @@ fn draw_op_inner(
             {
                 let tinted = match tint.as_ref() {
                     Some(tint) => {
-                        let mut pixmap = (*base).clone();
+                        let Some(mut pixmap) =
+                            ScratchPixmap::take_uncleared(base.width(), base.height())
+                        else {
+                            return Err(RenderError {
+                                message: "cannot allocate a tinted image".to_string(),
+                            });
+                        };
+                        pixmap.data_mut().copy_from_slice(base.data());
                         let red = (tint[0].clamp(0.0, 1.0) * 255.0).round() as u8;
                         let green = (tint[1].clamp(0.0, 1.0) * 255.0).round() as u8;
                         let blue = (tint[2].clamp(0.0, 1.0) * 255.0).round() as u8;
@@ -1626,7 +1652,10 @@ fn draw_op_inner(
                     }
                     None => None,
                 };
-                let pixmap: &Pixmap = tinted.as_ref().unwrap_or_else(|| base.as_ref());
+                let pixmap: &Pixmap = match tinted.as_ref() {
+                    Some(tinted) => tinted.pixmap(),
+                    None => base.as_ref(),
+                };
                 let opacity = if tint.is_some() {
                     1.0
                 } else {
@@ -1983,7 +2012,7 @@ fn draw_op_inner(
             if u64::from(cell_w) * u64::from(cell_h) > PDFIUM_STRETCH_MAX_PIXELS {
                 return Ok(());
             }
-            let Some(mut cell) = Pixmap::new(cell_w, cell_h) else {
+            let Some(mut cell) = ScratchPixmap::take(cell_w, cell_h) else {
                 return Ok(());
             };
             {
@@ -2132,9 +2161,10 @@ fn draw_op_inner(
             if screen_w == 0 || screen_h == 0 {
                 return Ok(());
             }
-            let mut screen = Pixmap::new(screen_w, screen_h).ok_or_else(|| RenderError {
-                message: "cannot allocate a tiling pattern".to_string(),
-            })?;
+            let mut screen =
+                ScratchPixmap::take(screen_w, screen_h).ok_or_else(|| RenderError {
+                    message: "cannot allocate a tiling pattern".to_string(),
+                })?;
             {
                 let mut screen_canvas = screen.as_mut();
                 let mut tile_count = 0i64;
@@ -2333,7 +2363,7 @@ fn draw_op_inner(
                 .min(canvas.height() as f32) as i32;
             let width = (max_x - min_x).max(0) as u32;
             let height = (max_y - min_y).max(0) as u32;
-            let Some(mut pixels) = Pixmap::new(width, height) else {
+            let Some(mut pixels) = ScratchPixmap::take(width, height) else {
                 return Ok(());
             };
 
@@ -2580,9 +2610,10 @@ fn draw_op_inner(
             };
             let local = if let Some((x, y, width, height)) = target {
                 let offset_transform = translate_region_transform(transform, (x, y, width, height));
-                let mut mask_pixmap = Pixmap::new(width, height).ok_or_else(|| RenderError {
-                    message: "cannot allocate a soft mask".to_string(),
-                })?;
+                let mut mask_pixmap =
+                    ScratchPixmap::take(width, height).ok_or_else(|| RenderError {
+                        message: "cannot allocate a soft mask".to_string(),
+                    })?;
                 if *luminance {
                     // pdfium clears the luminosity mask bitmap to /BC before
                     // rendering the mask group; /BC defaults to opaque black
@@ -2668,7 +2699,7 @@ fn draw_op_inner(
                 let local = local.as_ref().expect("target implies a built mask");
                 let (x, y, width, height) = region;
                 let offset_transform = translate_region_transform(transform, (x, y, width, height));
-                let mut temp = Pixmap::new(width, height).ok_or_else(|| RenderError {
+                let mut temp = ScratchPixmap::take(width, height).ok_or_else(|| RenderError {
                     message: "cannot allocate a soft-masked group".to_string(),
                 })?;
                 {
@@ -2736,7 +2767,7 @@ fn draw_op_inner(
                 None => (0, 0, canvas.width(), canvas.height(), transform),
             };
             let allocate = |what: &str| {
-                Pixmap::new(group_width, group_height).ok_or_else(|| RenderError {
+                ScratchPixmap::take(group_width, group_height).ok_or_else(|| RenderError {
                     message: format!("cannot allocate a {what}"),
                 })
             };
@@ -2893,7 +2924,7 @@ fn draw_op_inner(
                 None => (0, 0, canvas.width(), canvas.height(), transform),
             };
             let allocate = |what: &str| {
-                Pixmap::new(group_width, group_height).ok_or_else(|| RenderError {
+                ScratchPixmap::take(group_width, group_height).ok_or_else(|| RenderError {
                     message: format!("cannot allocate a {what}"),
                 })
             };
@@ -2957,7 +2988,7 @@ fn draw_op_inner(
                 return Ok(());
             }
             let offset_transform = translate_region_transform(transform, region);
-            let mut pattern = Pixmap::new(width, height).ok_or_else(|| RenderError {
+            let mut pattern = ScratchPixmap::take(width, height).ok_or_else(|| RenderError {
                 message: "cannot allocate a pattern stencil".to_string(),
             })?;
             {
@@ -2971,9 +3002,10 @@ fn draw_op_inner(
                     None,
                 )?;
             }
-            let mut mask_pixmap = Pixmap::new(width, height).ok_or_else(|| RenderError {
-                message: "cannot allocate a stencil mask".to_string(),
-            })?;
+            let mut mask_pixmap =
+                ScratchPixmap::take(width, height).ok_or_else(|| RenderError {
+                    message: "cannot allocate a stencil mask".to_string(),
+                })?;
             {
                 let mut mask_canvas = mask_pixmap.as_mut();
                 let image_transform = image_device_transform(
@@ -3237,7 +3269,7 @@ fn draw_op_inner(
                             None => None,
                         }
                     } else if let Some(clip_stroke) = stroke {
-                        let mut band = Pixmap::new(width, height).ok_or_else(|| {
+                        let mut band = ScratchPixmap::take(width, height).ok_or_else(|| {
                             if render_cancelled() {
                                 RenderError::cancelled()
                             } else {
@@ -3261,16 +3293,32 @@ fn draw_op_inner(
                             offset_transform,
                             None,
                         );
-                        let mut local =
-                            Mask::from_pixmap(band.as_ref(), tiny_skia::MaskType::Alpha);
+                        let Some(mut local) = take_mask_scratch(width, height) else {
+                            return Err(if render_cancelled() {
+                                RenderError::cancelled()
+                            } else {
+                                RenderError {
+                                    message: "cannot allocate a cropped clip mask".to_string(),
+                                }
+                            });
+                        };
+                        for (destination, pixel) in local
+                            .data_mut()
+                            .iter_mut()
+                            .zip(band.data().as_chunks::<4>().0)
+                        {
+                            *destination = pixel[3];
+                        }
                         if let Some(parent) = mask {
                             if !limit_mask_to_region(&mut local, parent, region, || {
                                 render_cancelled()
                             }) {
+                                return_mask_scratch(local);
                                 return Err(RenderError::cancelled());
                             }
                         }
-                        Some(local)
+                        scratch = Some(local);
+                        None
                     } else {
                         let Some(mut local) = take_mask_scratch(width, height) else {
                             return Err(if render_cancelled() {
@@ -3397,11 +3445,9 @@ fn draw_op_inner(
                     // stroked path (`SetClip_PathStroke`, cpdf_renderstatus.cpp
                     // `ClipPattern`), so the clip is the stroke band rather than
                     // the filled path.
-                    let mut band =
-                        Pixmap::new(canvas.width(), canvas.height()).ok_or_else(|| {
-                            RenderError {
-                                message: "cannot allocate a stroke clip mask".to_string(),
-                            }
+                    let mut band = ScratchPixmap::take(canvas.width(), canvas.height())
+                        .ok_or_else(|| RenderError {
+                            message: "cannot allocate a stroke clip mask".to_string(),
                         })?;
                     let mut paint = Paint::default();
                     paint.set_color(Color::WHITE);
@@ -3415,7 +3461,13 @@ fn draw_op_inner(
                         transform,
                         None,
                     );
-                    *local = Mask::from_pixmap(band.as_ref(), tiny_skia::MaskType::Alpha);
+                    for (destination, pixel) in local
+                        .data_mut()
+                        .iter_mut()
+                        .zip(band.data().as_chunks::<4>().0)
+                    {
+                        *destination = pixel[3];
+                    }
                 } else if let Some(device_rect) = device_rect {
                     let mut builder = PathBuilder::new();
                     builder.move_to(device_rect.left(), device_rect.top());

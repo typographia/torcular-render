@@ -1123,6 +1123,9 @@ pub(crate) fn decode_image_cmyk_ink(
             }
             let settings = hayro_jpeg2000::DecodeSettings::default();
             let jpx = hayro_jpeg2000::Image::new(image.data.as_slice(), &settings).ok()?;
+            if render_cancelled() {
+                return None;
+            }
             if jpx.has_alpha() || jpx.color_space().num_channels() != 4 {
                 return None;
             }
@@ -1423,12 +1426,12 @@ pub(crate) fn decode_image_cached(
 pub const IMAGE_DECODE_BUDGET_BYTES: u64 = 256 * 1024 * 1024;
 
 /// Pixel-area cap: 64M pixels, i.e. exactly the RGBA size of
-/// [`IMAGE_DECODE_BUDGET_BYTES`].  jpeg-decoder has no scaled IDCT, so a
-/// hi-res scan (bug_898443's 5100x6600 RGB page image) has to be decoded
-/// whole; capping at 32M dropped that page to white even though pdfium and
-/// the checked-in golden draw it.  The byte budget remains the primary
-/// guard; this cap only bounds decoder transients for wide component
-/// formats (CMYK32 doubles the transient).
+/// [`IMAGE_DECODE_BUDGET_BYTES`].  A hi-res scan (bug_898443's 5100x6600 RGB
+/// page image) still produces a full RGBA bitmap in the caller even though
+/// the staged DCT path bounds decoder transients; capping at 32M dropped
+/// that page to white even though pdfium and the checked-in golden draw it.
+/// The byte budget remains the primary guard; this cap only bounds decoder
+/// transients for wide component formats (CMYK32 doubles the transient).
 pub const IMAGE_DECODE_MAX_PIXELS: u64 = 64 << 20;
 
 pub(crate) static OVERSIZED_IMAGES: std::sync::atomic::AtomicU64 =
@@ -2295,15 +2298,22 @@ pub(crate) fn decode_ccitt_bits(
         }
         row_index += 1;
     };
-    fax::decoder::decode_g4(
-        image.data.iter().copied(),
-        width as u16,
-        Some(height as u16),
-        &mut line,
-    )?;
-    if cancelled || render_cancelled() {
+    let mut source = image.data.iter().copied();
+    let mut cancelled_input = false;
+    let mut bytes_until_cancel_check = 0u8;
+    let mut input = std::iter::from_fn(|| {
+        if bytes_until_cancel_check == 0 && render_cancelled() {
+            cancelled_input = true;
+            return None;
+        }
+        bytes_until_cancel_check = bytes_until_cancel_check.wrapping_add(1) & 63;
+        source.next()
+    });
+    let result = fax::decoder::decode_g4(&mut input, width as u16, Some(height as u16), &mut line);
+    if cancelled_input || cancelled || render_cancelled() {
         return None;
     }
+    result?;
     if black_is_1 {
         for chunk in out.chunks_mut(CANCEL_PIXELS_PER_CHECK) {
             if render_cancelled() {
@@ -2335,6 +2345,7 @@ pub(crate) fn decode_jpeg(
         return None;
     }
     let mut decoder = jpeg_decoder::Decoder::new(std::io::Cursor::new(data));
+    decoder.set_cancel_callback(render_cancelled);
     if raw_components {
         // A Lab image stores L/a/b in the three JPEG components; converting
         // them as YCbCr would corrupt the samples before the Lab transform.
@@ -2359,6 +2370,46 @@ pub(crate) fn decode_jpeg(
     }
     let info = decoder.info()?;
     Some((pixels, info.width, info.height, info.pixel_format))
+}
+
+/// Micro-batch height used when staging DCT output in bands.
+const DCT_BAND_ROWS: u16 = 64;
+
+/// Large images use the vendored decoder's row-band path: MCU-row strips
+/// are IDCT'd into a rolling window and converted to RGBA band by band, so
+/// no full-size component plane or codec output buffer is materialised.
+const DCT_STAGED_MIN_PIXELS: u64 = 1 << 20;
+
+fn decode_jpeg_with_bands(
+    data: &[u8],
+    cap: Option<u32>,
+    raw_components: bool,
+    band_rows: u16,
+    mut visit: impl FnMut(jpeg_decoder::Band<'_>, u16, u16, jpeg_decoder::PixelFormat) -> bool,
+) -> Result<(u16, u16, jpeg_decoder::PixelFormat), jpeg_decoder::Error> {
+    let mut decoder = jpeg_decoder::Decoder::new(std::io::Cursor::new(data));
+    decoder.set_cancel_callback(render_cancelled);
+    if raw_components {
+        decoder.set_color_transform(jpeg_decoder::ColorTransform::RGB);
+    }
+    if let Some(cap) = cap {
+        decoder.scale(
+            u16::try_from(cap).unwrap_or(u16::MAX),
+            u16::try_from(cap).unwrap_or(u16::MAX),
+        )?;
+    } else {
+        decoder.read_info()?;
+    }
+    let info = decoder
+        .info()
+        .ok_or_else(|| jpeg_decoder::Error::Format("JPEG info missing after header".to_owned()))?;
+    decoder.decode_with_bands(band_rows, |band| {
+        visit(band, info.width, info.height, info.pixel_format)
+    })?;
+    let info = decoder
+        .info()
+        .ok_or_else(|| jpeg_decoder::Error::Format("JPEG info missing after decode".to_owned()))?;
+    Ok((info.width, info.height, info.pixel_format))
 }
 
 /// Some writers leave a bogus 65535 height in the JPEG SOF while the PDF
@@ -2444,6 +2495,37 @@ pub(crate) fn decode_dct_image_rgba(
         return None;
     }
     let cap = image_decode_cap();
+    let declared_pixels = u64::from(image.width) * u64::from(image.height);
+    if declared_pixels >= DCT_STAGED_MIN_PIXELS {
+        match decode_dct_rgba_staged(image, image.data.as_slice(), cap, intent, bpc) {
+            Ok((width, height, rgba)) => {
+                return Some((u32::from(width), u32::from(height), rgba));
+            }
+            Err(jpeg_decoder::Error::Cancelled) => return None,
+            Err(jpeg_decoder::Error::Unsupported(_)) => {}
+            Err(_) => {
+                if let (Ok(width), Ok(height)) =
+                    (u16::try_from(image.width), u16::try_from(image.height))
+                {
+                    if let Some(patched) =
+                        patch_jpeg_dimensions(image.data.as_slice(), width, height)
+                    {
+                        match decode_dct_rgba_staged(image, &patched, cap, intent, bpc) {
+                            Ok((width, height, rgba)) => {
+                                return Some((u32::from(width), u32::from(height), rgba));
+                            }
+                            Err(jpeg_decoder::Error::Cancelled) => return None,
+                            Err(jpeg_decoder::Error::Unsupported(_)) => {}
+                            Err(_) => {}
+                        }
+                    }
+                }
+                if render_cancelled() {
+                    return None;
+                }
+            }
+        }
+    }
     let (pixels, width, height, pixel_format) = decode_jpeg(image.data.as_slice(), cap, image.lab)
         .or_else(|| {
             let width = u16::try_from(image.width).ok()?;
@@ -2451,12 +2533,61 @@ pub(crate) fn decode_dct_image_rgba(
             let patched = patch_jpeg_dimensions(image.data.as_slice(), width, height)?;
             decode_jpeg(&patched, cap, image.lab)
         })?;
+    let adobe = matches!(pixel_format, jpeg_decoder::PixelFormat::CMYK32)
+        && jpeg_has_adobe_marker(image.data.as_slice());
     let mut rgba = Vec::with_capacity(width as usize * height as usize * 4);
+    if !append_dct_rgba_band(image, &pixels, pixel_format, adobe, intent, bpc, &mut rgba) {
+        return None;
+    }
+    Some((u32::from(width), u32::from(height), rgba))
+}
+
+fn decode_dct_rgba_staged(
+    image: &ImageData,
+    data: &[u8],
+    cap: Option<u32>,
+    intent: u8,
+    bpc: Bpc,
+) -> Result<(u16, u16, Vec<u8>), jpeg_decoder::Error> {
+    let adobe = jpeg_has_adobe_marker(data);
+    let mut rgba = Vec::new();
+    let mut reserved = false;
+    let (width, height, _) = decode_jpeg_with_bands(
+        data,
+        cap,
+        image.lab,
+        DCT_BAND_ROWS,
+        |band, width, height, format| {
+            if !reserved {
+                rgba.reserve(width as usize * height as usize * 4);
+                reserved = true;
+            }
+            if render_cancelled() {
+                return false;
+            }
+            append_dct_rgba_band(image, band.data, format, adobe, intent, bpc, &mut rgba)
+        },
+    )?;
+    Ok((width, height, rgba))
+}
+
+fn append_dct_rgba_band(
+    image: &ImageData,
+    pixels: &[u8],
+    pixel_format: jpeg_decoder::PixelFormat,
+    adobe: bool,
+    intent: u8,
+    bpc: Bpc,
+    rgba: &mut Vec<u8>,
+) -> bool {
+    if render_cancelled() {
+        return false;
+    }
     match pixel_format {
         jpeg_decoder::PixelFormat::L8 => {
             for (chunk_index, chunk) in pixels.chunks(CANCEL_PIXELS_PER_CHECK).enumerate() {
                 if chunk_index != 0 && render_cancelled() {
-                    return None;
+                    return false;
                 }
                 for &value in chunk {
                     rgba.extend_from_slice(&[value, value, value, 255]);
@@ -2466,7 +2597,7 @@ pub(crate) fn decode_dct_image_rgba(
         jpeg_decoder::PixelFormat::RGB24 => {
             for (chunk_index, chunk) in pixels.chunks(3 * CANCEL_PIXELS_PER_CHECK).enumerate() {
                 if chunk_index != 0 && render_cancelled() {
-                    return None;
+                    return false;
                 }
                 for pixel in chunk.chunks_exact(3) {
                     rgba.extend_from_slice(&[pixel[0], pixel[1], pixel[2], 255]);
@@ -2479,10 +2610,9 @@ pub(crate) fn decode_dct_image_rgba(
             // that, libjpeg_scanline_decoder.cpp:119).  jpeg-decoder returns
             // the raw bytes on the ColorTransform::RGB path we use, so undo
             // the inversion here before the CMYK -> RGB conversion.
-            let adobe = jpeg_has_adobe_marker(image.data.as_slice());
             for (chunk_index, chunk) in pixels.chunks(4 * CANCEL_PIXELS_PER_CHECK).enumerate() {
                 if chunk_index != 0 && render_cancelled() {
-                    return None;
+                    return false;
                 }
                 for pixel in chunk.chunks_exact(4) {
                     let (c, m, y, k) = if adobe {
@@ -2500,9 +2630,9 @@ pub(crate) fn decode_dct_image_rgba(
                 }
             }
         }
-        jpeg_decoder::PixelFormat::L16 => return None,
+        jpeg_decoder::PixelFormat::L16 => return false,
     }
-    Some((u32::from(width), u32::from(height), rgba))
+    true
 }
 
 pub(crate) fn decode_jbig2_image_rgba(
@@ -2613,6 +2743,9 @@ pub(crate) fn decode_jbig2_image_rgba(
     if width == 0 || height == 0 {
         return None;
     }
+    if render_cancelled() {
+        return None;
+    }
     let mut decoder = GrayDecoder {
         data: vec![255; width as usize * height as usize],
         position: 0,
@@ -2685,6 +2818,9 @@ pub(crate) fn decode_jpx_image_rgba(
     }
     let settings = hayro_jpeg2000::DecodeSettings::default();
     let jpx = hayro_jpeg2000::Image::new(image.data.as_slice(), &settings).ok()?;
+    if render_cancelled() {
+        return None;
+    }
     let width = jpx.width();
     let height = jpx.height();
     let components = jpx.color_space().num_channels() as usize;

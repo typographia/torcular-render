@@ -198,6 +198,88 @@ pub(crate) fn return_mask_scratch(mask: Mask) {
     });
 }
 
+thread_local! {
+    /// Reusable zeroed RGBA buffers for single-operation scratch pixmaps
+    /// (shadings, glyph rasters, tinted images, tiling cells and temporary
+    /// layers).  Nested draws take and return buffers in LIFO order.
+    static PIXMAP_SCRATCH: RefCell<Vec<Vec<u8>>> = const { RefCell::new(Vec::new()) };
+}
+
+const PIXMAP_SCRATCH_MAX_BUFFER: usize = 16 * 1024 * 1024;
+const PIXMAP_SCRATCH_MAX_RETAINED: usize = 24 * 1024 * 1024;
+const PIXMAP_SCRATCH_MAX_ENTRIES: usize = 8;
+
+/// RAII handle to a zeroed, pooled offscreen pixmap.  Dropping it returns
+/// the allocation to the thread's scratch pool for the next draw.
+pub(crate) struct ScratchPixmap {
+    pixmap: Option<Pixmap>,
+}
+
+impl ScratchPixmap {
+    pub(crate) fn take(width: u32, height: u32) -> Option<Self> {
+        let mut pixmap = Self::take_uncleared(width, height)?;
+        pixmap.data_mut().fill(0);
+        Some(pixmap)
+    }
+
+    /// Takes a pooled buffer without clearing it.  The caller must overwrite
+    /// every byte before the pixmap is drawn.
+    pub(crate) fn take_uncleared(width: u32, height: u32) -> Option<Self> {
+        let size = IntSize::from_wh(width, height)?;
+        let len = (width as usize)
+            .checked_mul(height as usize)?
+            .checked_mul(4)?;
+        let mut data = PIXMAP_SCRATCH
+            .with(|pool| pool.borrow_mut().pop())
+            .unwrap_or_default();
+        data.resize(len, 0);
+        Some(Self {
+            pixmap: Some(Pixmap::from_vec(data, size)?),
+        })
+    }
+
+    pub(crate) fn pixmap(&self) -> &Pixmap {
+        self.pixmap.as_ref().expect("scratch pixmap is live")
+    }
+}
+
+impl std::ops::Deref for ScratchPixmap {
+    type Target = Pixmap;
+
+    fn deref(&self) -> &Pixmap {
+        self.pixmap()
+    }
+}
+
+impl std::ops::DerefMut for ScratchPixmap {
+    fn deref_mut(&mut self) -> &mut Pixmap {
+        self.pixmap.as_mut().expect("scratch pixmap is live")
+    }
+}
+
+impl Drop for ScratchPixmap {
+    fn drop(&mut self) {
+        let Some(pixmap) = self.pixmap.take() else {
+            return;
+        };
+        let data = pixmap.take();
+        if data.capacity() > PIXMAP_SCRATCH_MAX_BUFFER {
+            return;
+        }
+        PIXMAP_SCRATCH.with(|pool| {
+            let mut pool = pool.borrow_mut();
+            if pool.len() >= PIXMAP_SCRATCH_MAX_ENTRIES {
+                return;
+            }
+            let retained: usize = pool.iter().map(Vec::capacity).sum();
+            if retained.saturating_add(data.capacity()) > PIXMAP_SCRATCH_MAX_RETAINED {
+                return;
+            }
+            pool.push(data);
+        });
+    }
+}
+
 pub(crate) fn take_clip_buffers(width: u32, height: u32) -> Option<(Pixmap, Mask)> {
     let pixels = (width as usize)
         .checked_mul(height as usize)?
