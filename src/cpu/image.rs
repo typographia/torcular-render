@@ -2587,7 +2587,8 @@ pub(crate) fn decode_dct_image_rgba(
     }
     let cap = image_decode_cap();
     let declared_pixels = u64::from(image.width) * u64::from(image.height);
-    if declared_pixels >= DCT_STAGED_MIN_PIXELS {
+    let high_precision = jpeg_precision(image.data.as_slice()).filter(|precision| *precision > 8);
+    if high_precision.is_none() && declared_pixels >= DCT_STAGED_MIN_PIXELS {
         match decode_dct_rgba_staged(image, image.data.as_slice(), cap, intent, bpc) {
             Ok((width, height, rgba)) => {
                 return Some((u32::from(width), u32::from(height), rgba));
@@ -2627,10 +2628,126 @@ pub(crate) fn decode_dct_image_rgba(
     let adobe = matches!(pixel_format, jpeg_decoder::PixelFormat::CMYK32)
         && jpeg_has_adobe_marker(image.data.as_slice());
     let mut rgba = Vec::with_capacity(width as usize * height as usize * 4);
-    if !append_dct_rgba_band(image, &pixels, pixel_format, adobe, intent, bpc, &mut rgba) {
+    let appended = if let Some(precision) = high_precision {
+        append_dct_high_precision_rgba(
+            image,
+            &pixels,
+            pixel_format,
+            adobe,
+            intent,
+            bpc,
+            precision,
+            &mut rgba,
+        )
+    } else {
+        append_dct_rgba_band(image, &pixels, pixel_format, adobe, intent, bpc, &mut rgba)
+    };
+    if !appended {
         return None;
     }
     Some((u32::from(width), u32::from(height), rgba))
+}
+
+fn jpeg_precision(data: &[u8]) -> Option<u8> {
+    let mut index = 2usize;
+    while index + 4 <= data.len() {
+        if data[index] != 0xFF {
+            index += 1;
+            continue;
+        }
+        let marker = data[index + 1];
+        index += 2;
+        if marker == 0xD8 || marker == 0xD9 || (0xD0..=0xD7).contains(&marker) || marker == 0x01 {
+            continue;
+        }
+        if marker == 0xDA || index + 2 > data.len() {
+            break;
+        }
+        let length = usize::from(u16::from_be_bytes([data[index], data[index + 1]]));
+        if length < 2 || index + length > data.len() {
+            break;
+        }
+        if matches!(
+            marker,
+            0xC0 | 0xC1 | 0xC2 | 0xC3 | 0xC5 | 0xC6 | 0xC7 | 0xC9 | 0xCA | 0xCB | 0xCD | 0xCE | 0xCF
+        ) {
+            return data.get(index + 2).copied();
+        }
+        index += length;
+    }
+    None
+}
+
+fn append_dct_high_precision_rgba(
+    image: &ImageData,
+    pixels: &[u8],
+    pixel_format: jpeg_decoder::PixelFormat,
+    adobe: bool,
+    intent: u8,
+    bpc: Bpc,
+    precision: u8,
+    rgba: &mut Vec<u8>,
+) -> bool {
+    if render_cancelled() {
+        return false;
+    }
+    let channels = match pixel_format {
+        jpeg_decoder::PixelFormat::L16 => 1usize,
+        jpeg_decoder::PixelFormat::RGB24 => 3usize,
+        jpeg_decoder::PixelFormat::CMYK32 => 4usize,
+        _ => return false,
+    };
+    let stride = channels * 2;
+    if !pixels.len().is_multiple_of(stride) {
+        return false;
+    }
+    let shift = precision.saturating_sub(8) as u32;
+    let sample = |bytes: &[u8], channel: usize| -> u8 {
+        let offset = channel * 2;
+        let value = u32::from(u16::from_ne_bytes([bytes[offset], bytes[offset + 1]]));
+        (value >> shift).min(255) as u8
+    };
+    for (chunk_index, chunk) in pixels.chunks(stride * CANCEL_PIXELS_PER_CHECK).enumerate() {
+        if chunk_index != 0 && render_cancelled() {
+            return false;
+        }
+        for pixel in chunk.chunks_exact(stride) {
+            match channels {
+                1 => {
+                    let gray = sample(pixel, 0);
+                    rgba.extend_from_slice(&[gray, gray, gray, 255]);
+                }
+                3 => {
+                    rgba.extend_from_slice(&[
+                        sample(pixel, 0),
+                        sample(pixel, 1),
+                        sample(pixel, 2),
+                        255,
+                    ]);
+                }
+                _ => {
+                    let (c, m, y, k) = if adobe {
+                        (
+                            255 - sample(pixel, 0),
+                            255 - sample(pixel, 1),
+                            255 - sample(pixel, 2),
+                            255 - sample(pixel, 3),
+                        )
+                    } else {
+                        (
+                            sample(pixel, 0),
+                            sample(pixel, 1),
+                            sample(pixel, 2),
+                            sample(pixel, 3),
+                        )
+                    };
+                    let rgb = cmyk_rgb(image, [c, m, y, k], intent, bpc);
+                    rgba.extend_from_slice(&[rgb[0], rgb[1], rgb[2], 255]);
+                }
+            }
+        }
+    }
+    true
 }
 
 fn decode_dct_rgba_staged(
