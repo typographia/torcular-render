@@ -2588,6 +2588,7 @@ pub(crate) fn decode_dct_image_rgba(
     let cap = image_decode_cap();
     let declared_pixels = u64::from(image.width) * u64::from(image.height);
     let high_precision = jpeg_precision(image.data.as_slice()).filter(|precision| *precision > 8);
+    let decode_cap = if high_precision.is_some() { None } else { cap };
     if high_precision.is_none() && declared_pixels >= DCT_STAGED_MIN_PIXELS {
         match decode_dct_rgba_staged(image, image.data.as_slice(), cap, intent, bpc) {
             Ok((width, height, rgba)) => {
@@ -2618,12 +2619,12 @@ pub(crate) fn decode_dct_image_rgba(
             }
         }
     }
-    let (pixels, width, height, pixel_format) = decode_jpeg(image.data.as_slice(), cap, image.lab)
-        .or_else(|| {
+    let (pixels, width, height, pixel_format) =
+        decode_jpeg(image.data.as_slice(), decode_cap, image.lab).or_else(|| {
             let width = u16::try_from(image.width).ok()?;
             let height = u16::try_from(image.height).ok()?;
             let patched = patch_jpeg_dimensions(image.data.as_slice(), width, height)?;
-            decode_jpeg(&patched, cap, image.lab)
+            decode_jpeg(&patched, decode_cap, image.lab)
         })?;
     let adobe = matches!(pixel_format, jpeg_decoder::PixelFormat::CMYK32)
         && jpeg_has_adobe_marker(image.data.as_slice());
@@ -2644,6 +2645,18 @@ pub(crate) fn decode_dct_image_rgba(
     };
     if !appended {
         return None;
+    }
+    if high_precision.is_some() {
+        if let (Some(cap), Some(_)) = (cap, high_precision) {
+            if u32::from(width).max(u32::from(height)) > cap {
+                let pixmap = Pixmap::from_vec(
+                    rgba,
+                    IntSize::from_wh(u32::from(width), u32::from(height))?,
+                )?;
+                let small = downsample_pixmap(&pixmap, cap)?;
+                return Some((small.width(), small.height(), small.data().to_vec()));
+            }
+        }
     }
     Some((u32::from(width), u32::from(height), rgba))
 }
