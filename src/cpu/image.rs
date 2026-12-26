@@ -2721,7 +2721,19 @@ fn append_dct_rgba_band(
                 }
             }
         }
-        jpeg_decoder::PixelFormat::L16 => return false,
+        jpeg_decoder::PixelFormat::L16 => {
+            // Lossless 16-bit samples come out as native-endian u16 grayscale.
+            for (chunk_index, chunk) in pixels.chunks(2 * CANCEL_PIXELS_PER_CHECK).enumerate() {
+                if chunk_index != 0 && render_cancelled() {
+                    return false;
+                }
+                for sample in chunk.chunks_exact(2) {
+                    let value = u16::from_ne_bytes([sample[0], sample[1]]);
+                    let gray = (value >> 8) as u8;
+                    rgba.extend_from_slice(&[gray, gray, gray, 255]);
+                }
+            }
+        }
     }
     true
 }
