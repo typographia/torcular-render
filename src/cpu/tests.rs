@@ -2117,6 +2117,38 @@ fn ccitt_group3_rows_decode_with_and_without_eol() {
     assert_eq!(flipped[1], ".#.#.#.#");
 }
 
+#[test]
+fn ccitt_group3_mixed_rows_decode_1d_and_2d_lines() {
+    let image = ImageData {
+        lab: false,
+        width: 8,
+        height: 3,
+        bits_per_component: 1,
+        color_space: ImageColorSpace::Gray,
+        filter: ImageFilter::Ccitt {
+            k: 1,
+            columns: 8,
+            black_is_1: false,
+        },
+        data: Arc::new(vec![0x00, 0x1c, 0xc0, 0x05, 0x00, 0x11, 0x35, 0x14]),
+        palette: None,
+        cmyk_palette: None,
+        cmyk_palette_icc: None,
+        palette_icc: None,
+        palette_src: None,
+        mask_ranges: None,
+        decode: None,
+        image_mask: false,
+        smask: None,
+        mask_image: None,
+        matte: None,
+        icc: None,
+        interpolate: false,
+    };
+    let bits = crate::cpu::image::decode_ccitt_bits(&image, 1, 8, false).expect("decodes");
+    assert_eq!(bits, vec![0xff, 0xff, 0x00]);
+}
+
 /// Malformed Group 3 bytes draw nothing rather than painting the compressed
 /// payload as samples.
 #[test]
