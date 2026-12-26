@@ -5,9 +5,11 @@
 //! it without introducing a module cycle.
 
 use crate::DrawOp;
-use tiny_skia::{IntSize, Mask, Pixmap, PixmapMut, PixmapRef, Transform};
+use tiny_skia::{Mask, PixmapMut, PixmapRef, Transform};
 use torcular_display::ClipStroke;
 use torcular_layout::Rect;
+
+use super::{ScratchMask, ScratchPixmap};
 
 /// Device-space rectangle `(x, y, width, height)` used to skip operations
 /// that cannot touch a tile.
@@ -303,9 +305,9 @@ pub(crate) fn stroke_clip_device_region(
 }
 
 /// Turns a known device region into the buffer region a temporary layer
-/// should use: empty regions stay empty (nothing to allocate), regions that
-/// cover almost the whole canvas keep the canvas rectangle, and small ones
-/// stay cropped.
+/// should use: empty regions stay empty (nothing to allocate), larger ones
+/// crop to the exact device bbox instead of allocating full-canvas buffers,
+/// and an exact full canvas keeps its rectangle.
 pub(crate) fn bounded_layer_region(
     region: (i32, i32, u32, u32),
     width: u32,
@@ -318,12 +320,7 @@ pub(crate) fn bounded_layer_region(
     if full_canvas_layers_forced() {
         return (0, 0, width, height);
     }
-    let full = region.0 == 0 && region.1 == 0 && region.2 == width && region.3 == height;
-    let area = u64::from(region.2) * u64::from(region.3);
-    let canvas_area = u64::from(width) * u64::from(height);
-    if full || area.saturating_mul(10) >= canvas_area.saturating_mul(9) {
-        return (0, 0, width, height);
-    }
+    let _ = (width, height);
     region
 }
 
@@ -349,8 +346,8 @@ pub(crate) fn union_regions(
 /// and optional active clip.
 ///
 /// `None` means "use the whole canvas": at least one child has no usable
-/// bbox, or the group is large enough that copying it out and back is not
-/// worth it.  An empty rectangle means the group paints nothing.
+/// bbox, or the group covers the exact whole canvas.  An empty rectangle
+/// means the group paints nothing.
 pub(crate) fn group_device_bounds(
     ops: &[DrawOp],
     transform: Transform,
@@ -366,13 +363,9 @@ pub(crate) fn group_device_bounds(
     if full_canvas_layers_forced() {
         return None;
     }
-    let (x0, y0) = (region.0, region.1);
-    let x1 = x0 + region.2 as i32;
-    let y1 = y0 + region.3 as i32;
-    // A large group is cheaper to render in place than to copy out and back.
-    if (x0 == 0 && y0 == 0 && x1 >= width as i32 && y1 >= height as i32)
-        || f64::from(region.2) * f64::from(region.3) >= f64::from(width) * f64::from(height) * 0.9
-    {
+    // An exact full canvas needs no translation; larger sub-regions still
+    // crop to their exact device bbox so they avoid full-canvas allocations.
+    if region.0 == 0 && region.1 == 0 && region.2 == width && region.3 == height {
         return None;
     }
     Some(region)
@@ -396,7 +389,8 @@ pub(crate) enum LayerError {
     Allocate,
 }
 
-/// Copies a device-space rectangle out of the page canvas, raw bytes.
+/// Copies a device-space rectangle out of the page canvas into a pooled
+/// scratch pixmap, raw bytes.
 pub(crate) fn copy_canvas_region<F: Fn() -> bool>(
     canvas: &PixmapMut<'_>,
     x: i32,
@@ -404,7 +398,7 @@ pub(crate) fn copy_canvas_region<F: Fn() -> bool>(
     width: u32,
     height: u32,
     cancelled: F,
-) -> Result<Pixmap, LayerError> {
+) -> Result<ScratchPixmap, LayerError> {
     if cancelled() {
         return Err(LayerError::Cancelled);
     }
@@ -419,7 +413,7 @@ pub(crate) fn copy_canvas_region<F: Fn() -> bool>(
     {
         return Err(LayerError::Allocate);
     }
-    let mut out = Pixmap::new(width, height).ok_or(LayerError::Allocate)?;
+    let mut out = ScratchPixmap::take_uncleared(width, height).ok_or(LayerError::Allocate)?;
     let src = canvas.as_ref().data();
     let src_stride = canvas_w as usize * 4;
     let dst_stride = width as usize * 4;
@@ -570,15 +564,16 @@ pub(crate) fn limit_mask_to_region<F: Fn() -> bool>(
 }
 
 /// Copies the rectangle of a full-canvas mask that corresponds to `region`
-/// into a standalone cropped mask.
+/// into a pooled standalone cropped mask.
 pub(crate) fn crop_mask_region<F: Fn() -> bool>(
     parent: &Mask,
     region: (i32, i32, u32, u32),
     cancelled: F,
-) -> Option<Mask> {
+) -> Option<ScratchMask> {
     let (x, y, width, height) = region;
+    let mut out = ScratchMask::take_uncleared(width, height)?;
     if width == 0 || height == 0 {
-        return Mask::from_vec(Vec::new(), IntSize::from_wh(width, height)?);
+        return Some(out);
     }
     let parent_w = parent.width();
     let parent_h = parent.height();
@@ -592,13 +587,14 @@ pub(crate) fn crop_mask_region<F: Fn() -> bool>(
     let parent_data = parent.data();
     let parent_w = parent_w as usize;
     let width = width as usize;
-    let mut data = Vec::with_capacity(width * height as usize);
+    let out_data = out.data_mut();
     for row in 0..height as usize {
         if row & 63 == 0 && cancelled() {
             return None;
         }
         let offset = (y as usize + row) * parent_w + x as usize;
-        data.extend_from_slice(&parent_data[offset..offset + width]);
+        let d_off = row * width;
+        out_data[d_off..d_off + width].copy_from_slice(&parent_data[offset..offset + width]);
     }
-    Mask::from_vec(data, IntSize::from_wh(width as u32, height as u32)?)
+    Some(out)
 }

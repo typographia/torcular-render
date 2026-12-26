@@ -311,29 +311,118 @@ pub(crate) fn draw_ops_culled(
     Ok(())
 }
 
+thread_local! {
+    static GLYPH_RUN_SCRATCH: RefCell<Vec<Vec<crate::GlyphSnap>>> =
+        const { RefCell::new(Vec::new()) };
+    static GLYPH_SHIFT_SCRATCH: RefCell<Vec<Vec<(f32, f32)>>> =
+        const { RefCell::new(Vec::new()) };
+    static GLYPH_SNAP_SCRATCH: RefCell<Vec<Vec<(i32, i32)>>> =
+        const { RefCell::new(Vec::new()) };
+}
+
+const SCRATCH_VEC_ENTRIES: usize = 8;
+const SCRATCH_VEC_BYTES: usize = 64 * 1024;
+
+struct ScratchVec<T: 'static> {
+    data: Option<Vec<T>>,
+    pool: &'static std::thread::LocalKey<RefCell<Vec<Vec<T>>>>,
+}
+
+fn take_scratch_vec<T: 'static>(
+    pool: &'static std::thread::LocalKey<RefCell<Vec<Vec<T>>>>,
+    minimum: usize,
+) -> ScratchVec<T> {
+    let mut data = pool
+        .with(|pool| pool.borrow_mut().pop())
+        .unwrap_or_default();
+    data.clear();
+    if data.capacity() < minimum {
+        data.reserve(minimum - data.capacity());
+    }
+    ScratchVec {
+        data: Some(data),
+        pool,
+    }
+}
+
+impl<T: 'static> ScratchVec<T> {
+    fn resize(&mut self, len: usize, value: T)
+    where
+        T: Clone,
+    {
+        self.data
+            .as_mut()
+            .expect("scratch vector is live")
+            .resize(len, value);
+    }
+
+    fn push(&mut self, value: T) {
+        self.data
+            .as_mut()
+            .expect("scratch vector is live")
+            .push(value);
+    }
+
+    fn as_slice(&self) -> &[T] {
+        self.data.as_ref().expect("scratch vector is live")
+    }
+}
+
+impl<T: 'static> std::ops::Deref for ScratchVec<T> {
+    type Target = [T];
+
+    fn deref(&self) -> &[T] {
+        self.as_slice()
+    }
+}
+
+impl<T: 'static> std::ops::DerefMut for ScratchVec<T> {
+    fn deref_mut(&mut self) -> &mut [T] {
+        self.data
+            .as_mut()
+            .expect("scratch vector is live")
+            .as_mut_slice()
+    }
+}
+
+impl<T: 'static> Drop for ScratchVec<T> {
+    fn drop(&mut self) {
+        let Some(data) = self.data.take() else {
+            return;
+        };
+        if data.capacity().saturating_mul(std::mem::size_of::<T>()) > SCRATCH_VEC_BYTES {
+            return;
+        }
+        self.pool.with(|pool| {
+            let mut pool = pool.borrow_mut();
+            if pool.len() < SCRATCH_VEC_ENTRIES {
+                pool.push(data);
+            }
+        });
+    }
+}
+
 /// Device-pixel shifts for one run, following pdfium `AdjustGlyphSpace`
 /// (cfx_renderdevice.cpp:52-92): every origin is rounded to the device grid,
 /// then walking the run right-to-left, a glyph moves one pixel towards its
 /// successor when the true spacing exceeds the snapped spacing by more than
 /// half a pixel.  Runs that are not axis-aligned in device space are snapped
 /// but not corrected.
-pub(crate) fn glyph_run_shifts(
+fn fill_glyph_run_shifts(
     glyphs: &[crate::GlyphSnap],
     transform: Transform,
     viewport: &Viewport,
-) -> Vec<(f32, f32)> {
-    let mut shifts = vec![(0.0, 0.0); glyphs.len()];
+    shifts: &mut [(f32, f32)],
+) {
     if glyphs.is_empty() {
-        return shifts;
+        return;
     }
     // Text taller than 50 device units takes pdfium's outline path, which
     // does not snap the bitmap-glyph origin.
     if glyphs[0].size * viewport.scale > 50.0 {
-        return shifts;
+        return;
     }
-    // Reuse the output vector for the unsnapped device origins instead of
-    // allocating a third per-run Vec.
-    let mut snapped = Vec::with_capacity(glyphs.len());
+    let mut snapped = take_scratch_vec(&GLYPH_SNAP_SCRATCH, glyphs.len());
     for (shift, glyph) in shifts.iter_mut().zip(glyphs.iter()) {
         let mut point = tiny_skia::Point::from_xy(
             glyph.origin.x as f32 / 1_000_000.0,
@@ -377,6 +466,16 @@ pub(crate) fn glyph_run_shifts(
         let (device_x, device_y) = *shift;
         *shift = (snapped.0 as f32 - device_x, snapped.1 as f32 - device_y);
     }
+}
+
+#[cfg(test)]
+pub(crate) fn glyph_run_shifts(
+    glyphs: &[crate::GlyphSnap],
+    transform: Transform,
+    viewport: &Viewport,
+) -> Vec<(f32, f32)> {
+    let mut shifts = vec![(0.0, 0.0); glyphs.len()];
+    fill_glyph_run_shifts(glyphs, transform, viewport, &mut shifts);
     shifts
 }
 
@@ -742,7 +841,7 @@ fn draw_glyph_cached(
         return Ok(false);
     }
     let local = Transform::from_row(1.0, 0.0, 0.0, 1.0, -left as f32, -top as f32);
-    let Some(mut glyph_mask) = Mask::new(width as u32, height as u32) else {
+    let Some(mut glyph_mask) = ScratchMask::take(width as u32, height as u32) else {
         return Ok(false);
     };
     if exact_aa_enabled() {
@@ -803,7 +902,7 @@ pub(crate) fn draw_glyph_run(
 ) -> Result<(), RenderError> {
     // Fill and stroke ops of one glyph share the origin/advance; collect the
     // distinct glyphs in run order for the advance correction.
-    let mut glyphs: Vec<crate::GlyphSnap> = Vec::new();
+    let mut glyphs = take_scratch_vec(&GLYPH_RUN_SCRATCH, ops.len());
     for op in ops {
         if let Some(glyph) = op_glyph(op) {
             if glyphs
@@ -814,7 +913,9 @@ pub(crate) fn draw_glyph_run(
             }
         }
     }
-    let shifts = glyph_run_shifts(&glyphs, transform, viewport);
+    let mut shifts = take_scratch_vec(&GLYPH_SHIFT_SCRATCH, glyphs.len());
+    shifts.resize(glyphs.len(), (0.0, 0.0));
+    fill_glyph_run_shifts(glyphs.as_slice(), transform, viewport, &mut shifts);
     let mut cursor = 0usize;
     for (op_index, op) in ops.iter().enumerate() {
         if op_index & 31 == 0 && render_cancelled() {
@@ -1861,7 +1962,7 @@ fn draw_op_inner(
                     (1.0, dest_top)
                 };
                 let masked_source;
-                let pixmap = match apply_source_smask(pixmap, image) {
+                let pixmap = match apply_source_smask_scratch(pixmap, image) {
                     Some(masked) => {
                         masked_source = masked;
                         masked_source.as_ref()
@@ -1873,7 +1974,7 @@ fn draw_op_inner(
                 }
                 let stretched;
                 let (pixmap, image_transform) =
-                    match pdfium_stretch(pixmap, dest_w, dest_h, interpolate) {
+                    match pdfium_stretch_scratch(pixmap, dest_w, dest_h, interpolate) {
                         Some(resampled) => {
                             stretched = resampled;
                             (
@@ -2664,7 +2765,15 @@ fn draw_op_inner(
                         }
                     })?
                 } else {
-                    Mask::from_pixmap(mask_pixmap.as_ref(), tiny_skia::MaskType::Alpha)
+                    take_mask_from_alpha(mask_pixmap.as_ref()).ok_or_else(|| {
+                        if render_cancelled() {
+                            RenderError::cancelled()
+                        } else {
+                            RenderError {
+                                message: "cannot build a soft mask".to_string(),
+                            }
+                        }
+                    })?
                 };
                 if let Some(transfer) = transfer {
                     if !apply_mask_transfer(&mut local, transfer, || render_cancelled()) {
@@ -2696,7 +2805,7 @@ fn draw_op_inner(
                 let Some(region) = target else {
                     return Ok(());
                 };
-                let local = local.as_ref().expect("target implies a built mask");
+                let local = local.as_ref().expect("target implies a built mask").mask();
                 let (x, y, width, height) = region;
                 let offset_transform = translate_region_transform(transform, (x, y, width, height));
                 let mut temp = ScratchPixmap::take(width, height).ok_or_else(|| RenderError {
@@ -2778,30 +2887,22 @@ fn draw_op_inner(
             // against it rather than against the running group result.
             let needs_backdrop = !*isolated && *knockout;
             let backdrop = if needs_backdrop {
-                if offset_x == 0
-                    && offset_y == 0
-                    && group_width == canvas.width()
-                    && group_height == canvas.height()
-                {
-                    Some(canvas.as_ref().to_owned())
-                } else {
-                    Some(
-                        copy_canvas_region(
-                            canvas,
-                            offset_x,
-                            offset_y,
-                            group_width,
-                            group_height,
-                            || render_cancelled(),
-                        )
-                        .map_err(|error| match error {
-                            LayerError::Cancelled => RenderError::cancelled(),
-                            LayerError::Allocate => RenderError {
-                                message: "cannot copy the group backdrop".to_string(),
-                            },
-                        })?,
+                Some(
+                    copy_canvas_region(
+                        canvas,
+                        offset_x,
+                        offset_y,
+                        group_width,
+                        group_height,
+                        || render_cancelled(),
                     )
-                }
+                    .map_err(|error| match error {
+                        LayerError::Cancelled => RenderError::cancelled(),
+                        LayerError::Allocate => RenderError {
+                            message: "cannot copy the group backdrop".to_string(),
+                        },
+                    })?,
+                )
             } else {
                 None
             };
@@ -2817,8 +2918,8 @@ fn draw_op_inner(
                 let backdrop = backdrop.as_ref().expect("allocated for knockout");
                 let mut marks = allocate("knockout element")?;
                 let mut element = allocate("knockout element")?;
-                let mut coverage =
-                    Mask::new(group_width, group_height).ok_or_else(|| RenderError {
+                let mut coverage = ScratchMask::take_uncleared(group_width, group_height)
+                    .ok_or_else(|| RenderError {
                         message: "cannot allocate a knockout coverage".to_string(),
                     })?;
                 for child in ops {
@@ -2866,7 +2967,7 @@ fn draw_op_inner(
                         element.as_ref(),
                         &PixmapPaint::default(),
                         Transform::identity(),
-                        Some(&coverage),
+                        Some(coverage.mask()),
                     );
                 }
             } else {
@@ -3028,7 +3129,15 @@ fn draw_op_inner(
                     None,
                 );
             }
-            let coverage = Mask::from_pixmap(mask_pixmap.as_ref(), tiny_skia::MaskType::Alpha);
+            let coverage = take_mask_from_alpha(mask_pixmap.as_ref()).ok_or_else(|| {
+                if render_cancelled() {
+                    RenderError::cancelled()
+                } else {
+                    RenderError {
+                        message: "cannot allocate a stencil coverage".to_string(),
+                    }
+                }
+            })?;
             composite_pixmap_region(
                 canvas,
                 pattern.as_ref(),
@@ -3038,7 +3147,7 @@ fn draw_op_inner(
                     blend_mode: blend_mode(*blend),
                     quality: tiny_skia::FilterQuality::Nearest,
                 },
-                Some(&coverage),
+                Some(coverage.mask()),
                 || render_cancelled(),
             )
             .map_err(layer_error)?;
@@ -3248,7 +3357,7 @@ fn draw_op_inner(
                     } else {
                         None
                     };
-                    let mut scratch = None;
+                    let mut scratch: Option<ScratchMask> = None;
                     let cropped_mask = if rect_clip.is_some() {
                         match mask {
                             Some(parent) => {
@@ -3293,15 +3402,16 @@ fn draw_op_inner(
                             offset_transform,
                             None,
                         );
-                        let Some(mut local) = take_mask_scratch(width, height) else {
-                            return Err(if render_cancelled() {
-                                RenderError::cancelled()
-                            } else {
-                                RenderError {
-                                    message: "cannot allocate a cropped clip mask".to_string(),
+                        let mut local =
+                            ScratchMask::take_uncleared(width, height).ok_or_else(|| {
+                                if render_cancelled() {
+                                    RenderError::cancelled()
+                                } else {
+                                    RenderError {
+                                        message: "cannot allocate a cropped clip mask".to_string(),
+                                    }
                                 }
-                            });
-                        };
+                            })?;
                         for (destination, pixel) in local
                             .data_mut()
                             .iter_mut()
@@ -3313,22 +3423,21 @@ fn draw_op_inner(
                             if !limit_mask_to_region(&mut local, parent, region, || {
                                 render_cancelled()
                             }) {
-                                return_mask_scratch(local);
                                 return Err(RenderError::cancelled());
                             }
                         }
                         scratch = Some(local);
                         None
                     } else {
-                        let Some(mut local) = take_mask_scratch(width, height) else {
-                            return Err(if render_cancelled() {
+                        let mut local = ScratchMask::take(width, height).ok_or_else(|| {
+                            if render_cancelled() {
                                 RenderError::cancelled()
                             } else {
                                 RenderError {
                                     message: "cannot allocate a cropped clip mask".to_string(),
                                 }
-                            });
-                        };
+                            }
+                        })?;
                         let clip_path = clip_path_from(segments, *bbox);
                         mask_fill_path_with_aa(
                             &mut local,
@@ -3341,14 +3450,16 @@ fn draw_op_inner(
                             if !limit_mask_to_region(&mut local, parent, region, || {
                                 render_cancelled()
                             }) {
-                                return_mask_scratch(local);
                                 return Err(RenderError::cancelled());
                             }
                         }
                         scratch = Some(local);
                         None
                     };
-                    let mask_ref = cropped_mask.as_ref().or(scratch.as_ref());
+                    let mask_ref: Option<&Mask> = cropped_mask
+                        .as_ref()
+                        .map(ScratchMask::mask)
+                        .or_else(|| scratch.as_ref().map(ScratchMask::mask));
                     let mut destination =
                         copy_canvas_region(canvas, x, y, width, height, || render_cancelled())
                             .map_err(layer_error)?;
@@ -3380,9 +3491,6 @@ fn draw_op_inner(
                     } else {
                         Ok(())
                     };
-                    if let Some(local) = scratch.take() {
-                        return_mask_scratch(local);
-                    }
                     draw_result?;
                     copy_result?;
                     return Ok(());
@@ -3425,7 +3533,7 @@ fn draw_op_inner(
             let cached = cache_key.and_then(|key| clip_mask_cache_get(&key));
             let mut local = if cached.is_none() {
                 Some(
-                    take_mask_scratch(canvas.width(), canvas.height()).ok_or_else(|| {
+                    ScratchMask::take(canvas.width(), canvas.height()).ok_or_else(|| {
                         if render_cancelled() {
                             RenderError::cancelled()
                         } else {
@@ -3482,7 +3590,7 @@ fn draw_op_inner(
                     let clip_path = clip_path_from(segments, *bbox);
                     mask_fill_path_with_aa(local, &clip_path, rule, true, transform);
                     if let Some(key) = cache_key {
-                        clip_mask_cache_insert(key, local);
+                        clip_mask_cache_insert(key, local.mask());
                     }
                 }
             }
@@ -3506,8 +3614,8 @@ fn draw_op_inner(
                 let source = cached
                     .as_deref()
                     .expect("clip mask is either cached or allocated");
-                let mut combined =
-                    take_mask_scratch(canvas.width(), canvas.height()).ok_or_else(|| {
+                let mut combined = ScratchMask::take_uncleared(canvas.width(), canvas.height())
+                    .ok_or_else(|| {
                         if render_cancelled() {
                             RenderError::cancelled()
                         } else {
@@ -3535,9 +3643,9 @@ fn draw_op_inner(
                 None
             };
             let mask_for_draw: &Mask = if let Some(local) = local.as_ref() {
-                local
+                local.mask()
             } else if let Some(combined) = combined.as_ref() {
-                combined
+                combined.mask()
             } else {
                 cached
                     .as_deref()
@@ -3552,12 +3660,6 @@ fn draw_op_inner(
                 clip,
                 root,
             );
-            if let Some(local) = local.take() {
-                return_mask_scratch(local);
-            }
-            if let Some(combined) = combined.take() {
-                return_mask_scratch(combined);
-            }
             draw_result?;
         }
     }

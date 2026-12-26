@@ -6140,3 +6140,413 @@ fn freetype_glyph_reuses_scratch_across_draws() {
         .chunks_exact(4)
         .any(|pixel| pixel[2] > pixel[0]));
 }
+
+#[test]
+fn large_layer_regions_crop_to_exact_device_bounds() {
+    let viewport = Viewport {
+        x: 0.0,
+        y: 0.0,
+        width: 100.0,
+        height: 100.0,
+        scale: 1.0,
+        rotate: 0,
+    };
+    let transform = skia_transform(viewport.transform());
+    let target = layer_test_rect(13.0, 13.0, 92.0, 92.0, [1.0, 0.5, 0.25, 0.9], true);
+    let region = ops_device_region(std::slice::from_ref(&target), transform, 100, 100, None)
+        .expect("known bbox");
+    assert_eq!(region, (5, 0, 95, 95), "large bbox maps to a 90.25% region");
+    assert_eq!(u64::from(region.2) * u64::from(region.3) * 10, 95 * 95 * 10);
+    assert!(u64::from(region.2) * u64::from(region.3) * 10 >= 100 * 100 * 9);
+    assert_ne!(region, (0, 0, 100, 100));
+    assert_eq!(
+        bounded_layer_region(region, 100, 100),
+        region,
+        "large regions keep their exact device bbox instead of going full-canvas"
+    );
+    let group = DrawOp::Group {
+        alpha: 0.9,
+        blend: crate::BlendMode::Normal,
+        isolated: true,
+        knockout: false,
+        gray: false,
+        ops: vec![target],
+    };
+    assert_eq!(
+        group_device_bounds(&[group], transform, 100, 100, None),
+        Some(region),
+        "large groups also crop to their device bbox"
+    );
+}
+
+#[test]
+fn large_soft_mask_layers_match_full_canvas() {
+    let mask = vec![
+        layer_test_rect(14.0, 15.0, 90.0, 88.0, [0.75, 0.75, 0.75, 0.9], true),
+        layer_test_rect(22.0, 24.0, 82.0, 80.0, [0.4, 0.4, 0.4, 0.7], true),
+    ];
+    let target = vec![
+        layer_test_rect(13.0, 13.0, 92.0, 92.0, [0.9, 0.25, 0.2, 0.85], true),
+        layer_test_rect(20.5, 24.25, 78.5, 82.0, [0.15, 0.65, 0.8, 0.75], true),
+    ];
+    let mut transfer = [0u8; 256];
+    for (index, value) in transfer.iter_mut().enumerate() {
+        *value = ((index as f32 * 0.7) + 30.0).round() as u8;
+    }
+    let ops = vec![
+        layer_test_rect(0.0, 0.0, 100.0, 100.0, [0.92, 0.88, 0.96, 1.0], false),
+        soft_mask_test_op(
+            mask.clone(),
+            true,
+            Some([0.35, 0.35, 0.35, 1.0]),
+            Some(Arc::new(transfer)),
+            target.clone(),
+        ),
+        soft_mask_test_op(mask, false, None, None, target),
+    ];
+    let viewports = [
+        Viewport {
+            x: 0.0,
+            y: 0.0,
+            width: 100.0,
+            height: 100.0,
+            scale: 1.0,
+            rotate: 0,
+        },
+        Viewport {
+            x: 0.0,
+            y: 0.0,
+            width: 96.0,
+            height: 104.0,
+            scale: 1.15,
+            rotate: 90,
+        },
+    ];
+    for viewport in &viewports {
+        assert_layer_crop_matches_full(ops.clone(), viewport, "large soft mask");
+    }
+}
+
+#[test]
+fn large_clip_masks_match_full_canvas() {
+    let large_diamond = vec![
+        PathSegment::MoveTo(Point::new(50_000_000, 1_000_000)),
+        PathSegment::LineTo(Point::new(99_000_000, 50_000_000)),
+        PathSegment::LineTo(Point::new(50_000_000, 99_000_000)),
+        PathSegment::LineTo(Point::new(1_000_000, 50_000_000)),
+        PathSegment::Close,
+    ];
+    let nested_rect = DrawOp::Clip {
+        bbox: Rect::new(20_000_000, 22_000_000, 82_000_000, 80_000_000),
+        segments: Vec::new().into(),
+        even_odd: false,
+        stroke: None,
+        ops: vec![layer_test_rect(
+            21.5,
+            23.5,
+            80.5,
+            78.5,
+            [0.85, 0.35, 0.2, 0.8],
+            true,
+        )],
+    };
+    let general = DrawOp::Clip {
+        bbox: Rect::new(1_000_000, 1_000_000, 99_000_000, 99_000_000),
+        segments: large_diamond.into(),
+        even_odd: false,
+        stroke: None,
+        ops: vec![
+            layer_test_rect(2.0, 2.0, 98.0, 98.0, [0.1, 0.55, 0.9, 0.7], true),
+            nested_rect,
+        ],
+    };
+    let general_list = DisplayList {
+        ops: vec![
+            layer_test_rect(0.0, 0.0, 100.0, 100.0, [0.9, 0.9, 0.85, 1.0], false),
+            general,
+        ],
+    };
+    let stroke_segments = vec![
+        PathSegment::MoveTo(Point::new(9_500_000, 9_500_000)),
+        PathSegment::LineTo(Point::new(90_300_000, 9_500_000)),
+        PathSegment::LineTo(Point::new(90_300_000, 90_300_000)),
+        PathSegment::LineTo(Point::new(9_500_000, 90_300_000)),
+        PathSegment::Close,
+    ];
+    let stroke_list = DisplayList {
+        ops: vec![
+            layer_test_rect(0.0, 0.0, 100.0, 100.0, [0.85, 0.9, 0.93, 1.0], false),
+            DrawOp::Clip {
+                bbox: Rect::new(9_300_000, 9_300_000, 90_500_000, 90_500_000),
+                segments: stroke_segments.into(),
+                even_odd: false,
+                stroke: Some(Arc::new(crate::ClipStroke {
+                    width: 0.1,
+                    style: Some(Arc::new(crate::StrokeStyle {
+                        miter_limit: 1.0,
+                        ..Default::default()
+                    })),
+                })),
+                ops: vec![
+                    layer_test_rect(5.0, 5.0, 95.0, 95.0, [0.9, 0.4, 0.2, 0.75], true),
+                    layer_test_rect(30.25, 35.5, 72.75, 70.25, [0.2, 0.7, 0.4, 0.65], true),
+                ],
+            },
+        ],
+    };
+    let viewports = [
+        Viewport {
+            x: 0.0,
+            y: 0.0,
+            width: 100.0,
+            height: 100.0,
+            scale: 1.0,
+            rotate: 0,
+        },
+        Viewport {
+            x: 0.0,
+            y: 0.0,
+            width: 92.0,
+            height: 104.0,
+            scale: 1.2,
+            rotate: 270,
+        },
+    ];
+    for viewport in &viewports {
+        for (label, list) in [
+            ("general clip", &general_list),
+            ("stroke clip", &stroke_list),
+        ] {
+            let cropped = render(list, viewport).expect("cropped clip");
+            let full = with_full_canvas_layers(|| render(list, viewport).expect("full clip"));
+            assert_eq!(cropped.data(), full.data(), "{label}");
+        }
+    }
+}
+
+fn tinted_smask_test_image() -> Arc<ImageData> {
+    let mut rgb = Vec::with_capacity(8 * 8 * 3);
+    for y in 0..8u32 {
+        for x in 0..8u32 {
+            rgb.extend_from_slice(&[
+                ((x * 31 + y * 17) % 256) as u8,
+                ((x * 13 + y * 47) % 256) as u8,
+                ((x * 53 + y * 29) % 256) as u8,
+            ]);
+        }
+    }
+    let smask_data: Vec<u8> = (0..64u32).map(|index| (index * 4 + 7) as u8).collect();
+    let base = ImageData {
+        lab: false,
+        width: 8,
+        height: 8,
+        bits_per_component: 8,
+        color_space: ImageColorSpace::Rgb,
+        filter: ImageFilter::Raw,
+        data: Arc::new(rgb),
+        palette: None,
+        cmyk_palette: None,
+        cmyk_palette_icc: None,
+        palette_icc: None,
+        palette_src: None,
+        mask_ranges: None,
+        decode: None,
+        image_mask: false,
+        smask: None,
+        mask_image: None,
+        matte: None,
+        icc: None,
+        interpolate: false,
+    };
+    let smask = ImageData {
+        lab: false,
+        width: 8,
+        height: 8,
+        bits_per_component: 8,
+        color_space: ImageColorSpace::Gray,
+        filter: ImageFilter::Raw,
+        data: Arc::new(smask_data),
+        palette: None,
+        cmyk_palette: None,
+        cmyk_palette_icc: None,
+        palette_icc: None,
+        palette_src: None,
+        mask_ranges: None,
+        decode: None,
+        image_mask: false,
+        smask: None,
+        mask_image: None,
+        matte: None,
+        icc: None,
+        interpolate: false,
+    };
+    let mut image = base;
+    image.smask = Some(Arc::new(smask));
+    Arc::new(image)
+}
+
+#[test]
+fn large_tinted_images_match_full_canvas() {
+    let image = tinted_smask_test_image();
+    let group = DrawOp::Group {
+        alpha: 1.0,
+        blend: crate::BlendMode::Normal,
+        isolated: true,
+        knockout: false,
+        gray: false,
+        ops: vec![
+            DrawOp::Image {
+                bbox: Rect::new(13_000_000, 13_000_000, 92_000_000, 92_000_000),
+                image: Arc::clone(&image),
+                matrix: [79.0, 0.0, 0.0, 79.0, 13.0, 13.0],
+                tint: Some([0.2, 0.6, 0.9, 0.8]),
+                ink: None,
+                intent: 0,
+                bpc: None,
+                alpha: 0.9,
+                blend: crate::BlendMode::Normal,
+            },
+            DrawOp::Image {
+                bbox: Rect::new(20_000_000, 20_000_000, 70_000_000, 70_000_000),
+                image,
+                matrix: [28.0, 6.0, -5.0, 26.0, 22.0, 24.0],
+                tint: Some([0.8, 0.2, 0.1, 0.7]),
+                ink: None,
+                intent: 0,
+                bpc: None,
+                alpha: 0.85,
+                blend: crate::BlendMode::Multiply,
+            },
+        ],
+    };
+    let list = DisplayList {
+        ops: vec![
+            layer_test_rect(0.0, 0.0, 100.0, 100.0, [0.9, 0.92, 0.95, 1.0], false),
+            group,
+        ],
+    };
+    let viewports = [
+        Viewport {
+            x: 0.0,
+            y: 0.0,
+            width: 100.0,
+            height: 100.0,
+            scale: 1.0,
+            rotate: 0,
+        },
+        Viewport {
+            x: 0.0,
+            y: 0.0,
+            width: 100.0,
+            height: 80.0,
+            scale: 1.1,
+            rotate: 180,
+        },
+    ];
+    for viewport in &viewports {
+        let first = render(&list, viewport).expect("tinted first render");
+        let second = render(&list, viewport).expect("tinted repeated render");
+        assert_eq!(first.data(), second.data(), "reused tinted buffers");
+        let full = with_full_canvas_layers(|| render(&list, viewport).expect("full tinted"));
+        assert_eq!(first.data(), full.data(), "large tinted A/B");
+    }
+}
+
+#[test]
+fn large_nested_groups_match_full_canvas() {
+    let inner = DrawOp::Group {
+        alpha: 0.9,
+        blend: crate::BlendMode::Screen,
+        isolated: true,
+        knockout: false,
+        gray: true,
+        ops: vec![
+            layer_test_rect(13.0, 13.0, 92.0, 50.0, [0.85, 0.2, 0.15, 0.8], true),
+            layer_test_rect(13.0, 50.0, 92.0, 92.0, [0.2, 0.55, 0.9, 0.75], true),
+        ],
+    };
+    let outer = DrawOp::Group {
+        alpha: 0.88,
+        blend: crate::BlendMode::Multiply,
+        isolated: true,
+        knockout: false,
+        gray: false,
+        ops: vec![
+            layer_test_rect(14.0, 15.0, 90.0, 88.0, [0.9, 0.8, 0.25, 0.7], true),
+            inner,
+        ],
+    };
+    let list = DisplayList {
+        ops: vec![
+            layer_test_rect(0.0, 0.0, 100.0, 100.0, [0.95, 0.9, 0.85, 1.0], false),
+            outer,
+        ],
+    };
+    let viewports = [
+        Viewport {
+            x: 0.0,
+            y: 0.0,
+            width: 100.0,
+            height: 100.0,
+            scale: 1.0,
+            rotate: 0,
+        },
+        Viewport {
+            x: 0.0,
+            y: 0.0,
+            width: 90.0,
+            height: 110.0,
+            scale: 1.25,
+            rotate: 90,
+        },
+    ];
+    for viewport in &viewports {
+        assert_layer_crop_matches_full(list.ops.clone(), viewport, "nested large groups");
+    }
+}
+
+#[test]
+fn large_knockout_groups_match_full_canvas() {
+    let knockout = DrawOp::Group {
+        alpha: 0.85,
+        blend: crate::BlendMode::Multiply,
+        isolated: false,
+        knockout: true,
+        gray: false,
+        ops: vec![
+            layer_test_rect(13.0, 13.0, 92.0, 50.0, [1.0, 0.9, 0.1, 0.7], true),
+            layer_test_rect(13.0, 50.0, 92.0, 92.0, [0.1, 0.4, 0.95, 0.7], true),
+        ],
+    };
+    let list = DisplayList {
+        ops: vec![
+            layer_test_rect(0.0, 0.0, 100.0, 100.0, [0.85, 0.9, 0.95, 1.0], false),
+            knockout,
+        ],
+    };
+    let viewports = [
+        Viewport {
+            x: 0.0,
+            y: 0.0,
+            width: 100.0,
+            height: 100.0,
+            scale: 1.0,
+            rotate: 0,
+        },
+        Viewport {
+            x: 0.0,
+            y: 0.0,
+            width: 100.0,
+            height: 75.0,
+            scale: 1.2,
+            rotate: 180,
+        },
+    ];
+    for viewport in &viewports {
+        let first = render(&list, viewport).expect("knockout first render");
+        let second = render(&list, viewport).expect("knockout repeated render");
+        assert_eq!(first.data(), second.data(), "reused knockout buffers");
+        let full = with_full_canvas_layers(|| render(&list, viewport).expect("full knockout"));
+        assert_eq!(first.data(), full.data(), "large knockout A/B");
+    }
+}

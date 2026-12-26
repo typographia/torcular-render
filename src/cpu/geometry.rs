@@ -175,27 +175,105 @@ thread_local! {
 }
 
 pub(crate) fn take_mask_scratch(width: u32, height: u32) -> Option<Mask> {
+    let mut mask = take_mask_scratch_uncleared(width, height)?;
+    mask.data_mut().fill(0);
+    Some(mask)
+}
+
+pub(crate) fn take_mask_scratch_uncleared(width: u32, height: u32) -> Option<Mask> {
     let len = (width as usize).checked_mul(height as usize)?;
     let mut data = MASK_SCRATCH
         .with(|pool| pool.borrow_mut().pop())
         .unwrap_or_default();
     data.resize(len, 0);
-    data.fill(0);
     let size = IntSize::from_wh(width, height)?;
     Mask::from_vec(data, size)
 }
 
+const MASK_SCRATCH_MAX_BUFFER: usize = 4 * 1024 * 1024;
+const MASK_SCRATCH_MAX_RETAINED: usize = 16 * 1024 * 1024;
+const MASK_SCRATCH_MAX_ENTRIES: usize = 8;
+
 pub(crate) fn return_mask_scratch(mask: Mask) {
     let data = mask.take();
-    if data.capacity() > 256 * 1024 {
+    if data.capacity() > MASK_SCRATCH_MAX_BUFFER {
         return;
     }
     MASK_SCRATCH.with(|pool| {
         let mut pool = pool.borrow_mut();
-        if pool.len() < 8 {
-            pool.push(data);
+        if pool.len() >= MASK_SCRATCH_MAX_ENTRIES {
+            return;
         }
+        let retained: usize = pool.iter().map(Vec::capacity).sum();
+        if retained.saturating_add(data.capacity()) > MASK_SCRATCH_MAX_RETAINED {
+            return;
+        }
+        pool.push(data);
     });
+}
+
+/// RAII handle to a zeroed, pooled coverage mask.  Dropping it returns the
+/// allocation to the thread's mask pool so reentrant clip/group paths can
+/// take and return masks in LIFO order without leaking buffers on errors.
+pub(crate) struct ScratchMask {
+    mask: Option<Mask>,
+}
+
+impl ScratchMask {
+    pub(crate) fn take(width: u32, height: u32) -> Option<Self> {
+        Some(Self {
+            mask: Some(take_mask_scratch(width, height)?),
+        })
+    }
+
+    /// Takes a pooled mask without zeroing it.  The caller must overwrite
+    /// every byte before the mask is drawn.
+    pub(crate) fn take_uncleared(width: u32, height: u32) -> Option<Self> {
+        Some(Self {
+            mask: Some(take_mask_scratch_uncleared(width, height)?),
+        })
+    }
+
+    pub(crate) fn mask(&self) -> &Mask {
+        self.mask.as_ref().expect("scratch mask is live")
+    }
+
+    pub(crate) fn mask_mut(&mut self) -> &mut Mask {
+        self.mask.as_mut().expect("scratch mask is live")
+    }
+}
+
+impl std::ops::Deref for ScratchMask {
+    type Target = Mask;
+
+    fn deref(&self) -> &Mask {
+        self.mask()
+    }
+}
+
+impl std::ops::DerefMut for ScratchMask {
+    fn deref_mut(&mut self) -> &mut Mask {
+        self.mask_mut()
+    }
+}
+
+impl Drop for ScratchMask {
+    fn drop(&mut self) {
+        if let Some(mask) = self.mask.take() {
+            return_mask_scratch(mask);
+        }
+    }
+}
+
+/// Builds a pooled coverage mask from a pixmap's alpha channel, matching
+/// `Mask::from_pixmap(..., MaskType::Alpha)` without allocating a fresh mask.
+pub(crate) fn take_mask_from_alpha(pixmap: PixmapRef<'_>) -> Option<ScratchMask> {
+    let mut mask = ScratchMask::take_uncleared(pixmap.width(), pixmap.height())?;
+    let (pixels, _) = pixmap.data().as_chunks::<4>();
+    for (destination, pixel) in mask.data_mut().iter_mut().zip(pixels.iter()) {
+        *destination = pixel[3];
+    }
+    Some(mask)
 }
 
 thread_local! {
@@ -240,6 +318,13 @@ impl ScratchPixmap {
 
     pub(crate) fn pixmap(&self) -> &Pixmap {
         self.pixmap.as_ref().expect("scratch pixmap is live")
+    }
+
+    /// Consumes the handle and takes its pixmap out of the pool's ownership,
+    /// for callers that need an owned `Pixmap`.
+    #[cfg(test)]
+    pub(crate) fn into_pixmap(mut self) -> Pixmap {
+        self.pixmap.take().expect("scratch pixmap is live")
     }
 }
 
@@ -425,7 +510,8 @@ pub(crate) fn snapped_fill_rect(
         transform.map_point(&mut mapped);
         (mapped.x, mapped.y)
     };
-    let mut corners: Vec<(f32, f32)> = Vec::with_capacity(5);
+    let mut corners = [(0.0f32, 0.0f32); 5];
+    let mut corner_count = 0usize;
     let mut closed = false;
     for (index, segment) in segments.iter().enumerate() {
         if index & 1023 == 0 && render_cancelled() {
@@ -433,20 +519,22 @@ pub(crate) fn snapped_fill_rect(
         }
         match segment {
             PathSegment::MoveTo(point) => {
-                if !corners.is_empty() || closed {
+                if corner_count != 0 || closed || corner_count >= corners.len() {
                     return None;
                 }
-                corners.push(device(*point));
+                corners[corner_count] = device(*point);
+                corner_count += 1;
             }
             PathSegment::LineTo(point) => {
-                if corners.is_empty() || closed {
+                if corner_count == 0 || closed || corner_count >= corners.len() {
                     return None;
                 }
-                corners.push(device(*point));
+                corners[corner_count] = device(*point);
+                corner_count += 1;
             }
             PathSegment::CubicTo { .. } => return None,
             PathSegment::Close => {
-                if closed || corners.is_empty() {
+                if closed || corner_count == 0 {
                     return None;
                 }
                 closed = true;
@@ -454,10 +542,10 @@ pub(crate) fn snapped_fill_rect(
         }
     }
     // An explicit closing line adds a fifth corner equal to the first.
-    if corners.len() == 5 && corners[4] == corners[0] {
-        corners.pop();
+    if corner_count == 5 && corners[4] == corners[0] {
+        corner_count = 4;
     }
-    if corners.len() != 4 {
+    if corner_count != 4 {
         return None;
     }
     for index in 0..4 {

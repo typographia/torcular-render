@@ -262,12 +262,22 @@ fn release_stretch_scratch(scratch: Vec<u8>) {
     }
 }
 
+#[cfg(test)]
 pub(crate) fn pdfium_stretch(
     pixmap: PixmapRef,
     dest_w: u32,
     dest_h: u32,
     interpolate: bool,
 ) -> Option<Pixmap> {
+    pdfium_stretch_scratch(pixmap, dest_w, dest_h, interpolate).map(ScratchPixmap::into_pixmap)
+}
+
+pub(crate) fn pdfium_stretch_scratch(
+    pixmap: PixmapRef,
+    dest_w: u32,
+    dest_h: u32,
+    interpolate: bool,
+) -> Option<ScratchPixmap> {
     let src_w = pixmap.width() as usize;
     let src_h = pixmap.height() as usize;
     if dest_w == 0 || dest_h == 0 || src_w == 0 || src_h == 0 {
@@ -289,7 +299,7 @@ pub(crate) fn pdfium_stretch(
     // Nearest-neighbour magnification has one exact tap per axis; copy the
     // source pixels directly instead of running two weighted passes.
     if weights_y.nearest && weights_x.nearest {
-        let mut out = Pixmap::new(dest_w, dest_h)?;
+        let mut out = ScratchPixmap::take_uncleared(dest_w, dest_h)?;
         let out_data = out.data_mut();
         let out_stride = dest_w as usize * 4;
         let x_indices = &weights_x.indices;
@@ -454,7 +464,7 @@ pub(crate) fn pdfium_stretch(
         return None;
     }
     // Horizontal pass into the destination pixmap.
-    let mut out = match Pixmap::new(dest_w, dest_h) {
+    let mut out = match ScratchPixmap::take_uncleared(dest_w, dest_h) {
         Some(out) => out,
         None => {
             release_stretch_scratch(intermediate);
@@ -535,8 +545,8 @@ pub(crate) fn pdfium_stretch(
 /// (`FXRGB2GRAY`, core/fxge/dib/fx_dib.h:210).  The mask buffer starts as an
 /// opaque /BC backdrop (default black), so the channels are already the
 /// composited colour and no unpremultiply is needed.
-pub(crate) fn luminance_mask(pixmap: PixmapRef) -> Option<Mask> {
-    let mut mask = Mask::new(pixmap.width(), pixmap.height())?;
+pub(crate) fn luminance_mask(pixmap: PixmapRef) -> Option<ScratchMask> {
+    let mut mask = ScratchMask::take_uncleared(pixmap.width(), pixmap.height())?;
     let (pixels, _) = pixmap.data().as_chunks::<4>();
     for (chunk_index, (values, pixel_chunk)) in mask
         .data_mut()
@@ -1013,7 +1023,7 @@ pub(crate) fn decode_image_cmyk_ink(
     }
     let matte = image.matte.as_deref().filter(|matte| matte.len() >= 4);
     let mask = if matte.is_some() {
-        decode_image_mask_pixels(image)
+        decode_image_mask_shared(image)
     } else {
         None
     };
@@ -1045,8 +1055,13 @@ pub(crate) fn decode_image_cmyk_ink(
                         *value = decoded_fraction(image, channel, u32::from(sample[channel]), 255);
                     }
                     if let Some(matte) = matte {
-                        let alpha =
-                            mask_alpha(mask.as_ref(), index % width, index / width, width, height);
+                        let alpha = mask_alpha(
+                            mask.as_deref(),
+                            index % width,
+                            index / width,
+                            width,
+                            height,
+                        );
                         components = unmatt(components, alpha, matte);
                     }
                     let Some(components) = ink_group_sample(image, components, dest, intent, bpc)
@@ -1104,8 +1119,13 @@ pub(crate) fn decode_image_cmyk_ink(
                         f32::from(raw[3]) / 255.0,
                     ];
                     if let Some(matte) = matte {
-                        let alpha =
-                            mask_alpha(mask.as_ref(), index % width, index / width, width, height);
+                        let alpha = mask_alpha(
+                            mask.as_deref(),
+                            index % width,
+                            index / width,
+                            width,
+                            height,
+                        );
                         components = unmatt(components, alpha, matte);
                     }
                     let Some(components) = ink_group_sample(image, components, dest, intent, bpc)
@@ -1161,7 +1181,7 @@ pub(crate) fn decode_image_cmyk_ink(
                         ];
                         if let Some(matte) = matte {
                             let alpha = mask_alpha(
-                                mask.as_ref(),
+                                mask.as_deref(),
                                 index % width,
                                 index / width,
                                 width,
@@ -1199,7 +1219,7 @@ pub(crate) fn decode_image_cmyk_ink(
                         ];
                         if let Some(matte) = matte {
                             let alpha = mask_alpha(
-                                mask.as_ref(),
+                                mask.as_deref(),
                                 index % width,
                                 index / width,
                                 width,
@@ -1509,13 +1529,28 @@ pub(crate) fn decode_image_base(image: &ImageData, intent: u8, bpc: Bpc) -> Opti
     Some(pixmap)
 }
 
+/// Whether decoding `smask` can only ever produce opaque pixels, so its
+/// decoded pixmap is identical to the cached `/SMask` gray image and can be
+/// shared through the image cache instead of decoded per draw.
+fn smask_pixels_always_opaque(smask: &ImageData) -> bool {
+    !smask.image_mask
+        && smask.smask.is_none()
+        && smask.mask_image.is_none()
+        && smask.matte.is_none()
+        && smask.mask_ranges.is_none()
+        && !matches!(smask.filter, ImageFilter::Jpx)
+}
+
 /// The /SMask as an opaque gray pixmap (the mask renderer stretches it
 /// like an image and the composite reads its red channel as the alpha).
-pub(crate) fn decode_image_mask_pixels(image: &ImageData) -> Option<Pixmap> {
+pub(crate) fn decode_image_mask_shared(image: &ImageData) -> Option<Arc<Pixmap>> {
     if render_cancelled() {
         return None;
     }
     let smask = image.smask.as_ref()?;
+    if smask_pixels_always_opaque(smask) {
+        return decode_image_cached(smask, None, 0, Bpc::Off);
+    }
     let bytes = u64::from(smask.width) * u64::from(smask.height) * 4;
     let pixels = u64::from(smask.width) * u64::from(smask.height);
     if image_decode_over_budget(bytes, pixels) {
@@ -1529,12 +1564,16 @@ pub(crate) fn decode_image_mask_pixels(image: &ImageData) -> Option<Pixmap> {
     }
     let size = IntSize::from_wh(width, height)?;
     let pixmap = Pixmap::from_vec(rgba, size)?;
-    if let Some(cap) = image_decode_cap() {
+    let pixmap = if let Some(cap) = image_decode_cap() {
         if width.max(height) > cap {
-            return downsample_pixmap(&pixmap, cap);
+            downsample_pixmap(&pixmap, cap)?
+        } else {
+            pixmap
         }
-    }
-    Some(pixmap)
+    } else {
+        pixmap
+    };
+    Some(Arc::new(pixmap))
 }
 
 /// Renders a masked image into a device-space layer of its own and knocks
@@ -1547,14 +1586,14 @@ pub(crate) fn masked_layer(
     base: tiny_skia::PixmapRef<'_>,
     image: &ImageData,
     image_transform: Transform,
-) -> Option<(i32, i32, Pixmap)> {
+) -> Option<(i32, i32, ScratchPixmap)> {
     if render_cancelled() {
         return None;
     }
     if image.smask.is_none() && image.mask_image.is_none() {
         return None;
     }
-    let mask = mask_alpha_pixmap(image)?;
+    let mask = mask_alpha_pixmap_scratch(image)?;
     if render_cancelled() {
         return None;
     }
@@ -1590,7 +1629,7 @@ pub(crate) fn masked_layer(
     }
     let width = (right - left) as u32;
     let height = (bottom - top) as u32;
-    let mut layer = Pixmap::new(width, height)?;
+    let mut layer = ScratchPixmap::take(width, height)?;
     let shifted = image_transform.post_concat(Transform::from_translate(-left, -top));
     layer.draw_pixmap(
         0,
@@ -1624,39 +1663,77 @@ pub(crate) fn masked_layer(
 
 /// The image's mask as an alpha-only pixmap: DestinationIn reads the source
 /// alpha, so an /SMask's gray and a /Mask's polarity both ride there.
-pub(crate) fn mask_alpha_pixmap(image: &ImageData) -> Option<Pixmap> {
-    let mut pixmap = if image.smask.is_some() {
-        decode_image_mask_pixels(image)?
-    } else {
-        decode_stencil_pixels(image.mask_image.as_ref()?)?
-    };
+pub(crate) fn mask_alpha_pixmap_scratch(image: &ImageData) -> Option<ScratchPixmap> {
     let smask = image.smask.is_some();
-    if !each_rgba_cancellable(pixmap.data_mut(), |pixel| {
-        let alpha = if smask { pixel[0] } else { pixel[3] };
-        pixel[0] = 0;
-        pixel[1] = 0;
-        pixel[2] = 0;
-        pixel[3] = alpha;
-    }) {
-        return None;
+    if smask {
+        let source = decode_image_mask_shared(image)?;
+        let mut out = ScratchPixmap::take_uncleared(source.width(), source.height())?;
+        let (src_pixels, _) = source.data().as_chunks::<4>();
+        let (dst_pixels, _) = out.data_mut().as_chunks_mut::<4>();
+        for (chunk_index, (dst_chunk, src_chunk)) in dst_pixels
+            .chunks_mut(CANCEL_PIXELS_PER_CHECK)
+            .zip(src_pixels.chunks(CANCEL_PIXELS_PER_CHECK))
+            .enumerate()
+        {
+            if chunk_index != 0 && render_cancelled() {
+                return None;
+            }
+            for (dst, src) in dst_chunk.iter_mut().zip(src_chunk) {
+                let alpha = src[0];
+                *dst = [0, 0, 0, alpha];
+            }
+        }
+        Some(out)
+    } else {
+        let source = decode_stencil_pixels(image.mask_image.as_ref()?)?;
+        let mut out = ScratchPixmap::take_uncleared(source.width(), source.height())?;
+        let (src_pixels, _) = source.data().as_chunks::<4>();
+        let (dst_pixels, _) = out.data_mut().as_chunks_mut::<4>();
+        for (chunk_index, (dst_chunk, src_chunk)) in dst_pixels
+            .chunks_mut(CANCEL_PIXELS_PER_CHECK)
+            .zip(src_pixels.chunks(CANCEL_PIXELS_PER_CHECK))
+            .enumerate()
+        {
+            if chunk_index != 0 && render_cancelled() {
+                return None;
+            }
+            for (dst, src) in dst_chunk.iter_mut().zip(src_chunk) {
+                let alpha = src[3];
+                *dst = [0, 0, 0, alpha];
+            }
+        }
+        Some(out)
     }
-    Some(pixmap)
+}
+
+#[cfg(test)]
+pub(crate) fn mask_alpha_pixmap(image: &ImageData) -> Option<Pixmap> {
+    mask_alpha_pixmap_scratch(image).map(ScratchPixmap::into_pixmap)
 }
 
 /// Multiplies a premultiplied RGBA pixmap by its /SMask at source
 /// resolution.  The mask sample is the gray the decoder wrote into rgb
-/// (decode_image_mask_pixels forces alpha to 255).  Returns None when there
+/// (decode_image_mask_shared forces alpha to 255).  Returns None when there
 /// is no mask or the mask grid differs, where the caller keeps the unmasked
 /// pixels.
+#[cfg(test)]
 pub(crate) fn apply_source_smask(base: &Pixmap, image: &ImageData) -> Option<Pixmap> {
+    apply_source_smask_scratch(base, image).map(ScratchPixmap::into_pixmap)
+}
+
+pub(crate) fn apply_source_smask_scratch(
+    base: &Pixmap,
+    image: &ImageData,
+) -> Option<ScratchPixmap> {
     if render_cancelled() {
         return None;
     }
-    let mask = decode_image_mask_pixels(image)?;
+    let mask = decode_image_mask_shared(image)?;
     if mask.width() != base.width() || mask.height() != base.height() {
         return None;
     }
-    let mut out = base.clone();
+    let mut out = ScratchPixmap::take_uncleared(base.width(), base.height())?;
+    out.data_mut().copy_from_slice(base.data());
     for (chunk_index, (dst_chunk, src_chunk)) in out
         .data_mut()
         .as_chunks_mut::<4>()
@@ -1731,32 +1808,35 @@ pub(crate) fn draw_smask_image_exact(
         Luminosity,
         Stencil,
     }
-    let (mask_pixels, mask_source) = if image.smask.is_some() {
-        (decode_image_mask_pixels(image), MaskSource::Luminosity)
+    let (mask_pixels, mask_source): (Option<Arc<Pixmap>>, MaskSource) = if image.smask.is_some() {
+        (decode_image_mask_shared(image), MaskSource::Luminosity)
     } else {
         (
             image
                 .mask_image
                 .as_ref()
-                .and_then(|stencil| decode_stencil_pixels(stencil)),
+                .and_then(|stencil| decode_stencil_pixels(stencil))
+                .map(Arc::new),
             MaskSource::Stencil,
         )
     };
     let Some(mask_pixels) = mask_pixels else {
         return false;
     };
-    let stretch = |pixmap: &Pixmap| -> Option<Pixmap> {
+    let stretch = |pixmap: &Pixmap| -> Option<ScratchPixmap> {
         if render_cancelled() {
             return None;
         }
-        match pdfium_stretch(pixmap.as_ref(), dest_w, dest_h, interpolate) {
+        match pdfium_stretch_scratch(pixmap.as_ref(), dest_w, dest_h, interpolate) {
             Some(resampled) => Some(resampled),
             // The stretch's None is the 1:1 passthrough; the caller's rect
             // is at least 1x1, so a None with mismatched sizes cannot
             // happen 鈥?clone keeps the exact pixels.
             None => {
                 if pixmap.width() == dest_w && pixmap.height() == dest_h {
-                    Some(pixmap.clone())
+                    let mut copy = ScratchPixmap::take_uncleared(dest_w, dest_h)?;
+                    copy.data_mut().copy_from_slice(pixmap.data());
+                    Some(copy)
                 } else {
                     None
                 }
@@ -1766,7 +1846,7 @@ pub(crate) fn draw_smask_image_exact(
     let Some(stretched_base) = stretch(&base) else {
         return false;
     };
-    let Some(stretched_mask) = stretch(&mask_pixels) else {
+    let Some(stretched_mask) = stretch(mask_pixels.as_ref()) else {
         return false;
     };
     let mut out = stretched_base;
