@@ -76,6 +76,19 @@ fn jpx_cmyk_colr_profile_decodes_through_the_profile() {
 /// f32 fractions. The codestream, not /BitsPerComponent, decides the
 /// precision (ISO 32000-1 Table 89 leaves both optional for JPX).
 #[test]
+fn jpx_decode_honors_thread_local_cancel_callback() {
+    let bytes = include_bytes!("../../tests/fixtures/jpx-rgb.jp2");
+    let settings = hayro_jpeg2000::DecodeSettings::default();
+    let image = hayro_jpeg2000::Image::new(bytes, &settings).expect("hayro image");
+    hayro_jpeg2000::set_cancel_callback(Some(Box::new(|| true)));
+    let mut context = hayro_jpeg2000::DecoderContext::default();
+    assert!(image.decode(&mut context).is_err(), "cancelled decode must fail");
+    hayro_jpeg2000::set_cancel_callback(None);
+    let mut context = hayro_jpeg2000::DecoderContext::default();
+    assert!(image.decode(&mut context).is_ok(), "callback must be cleared");
+}
+
+#[test]
 fn jpx_sixteen_bit_gray_samples_use_the_profile_before_quantising() {
     let bytes = include_bytes!("../../tests/fixtures/embedded-icc-16bit-gray.jp2");
     assert_eq!(

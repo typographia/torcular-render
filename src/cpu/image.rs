@@ -1163,6 +1163,7 @@ pub(crate) fn decode_image_cmyk_ink(
             let width = jpx.width() as usize;
             let height = jpx.height() as usize;
             let mut context = hayro_jpeg2000::DecoderContext::default();
+            let _cancel = install_jpx_cancel_callback();
             let decoded = jpx.decode(&mut context).ok()?;
             if render_cancelled() {
                 return None;
@@ -3325,6 +3326,19 @@ pub(crate) fn decode_jbig2_image_rgba(
 /// The component precision declared by a JPX codestream's SIZ marker.  PDF
 /// leaves `/BitsPerComponent` optional for JPX (ISO 32000-1 Table 89), so the
 /// codestream, not the image dictionary, says how many bits the samples carry.
+struct JpxCancelGuard;
+
+impl Drop for JpxCancelGuard {
+    fn drop(&mut self) {
+        hayro_jpeg2000::set_cancel_callback(None);
+    }
+}
+
+fn install_jpx_cancel_callback() -> JpxCancelGuard {
+    hayro_jpeg2000::set_cancel_callback(Some(Box::new(render_cancelled)));
+    JpxCancelGuard
+}
+
 pub fn jpx_original_bit_depth(data: &[u8]) -> Option<u8> {
     let settings = hayro_jpeg2000::DecodeSettings::default();
     let jpx = hayro_jpeg2000::Image::new(data, &settings).ok()?;
@@ -3374,6 +3388,7 @@ pub(crate) fn decode_jpx_image_rgba(
     let has_alpha = jpx.has_alpha();
     let channels = components + usize::from(has_alpha);
     let mut context = hayro_jpeg2000::DecoderContext::default();
+    let _cancel = install_jpx_cancel_callback();
     let decoded = jpx.decode(&mut context).ok()?;
     if render_cancelled() {
         return None;
