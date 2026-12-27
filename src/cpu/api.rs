@@ -91,6 +91,10 @@ thread_local! {
     /// works on a single thread: a browser worker can bound a pathological
     /// page without any cross-thread signalling.
     static RENDER_DEADLINE: Cell<Option<web_time::Instant>> = const { Cell::new(None) };
+    /// Optional host cancellation probe, polled with the other flags.  A wasm
+    /// embedder uses it to observe a shared atomic flag written by another
+    /// thread; native callers can close over an `Arc<AtomicBool>`.
+    static CANCEL_PROBE: RefCell<Option<Box<dyn Fn() -> bool>>> = const { RefCell::new(None) };
 }
 
 /// Runs `f` with a wall-clock deadline: past it, every render in scope
@@ -109,6 +113,18 @@ pub fn with_render_deadline<T>(deadline: Option<web_time::Instant>, f: impl FnOn
 pub fn with_cancel_handle<T>(handle: CancelHandle, f: impl FnOnce() -> T) -> T {
     ACTIVE_CANCEL.with(|slot| {
         let previous = slot.borrow_mut().replace(handle);
+        let result = f();
+        *slot.borrow_mut() = previous;
+        result
+    })
+}
+
+/// Installs `probe` as an additional cancellation source for the duration of
+/// `f`; it is called from every cancellation check alongside the flags and
+/// deadline.  Nested scopes restore the previous probe.
+pub fn with_cancel_probe<T>(probe: impl Fn() -> bool + 'static, f: impl FnOnce() -> T) -> T {
+    CANCEL_PROBE.with(|slot| {
+        let previous = slot.borrow_mut().replace(Box::new(probe));
         let result = f();
         *slot.borrow_mut() = previous;
         result
@@ -147,9 +163,13 @@ pub(crate) fn render_cancelled() -> bool {
     }) {
         return true;
     }
-    RENDER_DEADLINE
+    if RENDER_DEADLINE
         .with(Cell::get)
         .is_some_and(|deadline| web_time::Instant::now() >= deadline)
+    {
+        return true;
+    }
+    CANCEL_PROBE.with(|slot| slot.borrow().as_ref().is_some_and(|probe| probe()))
 }
 
 pub fn render(list: &DisplayList, viewport: &Viewport) -> Result<Pixmap, RenderError> {

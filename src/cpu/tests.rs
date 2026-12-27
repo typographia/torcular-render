@@ -1045,6 +1045,35 @@ fn cancel_aborts_render_and_leaves_normal_path_intact() {
 }
 
 #[test]
+fn cancel_probe_aborts_a_render_until_it_is_cleared() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let flag = std::sync::Arc::new(AtomicBool::new(false));
+    let list = DisplayList::default();
+    let viewport = Viewport {
+        x: 0.0,
+        y: 0.0,
+        width: 16.0,
+        height: 16.0,
+        scale: 1.0,
+        rotate: 0,
+    };
+    let probe_flag = flag.clone();
+    let completed = with_cancel_probe(
+        move || probe_flag.load(Ordering::Relaxed),
+        || render(&list, &viewport),
+    );
+    assert!(completed.is_ok());
+
+    flag.store(true, Ordering::Relaxed);
+    let probe_flag = flag.clone();
+    let aborted = with_cancel_probe(
+        move || probe_flag.load(Ordering::Relaxed),
+        || render(&list, &viewport),
+    );
+    assert!(matches!(aborted, Err(error) if error.is_cancelled()));
+}
+
+#[test]
 fn cancellation_interrupts_a_single_large_image_draw() {
     let (width, height) = (2048u32, 1536u32);
     let image = ImageData {
