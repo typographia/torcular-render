@@ -2257,27 +2257,21 @@ pub(crate) fn decode_image_rgba(
     if !jpx_wide {
         if let Some(IccProfile::CalRgb(transform)) = image.icc.as_deref() {
             if !each_rgba_cancellable(&mut rgba, |pixel| {
-                let rgb = transform.apply([
-                    f32::from(pixel[0]) / 255.0,
-                    f32::from(pixel[1]) / 255.0,
-                    f32::from(pixel[2]) / 255.0,
-                ]);
-                pixel[0] = (rgb[0] * 255.0).round().clamp(0.0, 255.0) as u8;
-                pixel[1] = (rgb[1] * 255.0).round().clamp(0.0, 255.0) as u8;
-                pixel[2] = (rgb[2] * 255.0).round().clamp(0.0, 255.0) as u8;
+                let rgb = transform.apply_u8([pixel[0], pixel[1], pixel[2]]);
+                pixel[..3].copy_from_slice(&rgb);
             }) {
                 return None;
             }
         }
     }
     if let Some(IccProfile::Rgb(profile)) = image.icc.as_deref() {
-        if !jpx_wide
-            && !each_rgba_cancellable(&mut rgba, |pixel| {
-                let rgb = profile.apply_with_policy([pixel[0], pixel[1], pixel[2]], intent, bpc);
-                pixel[..3].copy_from_slice(&rgb);
-            })
-        {
-            return None;
+        if !jpx_wide {
+            for (chunk_index, chunk) in rgba.chunks_mut(CANCEL_PIXELS_PER_CHECK * 4).enumerate() {
+                if chunk_index != 0 && render_cancelled() {
+                    return None;
+                }
+                profile.apply_rgba_with_policy(chunk, intent, bpc);
+            }
         }
     }
     Some((width, height, rgba))
